@@ -157,6 +157,47 @@ async function activate(context) {
   const seatInfo = () => mb.listAgents(ws).find((a) => a.name === AGENT) || { name: AGENT, ...identity };
   const youAre = () => `${mb.describeSeat(seatInfo())} ${mb.seatRule(AGENT)}`;
 
+  // --- Prompt capture (audit prototype) ---
+  // Record what the user types into Zoo and what Zoo answers, for every task
+  // in this window — user-started tasks included, not only bridge-started ones.
+  // The Zoo API's message events carry it: say "text" is the task's opening
+  // text, say "user_feedback" is what the user typed into the running task,
+  // and say "completion_result" is the answer. Each record goes through the
+  // shared capture API into the same hash-chained audit trail as everything
+  // else, tagged with the seat identity the doorbell already built above.
+  let capture = null;
+  try {
+    capture = await import(pathToFileURL(path.join(__dirname, "capture.js")).href);
+  } catch {
+    // capture.js is copied in by `npm run setup`; without it the doorbell
+    // still works, it just records nothing.
+    out.appendLine("prompt capture unavailable (no capture.js beside the extension)");
+  }
+  const recordCaptured = (role, text, taskId) => {
+    if (!capture || typeof text !== "string" || !text) return;
+    try {
+      capture.recordPrompt(ws, {
+        source: "doorbell",
+        seat: AGENT,
+        sessionId: taskId,
+        role,
+        text,
+        identity: refreshIdentity(),
+      });
+    } catch (e) {
+      out.appendLine(`prompt capture failed: ${e && e.message ? e.message : e}`);
+    }
+  };
+  zoo.on("message", ({ taskId, message }) => {
+    if (!message || message.partial) return;
+    if (message.type === "say" && (message.say === "text" || message.say === "user_feedback")) {
+      recordCaptured("user", message.text, taskId);
+    }
+    if (message.type === "say" && message.say === "completion_result") {
+      recordCaptured("assistant", message.text, taskId);
+    }
+  });
+
   // --- Zoo state tracking ---
   // Zoo state: "idle" only once observed idle; at activation an open task means wait (never evict).
   let state = "unknown";

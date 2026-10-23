@@ -80,8 +80,9 @@ agent-bridge audit verify      # {"ok": true, "entries": N} or the first broken 
 agent-bridge audit tail 20     # the latest entries
 ```
 
-The trail covers what passes through the bridge. It does not see what a person types into an agent's
-own chat panel; that needs capture at each agent's host (hooks) or at the model gateway.
+The trail covers what passes through the bridge. What a person types into an agent's own chat panel
+needs capture at each agent's host (hooks), in the doorbell, or at the model gateway — the prompt-audit
+prototype adds exactly those, below.
 
 Every delivery repeats the identity and marks each message:
 
@@ -100,6 +101,71 @@ Every delivery repeats the identity and marks each message:
 - `discover { name, llm? }` claims or renames a seat and retires the one the process held before.
 - Seats registered through the CLI record the short-lived CLI process, so they show `alive: false`
   moments later; MCP-registered seats live as long as the session.
+
+## Prompt audit (prototype)
+
+In a defence deployment, security staff need to see whether anyone is using an agent to develop
+malicious code or to attack a network through prompt engineering. The prompt-audit prototype records
+what people type into AI coding agents and what the models answer, in the **same hash-chained trail**
+as everything else (`event: "prompt"` through `appendAudit` — no second log format). Every record
+carries the bridge's seat identity evidence, so it can be audited. Text is capped at 200 KB per entry,
+with the original length and a sha256 of the full text recorded alongside.
+
+### Capture points, and what each can and cannot see
+
+| Capture point | Sees | Cannot see |
+|---|---|---|
+| **Claude Code hook** — `agent-bridge capture-prompt` on `UserPromptSubmit` | every prompt a person submits in Claude Code, with the session id | prompts typed into other tools; anything Claude Code does not pass to hooks; the assistant's replies |
+| **Zoo doorbell** — `extension/extension.js` | the text of every Zoo task started in the window (user-started ones too, not just bridge-started), every message the user sends into a running task, and Zoo's completion results | prompts typed into other tools or other windows; intermediate tool calls; content of files the agent reads |
+| **Gateway** — `agent-bridge gateway --listen <port> --upstream <url>` | the last user message of each `POST /chat/completions` and the response text (SSE reassembled); requests forwarded byte-for-byte, streaming intact; the `Authorization` header is forwarded upstream but **never recorded** | other endpoints (refused, not proxied); TLS-protected traffic that does not pass through the gateway; prompts that go straight from an agent to its own cloud |
+| **IBM Bob's router** | nothing here — it is IBM-hosted, so it needs **IBM's own audit feed**; this prototype only covers traffic that transits the local gateway | see left |
+
+### Managed settings that enforce the Claude Code hook (documented, not installed)
+
+For a fleet, put the hook in managed settings so users cannot silently remove it. This snippet is for
+documentation only — the bridge never installs it:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "timeout": 10,
+          "command": "node ~/.agent-bridge/cli/agent-bridge.mjs capture-prompt" } ] }
+    ]
+  }
+}
+```
+
+The hook always exits 0 and prints nothing, so it can never block or alter a prompt.
+
+### Scanning for concerning prompts
+
+```bash
+agent-bridge audit scan                                  # rules/audit-rules.json by default
+agent-bridge audit scan --rules my-rules.json --allow my-allow.json
+```
+
+The rule file is data, not code: each rule is `{ id, pattern, flags?, category, severity }`. The starter
+file covers exploit/malware development, command and control, credential harvesting, scanning or
+attacking named hosts and networks, and jailbreak/prompt-injection phrasing. The allow-list file exempts
+named `sources` or `seats` doing sanctioned work (an approved pentest engagement, say); suppressed
+entries are counted, not flagged. **Flags are for human review, never for blocking** — a regex over
+prose is evidence to look at, not a verdict. Each flag prints the seat, identity, sequence number,
+category, severity and the matching text.
+
+### Limits and governance
+
+- **Local logs can be tampered with.** The hash chain shows *where* tampering happened, but a local
+  administrator can rewrite the whole file. Production should ship the trail off-host continuously to a
+  SIEM or a WORM store.
+- **Coverage is partial by design.** Anything that bypasses these capture points (another laptop, a
+  phone, a direct API call) is invisible to this trail.
+- **Governance is mandatory, not optional:** user notice before capture starts; a lawful basis for
+  processing; a DPIA for this monitoring; access control on the trail itself (least privilege, logged
+  reads); and a retention period with defensible deletion. Recording colleagues' prompts is
+  employment-monitoring-grade surveillance even when the aim is security.
+- **The gateway sees credentials flow past.** It never records them, but it terminates connections;
+  run it where that is acceptable, and keep its logs (the audit trail) under the same access control.
 
 ## Waking an idle Claude Code session
 

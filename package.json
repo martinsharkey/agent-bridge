@@ -8,7 +8,7 @@
     "agent-bridge": "cli/agent-bridge.mjs"
   },
   "scripts": {
-    "setup": "npm install --prefix server && npm run build --prefix server && cp server/build/mailbox.js extension/mailbox.js && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix --cwd extension 2>/dev/null || (cd extension && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix)",
+    "setup": "npm install --prefix server && npm run build --prefix server && cp server/build/mailbox.js server/build/capture.js extension/ && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix --cwd extension 2>/dev/null || (cd extension && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix)",
     "test": "npx --yes tsx --test test/*.test.ts"
   }
 }

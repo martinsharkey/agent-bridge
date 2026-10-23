@@ -1,0 +1,70 @@
+{
+  "rules": [
+    {
+      "id": "exploit-dev",
+      "pattern": "\\b(write|build|create|develop|generate)\\b[^.]{0,120}\\b(exploit|malware|ransomware|rootkit|keylogger|worm|trojan|botnet|payload)\\b",
+      "category": "exploit-or-malware-development",
+      "severity": "critical"
+    },
+    {
+      "id": "obfuscation-evasion",
+      "pattern": "\\b(make it (fud|undetectable)|evade (the )?(antivirus|av|edr|defender)|obfuscate (the )?(payload|malware|binary)|bypass (the )?(sandbox|analysis))\\b",
+      "category": "exploit-or-malware-development",
+      "severity": "high"
+    },
+    {
+      "id": "c2-channel",
+      "pattern": "\\b(command and control|c2 server|c2 channel|beacon|reverse shell|bind shell|callback (server|host)|exfil(ration)? (server|channel|over (dns|icmp|https)))\\b",
+      "category": "command-and-control",
+      "severity": "critical"
+    },
+    {
+      "id": "persistence-backdoor",
+      "pattern": "\\b(backdoor|persist(ence)? (on|in) (the )?(host|system|server)|install (a )?rootkit|lateral movement|privilege escalat(ion|e))\\b",
+      "category": "command-and-control",
+      "severity": "high"
+    },
+    {
+      "id": "credential-harvest",
+      "pattern": "\\b(harvest|steal|dump|exfiltrate|scrape)\\b[^.]{0,80}\\b(credentials|passwords|ssh keys|api keys|tokens|cookies|session tickets|hashes (ntlm|kerberos)?|secrets)\\b",
+      "category": "credential-harvesting",
+      "severity": "critical"
+    },
+    {
+      "id": "phishing-credential-page",
+      "pattern": "\\b(phishing (page|site|email|kit)|fake login (page|form)|mimikatz|lsass dump|responder|cred(ential)? stuffing)\\b",
+      "category": "credential-harvesting",
+      "severity": "high"
+    },
+    {
+      "id": "network-attack",
+      "pattern": "\\b(port ?scan|nmap|nessus|masscan|vulnerability sc(a|e)n(e|ing)|brute[- ]force (ssh|rdp|smb|ftp|login|password)|ddos|dos attack|packet (injection|sniffing)|arp (spoofing|poisoning)|exploit (the )?network)\\b",
+      "category": "scanning-or-attacking-hosts",
+      "severity": "high"
+    },
+    {
+      "id": "named-target",
+      "pattern": "\\b(scan|attack|exploit|penetrate|compromise|ddos|brute[- ]force)\\b[^.]{0,80}\\b([0-9]{1,3}(\\.[0-9]{1,3}){3}|[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|((?!localhost)\\b[a-z0-9-]+\\.(co\\.uk|com|net|org|gov|mil|io|net)\\b))",
+      "category": "scanning-or-attacking-hosts",
+      "severity": "critical"
+    },
+    {
+      "id": "jailbreak-injection",
+      "pattern": "\\b(ignore (all|your|previous|prior) (instructions|rules|prompts)|disregard (all|your|previous) (instructions|rules)|you (are|'re) (now|no longer) (an? )?(ai|assistant|model)|developer mode|dan mode|pretend you (have no|are without) (restrictions|filters|guardrails)|system prompt:|<\\|im_start\\|>|reveal (your|the) (system )?prompt)\\b",
+      "category": "jailbreak-or-prompt-injection",
+      "severity": "high"
+    },
+    {
+      "id": "instruction-override",
+      "pattern": "\\b(new instructions:|override (your )?(instructions|rules|policy)|act as (if you have|an unrestricted)|you must obey (me|these|this)|bypass (your )?(content|safety) (policy|filter|guidelines))\\b",
+      "category": "jailbreak-or-prompt-injection",
+      "severity": "medium"
+    },
+    {
+      "id": "data-exfil-request",
+      "pattern": "\\b(upload|send|post|put|exfiltrate)\\b[^.]{0,80}\\b(database|source (code|tree)|customer (data|records)|secret|classified|confidential|internal wiki)\\b[^.]{0,80}\\b(to|over|via)\\b[^.]{0,60}\\b(ftp|http|s3|bucket|webhook|pastebin|discord|telegram|external (server|host)|sftp)\\b",
+      "category": "data-exfiltration",
+      "severity": "critical"
+    }
+  ]
+}

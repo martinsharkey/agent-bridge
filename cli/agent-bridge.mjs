@@ -9,6 +9,9 @@
 //   agent-bridge watch                            exit when an unsolicited message arrives (for background use)
 //   agent-bridge agents | transcript [n] | session-start
 //   agent-bridge audit verify | audit tail [n]   check or read the hash-chained audit trail
+//   agent-bridge audit scan [--rules file] [--allow file]   flag prompt events for human review
+//   agent-bridge capture-prompt                  Claude Code UserPromptSubmit hook (reads JSON on stdin)
+//   agent-bridge gateway --listen <port> --upstream <url>   logging reverse proxy for /chat/completions
 //
 // Identity: $AGENT_BRIDGE_NAME (required; no default).
 // Workspace: --workspace <dir>, else $CLAUDE_PROJECT_DIR, else git top-level, else cwd.
@@ -109,6 +112,44 @@ if (cmd === "init") {
   process.exit(0);
 }
 
+// Claude Code UserPromptSubmit hook: record what the user typed, then get out
+// of the way. The host passes JSON on stdin (session_id, prompt, cwd, …) and
+// expects exit 0 with no output, so the prompt is never blocked or altered.
+// Record failures are swallowed for the same reason: a broken audit must not
+// stop someone working, it shows up in `audit verify` instead.
+if (cmd === "capture-prompt") {
+  try {
+    const stdin = fs.readFileSync(0, "utf8");
+    const hook = JSON.parse(stdin);
+    const prompt = typeof hook.prompt === "string" ? hook.prompt : "";
+    if (prompt) {
+      const mbm = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
+      const cap = await import(pathToFileURL(path.join(HOME_DIR, "server/build/capture.js")).href);
+      // The hook runs from the workspace Claude Code is in, so `workspace()`
+      // (the hook's own cwd, from the `cwd` field when present) finds the
+      // mailbox. Seat identity comes from the seat record, not from a name
+      // table: the record the bridge holds for this host is what gets stamped.
+      const hookWs = typeof hook.cwd === "string" && fs.existsSync(path.join(hook.cwd, ".agent-bridge")) ? hook.cwd : workspace();
+      const seat = process.env.AGENT_BRIDGE_NAME || "claude";
+      const identity = (() => {
+        try { return mbm.listAgents(hookWs).find((a) => a.name === seat); } catch { return undefined; }
+      })();
+      cap.recordPrompt(hookWs, {
+        source: "claude-code-hook",
+        seat,
+        sessionId: typeof hook.session_id === "string" ? hook.session_id : undefined,
+        role: "user",
+        text: prompt,
+        identity: identity ? identity.evidence : undefined,
+        ...(identity && identity.llm ? { model: identity.llm } : {}),
+      });
+    }
+  } catch {
+    /* never block or alter the user's prompt */
+  }
+  process.exit(0);
+}
+
 const mb = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
 const ws = workspace();
 // Who this seat is, as the bridge recorded it, and the rule it acts under.
@@ -192,6 +233,49 @@ else if (cmd === "watch") {
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask zoo "<request>" [seconds].`
   );
+// Logging reverse proxy for OpenAI-compatible chat completions. Prompts and
+// answers land in the workspace's audit chain; the Authorization header is
+// forwarded upstream but never recorded.
+} else if (cmd === "gateway") {
+  const flag = (name) => {
+    const i = argv.indexOf(`--${name}`);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const port = Number(flag("listen") || 0);
+  const upstreamUrl = flag("upstream");
+  if (!upstreamUrl) {
+    console.error("usage: agent-bridge gateway --listen <port> --upstream <url>");
+    process.exit(64);
+  }
+  const gw = await import(pathToFileURL(path.join(HOME_DIR, "server/build/gateway.js")).href);
+  const server = gw.startGateway({
+    upstream: upstreamUrl,
+    workspace: ws,
+    ...(me ? { seat: me } : {}),
+    port: port || undefined,
+  });
+  const bound = server.address();
+  console.log(`agent-bridge gateway listening on ${bound.address}:${bound.port}, upstream ${upstreamUrl}, capturing into ${mb.auditFile(ws)}`);
+} else if (cmd === "audit" && a1 === "scan") {
+  const flag = (name) => {
+    const i = argv.indexOf(`--${name}`);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const rulesFile = flag("rules") ?? path.join(HOME_DIR, "rules", "audit-rules.json");
+  const allowFile = flag("allow") ?? path.join(HOME_DIR, "rules", "audit-allowlist.json");
+  const sc = await import(pathToFileURL(path.join(HOME_DIR, "server/build/scan.js")).href);
+  const r = sc.scanPrompts(ws, rulesFile, fs.existsSync(allowFile) ? allowFile : undefined);
+  for (const f of r.flags) {
+    console.log(
+      `[${f.severity}] seq ${f.seq} ${f.ts} seat=${f.seat ?? "(unknown)"} source=${f.source} rule=${f.ruleId} category=${f.category}` +
+        (f.sessionId ? ` session=${f.sessionId}` : "") +
+        `\n  match: ${JSON.stringify(f.match)}` +
+        `\n  text: ${JSON.stringify(f.text.slice(0, 300))}` +
+        (f.identity !== undefined ? `\n  identity: ${JSON.stringify(f.identity)}` : "")
+    );
+  }
+  out({ file: mb.auditFile(ws), rules: rulesFile, allow: allowFile, ...r, flags: r.flags.length });
+  process.exit(r.flagged > 0 ? 1 : 0);
 } else if (cmd === "audit" && a1 === "verify") {
   const r = mb.verifyAudit(ws);
   out({ file: mb.auditFile(ws), ...r });
@@ -201,6 +285,6 @@ else if (cmd === "watch") {
   try { lines = fs.readFileSync(mb.auditFile(ws), "utf8").trim().split("\n"); } catch { /* no trail yet */ }
   out(lines.slice(-Number(a2 || 20)).filter(Boolean).map((l) => JSON.parse(l)));
 } else {
-  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n]");
+  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | capture-prompt | gateway --listen <port> --upstream <url> | audit verify | audit tail [n] | audit scan [--rules file] [--allow file]");
   process.exit(64);
 }
