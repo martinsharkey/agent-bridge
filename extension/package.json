@@ -1,0 +1,17 @@
+{
+  "name": "agent-bridge",
+  "displayName": "Agent Bridge",
+  "description": "Per-window doorbell connecting the workspace agent-bridge mailbox to Zoo Code, so other agents (e.g. Claude Code) can prompt Zoo synchronously.",
+  "version": "0.2.0",
+  "publisher": "martinsharkey",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [{ "command": "agentBridge.status", "title": "Agent Bridge: Show status" }]
+  },
+  "repository": { "type": "git", "url": "https://github.com/martinsharkey/agent-bridge" }
+}

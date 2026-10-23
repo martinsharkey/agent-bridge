@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+// agent-bridge CLI — talk to the workspace mailbox from a shell (e.g. Claude Code's Bash tool),
+// and set a workspace up for the bridge.
+//
+//   agent-bridge init [workspace]                 write Claude Code + Zoo config into a workspace
+//   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout)
+//   agent-bridge send <to> <text|file|->
+//   agent-bridge inbox                            unread messages for me (marks them read)
+//   agent-bridge watch                            exit when an unsolicited message arrives (for background use)
+//   agent-bridge agents | transcript [n] | session-start
+//
+// Identity: $AGENT_BRIDGE_NAME (default "claude").
+// Workspace: --workspace <dir>, else $CLAUDE_PROJECT_DIR, else git top-level, else cwd.
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HOME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
+const wsFlag = argv.indexOf("--workspace");
+const explicitWs = wsFlag >= 0 ? argv.splice(wsFlag, 2)[1] : undefined;
+const [cmd, a1, a2, a3] = argv;
+
+function workspace() {
+  if (explicitWs) return path.resolve(explicitWs);
+  if (process.env.CLAUDE_PROJECT_DIR) return path.resolve(process.env.CLAUDE_PROJECT_DIR);
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return process.cwd();
+  }
+}
+const me = process.env.AGENT_BRIDGE_NAME || "claude";
+const out = (x) => console.log(JSON.stringify(x, null, 2));
+const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
+
+// Paths written into workspace config. Prefer a $HOME-relative form so configs travel between machines
+// that install the bridge at ~/.agent-bridge.
+const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length) : null;
+const serverFor = (style) =>
+  homeRel ? (style === "zoo" ? `\${env:HOME}${homeRel}/server/build/index.js` : `\${HOME}${homeRel}/server/build/index.js`) : path.join(HOME_DIR, "server/build/index.js");
+const cliFor = () => (homeRel ? `"$HOME${homeRel}/cli/agent-bridge.mjs"` : JSON.stringify(path.join(HOME_DIR, "cli/agent-bridge.mjs")));
+
+function mergeJson(file, mutate) {
+  let data = {};
+  if (fs.existsSync(file)) data = JSON.parse(fs.readFileSync(file, "utf8"));
+  mutate(data);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+}
+
+function init(ws) {
+  const tools = ["whoami", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+  // Claude Code project MCP config (.mcp.json); workspace comes from CLAUDE_PROJECT_DIR.
+  mergeJson(path.join(ws, ".mcp.json"), (d) => {
+    d.mcpServers ??= {};
+    d.mcpServers["agent-bridge"] = { command: "node", args: [serverFor("claude"), "--agent", "claude"] };
+  });
+  // Zoo project MCP config (.roo/mcp.json); Zoo substitutes ${workspaceFolder} and ${env:VAR}.
+  mergeJson(path.join(ws, ".roo", "mcp.json"), (d) => {
+    d.mcpServers ??= {};
+    d.mcpServers["agent-bridge"] = {
+      command: "node",
+      args: [serverFor("zoo"), "--agent", "zoo", "--workspace", "${workspaceFolder}"],
+      timeout: 3600,
+      alwaysAllow: tools,
+    };
+  });
+  // Claude Code SessionStart hook: report bridge state and re-arm the watcher after any restart.
+  mergeJson(path.join(ws, ".claude", "settings.json"), (d) => {
+    d.hooks ??= {};
+    d.hooks.SessionStart ??= [];
+    const command = `node ${cliFor()} session-start`;
+    const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
+    if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+  });
+  // Zoo fallback listener (only needed if the VS Code extension is not installed).
+  fs.mkdirSync(path.join(ws, ".roo", "commands"), { recursive: true });
+  fs.copyFileSync(path.join(HOME_DIR, "templates/zoo/listen.md"), path.join(ws, ".roo", "commands", "listen.md"));
+  // Mailbox stays out of git.
+  const gi = path.join(ws, ".gitignore");
+  const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
+  if (!/^\/?\.agent-bridge\/?$/m.test(cur)) fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
+  fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+  console.log(`agent-bridge initialised in ${ws}
+  .mcp.json            Claude Code -> agent-bridge (agent "claude")
+  .roo/mcp.json        Zoo -> agent-bridge (agent "zoo")
+  .claude/settings.json SessionStart hook
+  .roo/commands/listen.md (fallback: type /listen in Zoo if the extension is not installed)
+  .gitignore           .agent-bridge/
+Next: restart Claude Code in this workspace (approve the project MCP server), and install the extension once per VS Code:
+  code --install-extension ${path.join(HOME_DIR, "extension/agent-bridge.vsix")}`);
+}
+
+if (cmd === "init") {
+  init(path.resolve(a1 ?? workspace()));
+  process.exit(0);
+}
+
+const mb = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
+const ws = workspace();
+
+if (cmd === "ask") {
+  const r = await mb.ask(ws, me, a1, body(a2), Number(a3 || 3600) * 1000);
+  out(r);
+  process.exit(r.reply ? 0 : 5);
+} else if (cmd === "send") out(mb.sendMessage(ws, me, a1, body(a2)));
+else if (cmd === "inbox") out(mb.readInbox(ws, me, { ack: true }));
+else if (cmd === "agents") out(mb.listAgents(ws));
+else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
+else if (cmd === "watch") {
+  const fresh = (m) => !m.replyTo || m.subject === "zoo-question" || m.subject === "zoo-approval";
+  for (;;) {
+    const waiting = mb.readInbox(ws, me, { filter: fresh });
+    if (waiting.length > 0) {
+      out(waiting.map((m) => ({ id: m.id, from: m.from, subject: m.subject, body: m.body.slice(0, 800) })));
+      process.exit(0);
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+} else if (cmd === "session-start") {
+  const unread = mb.readInbox(ws, me).length;
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ") || "none yet";
+  console.log(
+    `[agent-bridge] Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me}: ${unread}. Agents: ${agents}. ` +
+      `Re-arm the inbox watcher now: run \`node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} watch\` in the background, and re-arm it after every wake. ` +
+      `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} ask zoo "<request>" [seconds].`
+  );
+} else {
+  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | agents | transcript [n] | session-start");
+  process.exit(64);
+}
