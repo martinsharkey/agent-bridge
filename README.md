@@ -49,24 +49,39 @@ model behind it: Zoo pointed at an Anthropic model is still `zoo`. Resolution, h
 4. The seat this host used last time, from `names.json` (a `discover` rename is remembered per host).
 
 An unrecognised client keeps its own slugified name (`Gemini CLI` → `gemini-cli`) rather than taking
-another agent's seat, and is recorded in `hosts-seen.json` so you can map it deliberately. Generic MCP
-client libraries (for example `mcp-use`) are **not** mapped on their own. The one exception is IBM Bob,
-whose agent introduces itself as `mcp-use`: when the application around it is IBM Bob, it takes `bob`.
+another agent's seat, and is recorded in `hosts-seen.json` so you can map it deliberately. Seat names are
+team conventions only (`hosts.json`, plus a few defaults); an agent with no convention is named from the
+first word of its product's own name ("Codex – OpenAI's coding agent" → `codex`).
 
 ## Who an agent is, and who a message is for
 
-An agent often cannot say which product it runs in or which model it is, so the bridge finds out and
-tells it. Each seat record carries:
+An agent often cannot say which product it runs in or which model it is, and some hosts route each
+request to a model they do not disclose. So the bridge establishes identity from evidence on the
+machine, at runtime. **No product or model is written into the bridge**: a new agent, a renamed fork or
+a different model is reported as it is, and what cannot be established is reported as not disclosed.
 
-| Field | Meaning | Source |
-|---|---|---|
-| `product` | "Claude Code", "Zoo Code", "IBM Bob" | the MCP client name; for Zoo, the doorbell reads the extension's `displayName` |
-| `productId` | extension id and version | the process the server was launched from, or the doorbell |
-| `ide` | "IBM Bob - Insiders", "Visual Studio Code" | the process tree (the enclosing `.app`, or a known editor executable) |
-| `llm`, `llmSource` | the model, and how the bridge knows it | `detected` (Claude Code's session transcript; Zoo's settings via its API), else `configured` (`--llm` / `$AGENT_BRIDGE_LLM`), else `declared` (the agent's own `discover`) |
+| Field | How the bridge knows it |
+|---|---|
+| `ide`, `ideVersion` | the nearest ancestor process inside an application bundle, read from its `product.json` |
+| `product`, `productId`, `productVia` | `host-api`: a doorbell read it through the editor's extension API. `ancestry`: an ancestor process ran from the extension's folder (Claude Code, Codex). `client-name`: exactly one installed extension's code declares the MCP client name (IBM Bob's agent sends "mcp-use"; only IBM Bob's extension declares it). `client-reported`: only the client's own name, uncorroborated. Ambiguity is never resolved by guessing. |
+| `llm`, `llmSource` | `detected` from the record the agent's own host keeps, chosen by evidence (a Claude Code session id → its transcript; a Codex binary above the bridge → Codex's newest session log; Zoo's settings through its API). Else `configured` (`--llm` / `$AGENT_BRIDGE_LLM`). Else `declared` by the agent, marked not verified. A host that routes per request (IBM Bob) shows "model not disclosed by the host". |
+| `evidence` | the raw facts: client name and version, OS user, hostname, the executable chain up to the IDE (paths from the kernel, never arguments), the extension folder and the sha256 of its manifest, and the attribution candidates |
 
-A declared model never overwrites a detected one. IBM Bob does not expose its model locally, so set
-`AGENT_BRIDGE_LLM` in its MCP server config or let it declare one.
+A weaker source never overwrites a stronger one, for the product as for the model.
+
+## Audit trail
+
+Every identity change, message sent (with its full text) and message read is appended to
+`.agent-bridge/audit/audit.jsonl`. Each entry carries the sha256 of the one before, so an edited,
+deleted or reordered entry breaks the chain where it happened:
+
+```
+agent-bridge audit verify      # {"ok": true, "entries": N} or the first broken entry and why
+agent-bridge audit tail 20     # the latest entries
+```
+
+The trail covers what passes through the bridge. It does not see what a person types into an agent's
+own chat panel; that needs capture at each agent's host (hooks) or at the model gateway.
 
 Every delivery repeats the identity and marks each message:
 

@@ -35,12 +35,23 @@ export interface AgentInfo {
   /** The extension/host this agent runs in, as reported over MCP initialize. */
   host?: string;
   hostVersion?: string;
-  /** The product the agent is, as a person would name it: "Zoo Code", "Claude Code", "IBM Bob". */
+  /** The product the agent is, from its extension's own manifest (displayName). */
   product?: string;
   /** The extension id and version, when known: "zoocodeorganization.zoo-code 3.83.1". */
   productId?: string;
-  /** The application the agent runs inside: "IBM Bob - Insiders", "Visual Studio Code". */
+  /**
+   * How the seat was tied to its product: "ancestry" (an ancestor process ran
+   * from the extension's folder), "client-name" (exactly one installed
+   * extension declares the MCP client name), "host-api" (a doorbell read it
+   * from the editor's extension API), or "client-reported" (only the name the
+   * client sent, which nothing corroborates).
+   */
+  productVia?: "ancestry" | "client-name" | "host-api" | "client-reported";
+  /** The application the agent runs inside, from its product.json: "IBM Bob - Insiders". */
   ide?: string;
+  ideVersion?: string;
+  /** Raw facts behind the identity, kept for audit. */
+  evidence?: SeatEvidence;
   /** The model behind the seat. A seat keeps its name when its model changes. */
   llm?: string;
   /**
@@ -53,11 +64,27 @@ export interface AgentInfo {
   alive?: boolean;
 }
 
+export interface SeatEvidence {
+  client?: string;
+  clientVersion?: string;
+  osUser?: string;
+  hostname?: string;
+  /** Executables from this process up to the IDE, without arguments. */
+  chain?: string[];
+  extensionPath?: string;
+  manifestSha256?: string;
+  /** Installed extensions that declare the client name, when attribution was attempted. */
+  candidates?: string[];
+}
+
 export type LlmSource = "detected" | "configured" | "declared";
 const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detected: 2 };
 
 /** Seat metadata a heartbeat may carry. */
-export type SeatMeta = Partial<Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "ide" | "llm" | "llmSource">>;
+export type SeatMeta = Partial<
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource">
+>;
+const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence"] as const;
 
 /** What the MCP client told us about itself during initialize. */
 export interface HostIdentity {
@@ -68,7 +95,7 @@ export interface HostIdentity {
   host: string;
   /** The seat name this host takes by default. */
   name: string;
-  /** True when `client` matched no known host and the name was derived. */
+  /** True when no mapping named the seat and it was derived from the product or client name. */
   derived: boolean;
 }
 
@@ -76,9 +103,13 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MAX_BODY = 200_000;
 
 /**
- * Default host → seat names. A seat is named after the extension it runs in,
- * not the model behind it: Zoo pointed at Anthropic is still `zoo`.
- * Override per workspace in `<bridgeRoot>/hosts.json`.
+ * Seat-name conventions: what each team calls an agent, not facts about it.
+ * Identity (product, IDE, model) is never read from here; it is established
+ * from evidence in host.ts. A product with no convention is named after the
+ * first word of its own displayName ("Codex – OpenAI's coding agent" → codex).
+ * Keys are matched against the attributed extension id, the slug of its
+ * displayName, then the client name. Override per workspace in
+ * `<bridgeRoot>/hosts.json`.
  */
 const DEFAULT_HOSTS: Record<string, string> = {
   "claude-code": "claude",
@@ -90,28 +121,6 @@ const DEFAULT_HOSTS: Record<string, string> = {
   "ibm-bob": "bob",
   bob: "bob",
 };
-
-/** Host slug → the product name a person would use for it. */
-const PRODUCTS: Record<string, string> = {
-  "claude-code": "Claude Code",
-  "zoo-code": "Zoo Code",
-  "roo-code": "Roo Code (or a fork of it, such as Zoo Code)",
-  "ibm-bob": "IBM Bob",
-};
-
-/**
- * Some agents report a generic MCP library instead of themselves: IBM Bob's
- * built-in agent introduces itself as "mcp-use". The application it runs in
- * tells them apart.
- */
-function hostFromContext(host: string, ide?: string): string {
-  if (host === "mcp-use" && ide && /\bIBM Bob\b/i.test(ide)) return "ibm-bob";
-  return host;
-}
-
-export function productFor(host: string): string | undefined {
-  return PRODUCTS[host];
-}
 
 export function assertName(name: string, field = "agent name"): void {
   if (!NAME_RE.test(name)) throw new Error(`invalid ${field} "${name}": use lowercase letters, digits and dashes (max 32)`);
@@ -166,11 +175,19 @@ function hostMap(bridgeRootDir: string): Record<string, string> {
  * somebody else's seat, and is reported with `derived: true` so the first
  * connection from a new extension can be recorded and mapped deliberately.
  */
-export function resolveHostIdentity(bridgeRootDir: string, client: string, version?: string, ide?: string): HostIdentity {
-  const host = hostFromContext(slugify(client) || "unknown", ide);
+export function resolveHostIdentity(
+  bridgeRootDir: string,
+  client: string,
+  version?: string,
+  extension?: { id: string; displayName?: string }
+): HostIdentity {
+  const clientSlug = slugify(client) || "unknown";
+  const productSlug = extension?.displayName ? slugify(extension.displayName) : undefined;
+  const host = extension?.id ?? clientSlug;
   const map = hostMap(bridgeRootDir);
-  const mapped = map[host];
-  const name = mapped ?? host;
+  const mapped = map[host] ?? (productSlug ? map[productSlug] : undefined) ?? map[clientSlug];
+  const firstWord = extension?.displayName ? slugify(extension.displayName.split(/[\s–—-]+/)[0] ?? "") : "";
+  const name = mapped ?? (firstWord || clientSlug);
   return { client, ...(version ? { version } : {}), host, name, derived: mapped === undefined };
 }
 
@@ -283,9 +300,9 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
     /* first registration */
   }
   const info: AgentInfo = { name: agent, lastSeen: new Date().toISOString(), pid: process.pid };
-  for (const key of ["host", "hostVersion", "product", "productId", "ide"] as const) {
+  for (const key of IDENTITY_KEYS) {
     const value = meta[key] ?? prev[key];
-    if (value) info[key] = value;
+    if (value) (info as unknown as Record<string, unknown>)[key] = value;
   }
   // A weaker source never replaces a stronger one: an agent's guess about its
   // own model must not overwrite what the bridge read from its host.
@@ -299,7 +316,19 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
     info.llmSource = incoming;
   }
   writeAtomic(file, JSON.stringify(info));
+  if (identityDigest(info) !== identityDigest(prev)) {
+    appendAudit(ws, { event: "seat-identity", seat: agent, pid: process.pid, identity: identityOf(info) });
+  }
   return info;
+}
+
+function identityOf(info: Partial<AgentInfo>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of [...IDENTITY_KEYS, "llm", "llmSource"] as const) if (info[key] !== undefined) out[key] = info[key];
+  return out;
+}
+function identityDigest(info: Partial<AgentInfo>): string {
+  return crypto.createHash("sha256").update(canonical(identityOf(info))).digest("hex");
 }
 
 /**
@@ -374,6 +403,7 @@ export function sendMessage(
   const file = path.join(messagesDir(ws), `${lastStamp.toString().padStart(15, "0")}-${msg.id}.json`);
   writeAtomic(file, JSON.stringify(msg));
   heartbeat(ws, from);
+  appendAudit(ws, { event: "message-sent", seat: from, pid: process.pid, message: msg });
   return msg;
 }
 
@@ -417,6 +447,7 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
   if (opts.ack && unread.length > 0) {
     for (const m of unread) acked.add(m.id);
     saveAcked(ws, agent, acked);
+    appendAudit(ws, { event: "message-read", seat: agent, pid: process.pid, messageIds: unread.map((m) => m.id) });
   }
   heartbeat(ws, agent);
   return unread;
@@ -491,11 +522,12 @@ const LLM_HOW: Record<LlmSource, string> = {
 export function describeSeat(info: Pick<AgentInfo, "name"> & Partial<AgentInfo>): string {
   const what = info.product ?? info.host ?? "an agent";
   const id = info.productId ? ` (${info.productId})` : "";
+  const unverified = info.productVia === "client-reported" ? " (as the client reports itself; not corroborated)" : "";
   const where = info.ide ? ` running in ${info.ide}` : "";
   const model = info.llm
     ? `, model ${info.llm} (${LLM_HOW[info.llmSource ?? "declared"]})`
-    : ", model unknown: the host does not report it";
-  return `You are seat \`${info.name}\` on agent-bridge: ${what}${id}${where}${model}.`;
+    : ", model not disclosed by the host (it may route each request to a different model)";
+  return `You are seat \`${info.name}\` on agent-bridge: ${what}${id}${unverified}${where}${model}.`;
 }
 
 /** The standing rule every delivery repeats, because a model forgets who it is. */
@@ -540,8 +572,153 @@ export function deliveryFor(ws: string, me: string, messages: Message[]) {
 
 function pickIdentity(info: Partial<AgentInfo>) {
   const out: Record<string, string> = {};
-  for (const key of ["product", "productId", "ide", "llm", "llmSource"] as const) {
+  for (const key of ["product", "productId", "productVia", "ide", "llm", "llmSource"] as const) {
     if (info[key]) out[key] = info[key] as string;
   }
   return out;
+}
+
+
+// --- Audit trail -----------------------------------------------------------
+//
+// Every identity change, message sent and message read is appended to
+// <bridgeRoot>/audit/audit.jsonl. Each entry carries the sha256 of the entry
+// before it, so deleting, reordering or editing any entry breaks the chain at
+// that point and `verifyAudit` reports where. Entries carry the full message,
+// so the trail stands on its own if the mailbox is pruned.
+//
+// Several processes append (each agent's server, the CLI, the doorbell), so an
+// append takes an exclusive lock file; a lock older than 10 s is presumed
+// abandoned by a crashed writer and broken.
+
+export interface AuditEntry {
+  seq: number;
+  ts: string;
+  prev: string;
+  hash: string;
+  event: string;
+  [key: string]: unknown;
+}
+
+const GENESIS = "0".repeat(64);
+
+function auditDir(ws: string): string {
+  return path.join(bridgeRoot(ws), "audit");
+}
+export function auditFile(ws: string): string {
+  return path.join(auditDir(ws), "audit.jsonl");
+}
+
+/** JSON with keys sorted at every level, so a hash does not depend on key order. */
+export function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value as Record<string, unknown>)
+      .sort()
+      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function entryHash(entry: Omit<AuditEntry, "hash">): string {
+  return crypto.createHash("sha256").update(canonical(entry)).digest("hex");
+}
+
+function lastAuditEntry(file: string): AuditEntry | null {
+  try {
+    const size = fs.statSync(file).size;
+    if (size === 0) return null;
+    const length = Math.min(size, 1024 * 1024);
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buf, 0, length, size - length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString("utf8").trimEnd().split("\n");
+    return JSON.parse(lines[lines.length - 1]) as AuditEntry;
+  } catch {
+    return null;
+  }
+}
+
+function withLock<T>(lock: string, fn: () => T): T {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx"));
+      break;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
+      } catch {
+        /* released meanwhile */
+      }
+      if (Date.now() > deadline) throw new Error(`audit lock ${lock} is held`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lock);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** Append one event to the workspace's hash-chained audit trail. Never throws. */
+export function appendAudit(ws: string, event: { event: string; [key: string]: unknown }): AuditEntry | null {
+  try {
+    fs.mkdirSync(auditDir(ws), { recursive: true });
+    const file = auditFile(ws);
+    return withLock(`${file}.lock`, () => {
+      const last = lastAuditEntry(file);
+      const base = {
+        ...event,
+        seq: (last?.seq ?? 0) + 1,
+        ts: new Date().toISOString(),
+        prev: last?.hash ?? GENESIS,
+      };
+      const entry = { ...base, hash: entryHash(base) } as AuditEntry;
+      fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+      return entry;
+    });
+  } catch {
+    // Auditing must not stop agents talking; a gap shows up as a missing seq.
+    return null;
+  }
+}
+
+/** Check the whole chain. `brokenAt` is the first entry that fails, if any. */
+export function verifyAudit(ws: string): { ok: boolean; entries: number; brokenAt?: number; reason?: string } {
+  let text = "";
+  try {
+    text = fs.readFileSync(auditFile(ws), "utf8");
+  } catch {
+    return { ok: true, entries: 0 };
+  }
+  let prev = GENESIS;
+  let seq = 0;
+  const lines = text.split("\n").filter((l) => l.trim() !== "");
+  for (let i = 0; i < lines.length; i++) {
+    let entry: AuditEntry;
+    try {
+      entry = JSON.parse(lines[i]);
+    } catch {
+      return { ok: false, entries: lines.length, brokenAt: i + 1, reason: "unreadable entry" };
+    }
+    const { hash, ...rest } = entry;
+    if (entry.prev !== prev) return { ok: false, entries: lines.length, brokenAt: i + 1, reason: "previous hash does not match" };
+    if (entry.seq !== seq + 1) return { ok: false, entries: lines.length, brokenAt: i + 1, reason: `sequence ${entry.seq} after ${seq}` };
+    if (entryHash(rest) !== hash) return { ok: false, entries: lines.length, brokenAt: i + 1, reason: "entry altered" };
+    prev = hash;
+    seq = entry.seq;
+  }
+  return { ok: true, entries: lines.length };
 }

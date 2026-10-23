@@ -18,8 +18,11 @@ import {
   deliveryFor,
   describeSeat,
   resolveHostIdentity,
+  appendAudit,
+  verifyAudit,
+  auditFile,
 } from "../server/src/mailbox.js";
-import { ideFromCommand, extensionFromCommand, lastModelInTranscript } from "../server/src/host.js";
+import { appRootOf, readExtension, readIde, extensionDirOf, attributeClient, codexModel, lastModelInTranscript } from "../server/src/host.js";
 
 const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-"));
 
@@ -119,7 +122,7 @@ function startServer(agent: string | null, ws: string, extraEnv: Record<string, 
   const args = agent === null ? [SERVER, "--workspace", ws] : [SERVER, "--agent", agent, "--workspace", ws];
   // Hermetic: a caller's own seat, model or Claude Code session would otherwise leak into every test seat.
   const { AGENT_BRIDGE_NAME: _n, AGENT_BRIDGE_LLM: _l, CLAUDE_CODE_SESSION_ID: _s, CLAUDE_CONFIG_DIR: _c, ...inherited } = process.env;
-  const env = { ...inherited, ...extraEnv };
+  const env = { ...inherited, AGENT_BRIDGE_HOST_PROBE: "0", ...extraEnv };
   const proc = spawn(process.execPath, args, { env }) as ChildProcessWithoutNullStreams;
   let buf = "";
   const waiters = new Map<number, (v: any) => void>();
@@ -316,7 +319,8 @@ describe("agent-bridge addressing and identity", () => {
       describeSeat({ name: "zoo", product: "Zoo Code", ide: "IBM Bob - Insiders", llm: "openai/glm-5-3", llmSource: "detected" }),
       "You are seat `zoo` on agent-bridge: Zoo Code running in IBM Bob - Insiders, model openai/glm-5-3 (detected by the bridge from the host)."
     );
-    assert.match(describeSeat({ name: "bob", product: "IBM Bob" }), /model unknown/);
+    assert.match(describeSeat({ name: "bob", product: "IBM Bob" }), /model not disclosed by the host/);
+    assert.match(describeSeat({ name: "x", product: "mcp-use", productVia: "client-reported" }), /not corroborated/);
     assert.match(describeSeat({ name: "bob", llm: "claude-sonnet-4-5" }), /declared by the agent itself, not verified/);
   });
 
@@ -332,24 +336,107 @@ describe("agent-bridge addressing and identity", () => {
     assert.strictEqual(listAgents(ws).find((a) => a.name === "zoo")!.llmSource, "detected", "a plain heartbeat keeps it");
   });
 
-  it("recognises IBM Bob's agent, which introduces itself as the generic mcp-use library", () => {
+  it("names a seat by convention or from the product's own name, never from a product table", () => {
     const ws = tmpWs();
-    const inBob = resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5", "IBM Bob - Insiders");
-    assert.strictEqual(inBob.host, "ibm-bob");
-    assert.strictEqual(inBob.name, "bob");
-    assert.strictEqual(resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5", "Visual Studio Code").host, "mcp-use",
-      "outside IBM Bob, mcp-use is just a library and gets no one's seat");
+    const bob = resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5", { id: "ibm.bob-code", displayName: "IBM Bob" });
+    assert.strictEqual(bob.host, "ibm.bob-code", "the host is the attributed extension, not the library name");
+    assert.strictEqual(bob.name, "bob");
+    const codex = resolveHostIdentity(bridgeRoot(ws), "codex-mcp-client", "1", { id: "openai.chatgpt", displayName: "Codex – OpenAI’s coding agent" });
+    assert.strictEqual(codex.name, "codex", "an agent with no convention is named from its own displayName");
+    assert.strictEqual(codex.derived, true);
+    assert.strictEqual(resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5").name, "mcp-use",
+      "an unattributed library name gets no one's seat");
   });
 
-  it("reads the application and extension from the process tree", () => {
-    const helper = "/Applications/IBM Bob - Insiders.app/Contents/Frameworks/IBM Bob - Insiders Helper (Plugin).app/Contents/MacOS/IBM Bob - Insiders Helper (Plugin) --type=utility";
-    assert.strictEqual(ideFromCommand(helper), "IBM Bob - Insiders");
-    assert.strictEqual(ideFromCommand("/usr/share/code/code --type=extensionHost"), "Visual Studio Code");
-    assert.strictEqual(ideFromCommand("/usr/bin/node server.js"), undefined);
-    assert.strictEqual(
-      extensionFromCommand("/Users/x/.bobide-insiders/extensions/anthropic.claude-code-2.1.302-darwin-arm64/resources/native-binary/claude --verbose"),
-      "anthropic.claude-code 2.1.302"
-    );
+  it("finds the IDE and the extension from evidence on disk", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ab-host-"));
+    const app = path.join(root, "Some Editor.app");
+    const resources = path.join(app, "Contents", "Resources", "app");
+    fs.mkdirSync(path.join(resources, "extensions"), { recursive: true });
+    fs.writeFileSync(path.join(resources, "product.json"), JSON.stringify({ nameLong: "Some Editor", version: "9.9", dataFolderName: ".some-editor" }));
+    // A path with " - " in it, as "IBM Bob - Insiders" has, must not be cut short.
+    const helper = `${app.replace("Some Editor", "Some - Editor")}/Contents/Frameworks/Some - Editor Helper (Plugin).app/Contents/MacOS/Some - Editor Helper (Plugin)`;
+    assert.strictEqual(appRootOf(helper), app.replace("Some Editor", "Some - Editor"));
+    assert.strictEqual(appRootOf(`${app}/Contents/MacOS/Some Editor`), app);
+    const ide = readIde(app)!;
+    assert.strictEqual(ide.name, "Some Editor");
+    assert.strictEqual(ide.userExtensions, path.join(os.homedir(), ".some-editor", "extensions"));
+
+    const ext = path.join(root, "extensions", "acme.agent-1.2.3-darwin-arm64");
+    fs.mkdirSync(path.join(ext, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(ext, "package.json"), JSON.stringify({ publisher: "acme", name: "agent", version: "1.2.3", displayName: "Acme Agent" }));
+    assert.strictEqual(extensionDirOf(path.join(ext, "bin", "agent")), ext);
+
+    // A localised displayName is resolved from package.nls.json, as Zoo Code ships it.
+    fs.writeFileSync(path.join(ext, "package.json"), JSON.stringify({ publisher: "acme", name: "agent", displayName: "%extension.displayName%" }));
+    fs.writeFileSync(path.join(ext, "package.nls.json"), JSON.stringify({ "extension.displayName": "Acme Agent" }));
+    assert.strictEqual(readExtension(ext, "ancestry")?.displayName, "Acme Agent");
+  });
+
+  it("attributes a client name to the one installed extension that declares it, and refuses to guess", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ab-attr-"));
+    const make = (dir: string, displayName: string, code: string) => {
+      fs.mkdirSync(path.join(root, "ext", dir, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(root, "ext", dir, "package.json"),
+        JSON.stringify({ publisher: dir.split(".")[0], name: dir.split(".")[1], version: "1.0.0", displayName, main: "./dist/extension.js" }));
+      fs.writeFileSync(path.join(root, "ext", dir, "dist", "extension.js"), code);
+    };
+    make("ibm.bob-code", "IBM Bob", 'new Client({name:"mcp-use",title:"mcp-use",version:x})');
+    make("zoo.zoo-code", "Zoo Code", 'new Client({name:"Roo Code",version:v})');
+    make("roo.roo-cline", "Roo Code", 'new Client({name:"Roo Code",version:v})');
+    const ide = { name: "Some Editor", path: root, userExtensions: path.join(root, "ext") };
+    const bob = attributeClient("mcp-use", ide, path.join(root, "cache.json"));
+    assert.strictEqual(bob.extension?.id, "ibm.bob-code");
+    assert.strictEqual(bob.extension?.displayName, "IBM Bob");
+    assert.strictEqual(bob.extension?.via, "client-name");
+    assert.match(bob.extension?.manifestSha256 ?? "", /^[0-9a-f]{64}$/);
+    const roo = attributeClient("Roo Code", ide, path.join(root, "cache.json"));
+    assert.strictEqual(roo.extension, undefined, "two extensions declare it: ambiguous, so no attribution");
+    assert.deepStrictEqual(roo.candidates.sort(), ["roo.roo-cline", "zoo.zoo-code"]);
+    assert.ok(JSON.parse(fs.readFileSync(path.join(root, "cache.json"), "utf8"))["mcp-use"], "the search is cached");
+  });
+
+  it("reads Codex's model from its newest session log", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-codex-"));
+    const day = path.join(home, "sessions", "2026", "10", "23");
+    fs.mkdirSync(day, { recursive: true });
+    fs.mkdirSync(path.join(home, "sessions", "2026", "09", "01"), { recursive: true });
+    fs.writeFileSync(path.join(home, "sessions", "2026", "09", "01", "old.jsonl"), '{"model":"older-model"}\n');
+    fs.writeFileSync(path.join(day, "rollout.jsonl"), '{"type":"turn_context","payload":{"model":"model-a"}}\n{"type":"turn_context","payload":{"model":"model-b"}}\n');
+    assert.strictEqual(codexModel({ CODEX_HOME: home }), "model-b");
+  });
+
+  it("keeps a hash-chained audit trail that shows tampering", () => {
+    const ws = tmpWs();
+    heartbeat(ws, "zoo", { product: "Zoo Code", productVia: "host-api" });
+    const m = sendMessage(ws, "claude", "zoo", "apply CR-0001");
+    readInbox(ws, "zoo", { ack: true });
+    const events = fs.readFileSync(auditFile(ws), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepStrictEqual(events.map((e) => e.event).filter((e) => e !== "seat-identity"), ["message-sent", "message-read"]);
+    assert.strictEqual(events.find((e) => e.event === "message-sent").message.body, "apply CR-0001", "the trail holds the message itself");
+    assert.deepStrictEqual(events.find((e) => e.event === "message-read").messageIds, [m.id]);
+    assert.ok(events.some((e) => e.event === "seat-identity" && e.seat === "zoo" && e.identity.product === "Zoo Code"));
+    assert.deepStrictEqual(verifyAudit(ws), { ok: true, entries: events.length });
+
+    heartbeat(ws, "zoo", {});
+    assert.strictEqual(verifyAudit(ws).entries, events.length, "an unchanged identity is not re-audited on every heartbeat");
+
+    const lines = fs.readFileSync(auditFile(ws), "utf8").trim().split("\n");
+    const sentAt = lines.findIndex((l) => JSON.parse(l).event === "message-sent");
+    const forged = JSON.parse(lines[sentAt]);
+    forged.message = { ...forged.message, body: "something else" };
+    const tampered = [...lines];
+    tampered[sentAt] = JSON.stringify(forged);
+    fs.writeFileSync(auditFile(ws), tampered.join("\n") + "\n");
+    const broken = verifyAudit(ws);
+    assert.strictEqual(broken.ok, false);
+    assert.strictEqual(broken.brokenAt, sentAt + 1);
+    assert.strictEqual(broken.reason, "entry altered");
+
+    const deleted = lines.filter((_, i) => i !== sentAt);
+    fs.writeFileSync(auditFile(ws), deleted.join("\n") + "\n");
+    assert.strictEqual(verifyAudit(ws).ok, false, "a deleted entry breaks the chain");
+    assert.ok(appendAudit(ws, { event: "test" }), "appending still works");
   });
 
   it("takes Claude Code's model from the last API response, not from a tool's input", () => {
@@ -375,7 +462,8 @@ describe("agent-bridge addressing and identity", () => {
       const who = await claude.call("whoami", {});
       assert.strictEqual(who.data.you.llm, "claude-opus-5-5");
       assert.strictEqual(who.data.you.llmSource, "detected");
-      assert.strictEqual(who.data.you.product, "Claude Code");
+      assert.strictEqual(who.data.you.product, "claude-code", "with no extension evidence, only the client's own name");
+      assert.strictEqual(who.data.you.productVia, "client-reported");
       assert.match(who.data.you.summary, /You are seat `claude`/);
       await claude.call("send", { to: "*", body: "FYI: CR-0001 raised" });
       const inbox = await zoo.call("read_inbox", {});

@@ -132,7 +132,20 @@ async function activate(context) {
   const product = pkg.displayName || zooExtId;
   const productId = pkg.version ? `${zooExtId} ${pkg.version}` : zooExtId;
   const ide = (vscode.env && vscode.env.appName) || undefined;
-  let identity = { host: mb.slugify(product) || "zoo", product, productId, ...(ide ? { ide } : {}) };
+  // Read through the editor's own extension API, the strongest evidence of what Zoo is.
+  let identity = {
+    host: zooExtId,
+    product,
+    productId,
+    productVia: "host-api",
+    ...(ide ? { ide } : {}),
+    ...(vscode.version ? { ideVersion: vscode.version } : {}),
+    evidence: {
+      osUser: require("node:os").userInfo().username,
+      hostname: require("node:os").hostname(),
+      ...(zooExt && zooExt.extensionPath ? { extensionPath: zooExt.extensionPath } : {}),
+    },
+  };
   let identityAt = 0;
   function refreshIdentity() {
     if (Date.now() - identityAt < 10000) return identity;

@@ -59,13 +59,13 @@ import {
   resolveHostIdentity,
   recordUnknownHost,
   retireSeat,
-  productFor,
   deliveryFor,
   addressFor,
   type HostIdentity,
   type SeatMeta,
 } from "./mailbox.js";
-import { detectAncestry, claudeCodeModel } from "./host.js";
+import * as os from "node:os";
+import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
 
 export * from "./mailbox.js";
 
@@ -87,8 +87,17 @@ if (override !== "") assertName(override);
 
 let seat = override;
 let hostId: HostIdentity | null = null;
-const ancestry = detectAncestry();
+// AGENT_BRIDGE_HOST_PROBE=0 turns off the process-tree probe, for tests that
+// must not inherit the identity of whatever launched them.
+const ancestry = process.env.AGENT_BRIDGE_HOST_PROBE === "0" ? { chain: [] } : detectAncestry();
 const configuredLlm = arg("llm") ?? process.env.AGENT_BRIDGE_LLM ?? "";
+// The extension behind this process: from an ancestor's folder if there is
+// one, else attributed from the client name once the handshake supplies it.
+let extension: ExtensionInfo | undefined = ancestry.extensionDir ? readExtension(ancestry.extensionDir, "ancestry") : undefined;
+let candidates: string[] | undefined;
+
+/** Stronger ways of knowing the product outrank weaker ones; a doorbell's API read beats inference. */
+const VIA_RANK = { "client-reported": 0, "client-name": 1, ancestry: 2, "host-api": 3 } as const;
 
 /** Everything the bridge knows about this seat, read fresh where it can change. */
 function seatMeta(): SeatMeta {
@@ -96,15 +105,29 @@ function seatMeta(): SeatMeta {
   if (hostId) {
     meta.host = hostId.host;
     if (hostId.version) meta.hostVersion = hostId.version;
-    const product = productFor(hostId.host);
-    // "Roo Code" is also what its forks report; a doorbell that knows the real
-    // product (Zoo Code) has recorded it, and this generic name must not replace it.
-    const recorded = seat ? listAgents(workspace).find((a) => a.name === seat)?.product : undefined;
-    if (product && !(hostId.host === "roo-code" && recorded)) meta.product = product;
+    const via = extension?.via ?? "client-reported";
+    const recorded = seat ? listAgents(workspace).find((a) => a.name === seat) : undefined;
+    if (!recorded?.productVia || VIA_RANK[recorded.productVia] <= VIA_RANK[via]) {
+      meta.product = extension?.displayName ?? extension?.id ?? hostId.client;
+      if (extension) meta.productId = extension.version ? `${extension.id} ${extension.version}` : extension.id;
+      meta.productVia = via;
+    }
   }
-  if (ancestry.ide) meta.ide = ancestry.ide;
-  if (ancestry.extension) meta.productId = ancestry.extension;
-  const detected = hostId?.host === "claude-code" ? claudeCodeModel() : undefined;
+  if (ancestry.ide) {
+    meta.ide = ancestry.ide.name;
+    if (ancestry.ide.version) meta.ideVersion = ancestry.ide.version;
+  }
+  meta.evidence = {
+    ...(hostId ? { client: hostId.client, ...(hostId.version ? { clientVersion: hostId.version } : {}) } : {}),
+    osUser: os.userInfo().username,
+    hostname: os.hostname(),
+    chain: ancestry.chain.map((l) => l.exe),
+    ...(extension ? { extensionPath: extension.path, ...(extension.manifestSha256 ? { manifestSha256: extension.manifestSha256 } : {}) } : {}),
+    ...(candidates ? { candidates } : {}),
+  };
+  // Read the model from the record the agent's own host keeps, chosen by
+  // evidence: a Claude Code session id, or a Codex agent binary above us.
+  const detected = process.env.CLAUDE_CODE_SESSION_ID ? claudeCodeModel() : ancestry.codex ? codexModel() : undefined;
   if (detected) {
     meta.llm = detected;
     meta.llmSource = "detected";
@@ -133,7 +156,7 @@ const fail = (e: unknown) => ({
   isError: true as const,
 });
 const server = new McpServer(
-  { name: "mcp-agent-bridge", version: "0.4.0" },
+  { name: "mcp-agent-bridge", version: "0.5.0" },
   {
     instructions:
       "agent-bridge connects the agents working in this workspace. Call 'whoami' to learn which seat, " +
@@ -332,7 +355,12 @@ server.server.oninitialized = () => {
   try {
     const client = server.server.getClientVersion();
     if (client?.name) {
-      hostId = resolveHostIdentity(bridgeRoot(workspace), client.name, client.version, ancestry.ide);
+      if (!extension) {
+        const found = attributeClient(client.name, ancestry.ide, `${bridgeRoot(workspace)}/attribution-cache.json`);
+        extension = found.extension;
+        candidates = found.candidates;
+      }
+      hostId = resolveHostIdentity(bridgeRoot(workspace), client.name, client.version, extension);
       if (hostId.derived) recordUnknownHost(bridgeRoot(workspace), hostId);
       if (seat === "") {
         // The seat this host used last time beats the mapped default, so a

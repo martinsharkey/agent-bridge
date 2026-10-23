@@ -8,6 +8,7 @@
 //   agent-bridge inbox                            unread messages for me (marks them read)
 //   agent-bridge watch                            exit when an unsolicited message arrives (for background use)
 //   agent-bridge agents | transcript [n] | session-start
+//   agent-bridge audit verify | audit tail [n]   check or read the hash-chained audit trail
 //
 // Identity: $AGENT_BRIDGE_NAME (required; no default).
 // Workspace: --workspace <dir>, else $CLAUDE_PROJECT_DIR, else git top-level, else cwd.
@@ -184,13 +185,22 @@ else if (cmd === "watch") {
   }
 } else if (cmd === "session-start") {
   const unread = me ? mb.readInbox(ws, me).length : 0;
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host, a.llm].filter(Boolean).join(", ") || "unknown"}) ${a.alive ? "live" : "offline"}`).join("; ") || "none yet";
+  const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.alive ? "live" : "offline"}`).join("; ") || "none yet";
   console.log(
     `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask zoo "<request>" [seconds].`
   );
+} else if (cmd === "audit" && a1 === "verify") {
+  const r = mb.verifyAudit(ws);
+  out({ file: mb.auditFile(ws), ...r });
+  process.exit(r.ok ? 0 : 1);
+} else if (cmd === "audit" && a1 === "tail") {
+  let lines = [];
+  try { lines = fs.readFileSync(mb.auditFile(ws), "utf8").trim().split("\n"); } catch { /* no trail yet */ }
+  out(lines.slice(-Number(a2 || 20)).filter(Boolean).map((l) => JSON.parse(l)));
 } else {
-  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start");
+  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n]");
   process.exit(64);
 }
