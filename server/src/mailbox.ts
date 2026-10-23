@@ -35,11 +35,29 @@ export interface AgentInfo {
   /** The extension/host this agent runs in, as reported over MCP initialize. */
   host?: string;
   hostVersion?: string;
+  /** The product the agent is, as a person would name it: "Zoo Code", "Claude Code", "IBM Bob". */
+  product?: string;
+  /** The extension id and version, when known: "zoocodeorganization.zoo-code 3.83.1". */
+  productId?: string;
+  /** The application the agent runs inside: "IBM Bob - Insiders", "Visual Studio Code". */
+  ide?: string;
   /** The model behind the seat. A seat keeps its name when its model changes. */
   llm?: string;
+  /**
+   * Where `llm` came from, strongest first. An agent often does not know which
+   * model it is, so a value the bridge read from the host outranks one the agent
+   * declared about itself, and a declaration never overwrites a detection.
+   */
+  llmSource?: LlmSource;
   /** Computed by listAgents from `pid`; never persisted. */
   alive?: boolean;
 }
+
+export type LlmSource = "detected" | "configured" | "declared";
+const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detected: 2 };
+
+/** Seat metadata a heartbeat may carry. */
+export type SeatMeta = Partial<Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "ide" | "llm" | "llmSource">>;
 
 /** What the MCP client told us about itself during initialize. */
 export interface HostIdentity {
@@ -72,6 +90,28 @@ const DEFAULT_HOSTS: Record<string, string> = {
   "ibm-bob": "bob",
   bob: "bob",
 };
+
+/** Host slug → the product name a person would use for it. */
+const PRODUCTS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  "zoo-code": "Zoo Code",
+  "roo-code": "Roo Code (or a fork of it, such as Zoo Code)",
+  "ibm-bob": "IBM Bob",
+};
+
+/**
+ * Some agents report a generic MCP library instead of themselves: IBM Bob's
+ * built-in agent introduces itself as "mcp-use". The application it runs in
+ * tells them apart.
+ */
+function hostFromContext(host: string, ide?: string): string {
+  if (host === "mcp-use" && ide && /\bIBM Bob\b/i.test(ide)) return "ibm-bob";
+  return host;
+}
+
+export function productFor(host: string): string | undefined {
+  return PRODUCTS[host];
+}
 
 export function assertName(name: string, field = "agent name"): void {
   if (!NAME_RE.test(name)) throw new Error(`invalid ${field} "${name}": use lowercase letters, digits and dashes (max 32)`);
@@ -126,8 +166,8 @@ function hostMap(bridgeRootDir: string): Record<string, string> {
  * somebody else's seat, and is reported with `derived: true` so the first
  * connection from a new extension can be recorded and mapped deliberately.
  */
-export function resolveHostIdentity(bridgeRootDir: string, client: string, version?: string): HostIdentity {
-  const host = slugify(client) || "unknown";
+export function resolveHostIdentity(bridgeRootDir: string, client: string, version?: string, ide?: string): HostIdentity {
+  const host = hostFromContext(slugify(client) || "unknown", ide);
   const map = hostMap(bridgeRootDir);
   const mapped = map[host];
   const name = mapped ?? host;
@@ -232,7 +272,7 @@ export function isPidAlive(pid: number): boolean {
  * plain heartbeat from a later send never erases the host or model recorded at
  * registration.
  */
-export function heartbeat(ws: string, agent: string, meta: Partial<Pick<AgentInfo, "host" | "hostVersion" | "llm">> = {}): AgentInfo {
+export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): AgentInfo {
   assertName(agent);
   ensureDirs(ws);
   const file = path.join(agentsDir(ws), `${agent}.json`);
@@ -242,14 +282,22 @@ export function heartbeat(ws: string, agent: string, meta: Partial<Pick<AgentInf
   } catch {
     /* first registration */
   }
-  const info: AgentInfo = {
-    name: agent,
-    lastSeen: new Date().toISOString(),
-    pid: process.pid,
-    ...(meta.host ?? prev.host ? { host: meta.host ?? prev.host } : {}),
-    ...(meta.hostVersion ?? prev.hostVersion ? { hostVersion: meta.hostVersion ?? prev.hostVersion } : {}),
-    ...(meta.llm ?? prev.llm ? { llm: meta.llm ?? prev.llm } : {}),
-  };
+  const info: AgentInfo = { name: agent, lastSeen: new Date().toISOString(), pid: process.pid };
+  for (const key of ["host", "hostVersion", "product", "productId", "ide"] as const) {
+    const value = meta[key] ?? prev[key];
+    if (value) info[key] = value;
+  }
+  // A weaker source never replaces a stronger one: an agent's guess about its
+  // own model must not overwrite what the bridge read from its host.
+  const incoming = meta.llm ? (meta.llmSource ?? "declared") : undefined;
+  const keepPrev = prev.llm && (!incoming || LLM_RANK[incoming] < LLM_RANK[prev.llmSource ?? "declared"]);
+  if (keepPrev) {
+    info.llm = prev.llm;
+    info.llmSource = prev.llmSource ?? "declared";
+  } else if (meta.llm && incoming) {
+    info.llm = meta.llm;
+    info.llmSource = incoming;
+  }
   writeAtomic(file, JSON.stringify(info));
   return info;
 }
@@ -296,6 +344,8 @@ export function listAgents(ws: string): AgentInfo[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+let lastStamp = 0;
+
 export function sendMessage(
   ws: string,
   from: string,
@@ -317,8 +367,11 @@ export function sendMessage(
     ...(opts.subject ? { subject: opts.subject } : {}),
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
   };
-  // Filename sorts chronologically; id suffix keeps it unique.
-  const file = path.join(messagesDir(ws), `${Date.now().toString().padStart(15, "0")}-${msg.id}.json`);
+  // Filename sorts chronologically; id suffix keeps it unique. Two sends in one
+  // millisecond would otherwise sort by their random ids, so this process's
+  // stamps never repeat or go backwards.
+  lastStamp = Math.max(Date.now(), lastStamp + 1);
+  const file = path.join(messagesDir(ws), `${lastStamp.toString().padStart(15, "0")}-${msg.id}.json`);
   writeAtomic(file, JSON.stringify(msg));
   heartbeat(ws, from);
   return msg;
@@ -425,4 +478,70 @@ export function replyTo(ws: string, from: string, messageId: string, body: strin
 export function transcript(ws: string, limit: number): Message[] {
   const all = allMessages(ws);
   return all.slice(Math.max(0, all.length - limit));
+}
+
+
+const LLM_HOW: Record<LlmSource, string> = {
+  detected: "detected by the bridge from the host",
+  configured: "configured for this seat",
+  declared: "declared by the agent itself, not verified",
+};
+
+/** One sentence telling an agent who it is on the bridge. */
+export function describeSeat(info: Pick<AgentInfo, "name"> & Partial<AgentInfo>): string {
+  const what = info.product ?? info.host ?? "an agent";
+  const id = info.productId ? ` (${info.productId})` : "";
+  const where = info.ide ? ` running in ${info.ide}` : "";
+  const model = info.llm
+    ? `, model ${info.llm} (${LLM_HOW[info.llmSource ?? "declared"]})`
+    : ", model unknown: the host does not report it";
+  return `You are seat \`${info.name}\` on agent-bridge: ${what}${id}${where}${model}.`;
+}
+
+/** The standing rule every delivery repeats, because a model forgets who it is. */
+export function seatRule(name: string): string {
+  return (
+    `Act only as ${name}. Never sign, confirm, record or apply anything under another seat's name, ` +
+    `including the name of the agent who sent you a message; where a command asks who is acting, give ${name}.`
+  );
+}
+
+export interface Delivered extends Message {
+  /** "you" for a message sent to this seat, "all seats" for a broadcast. */
+  addressedTo: "you" | "all seats";
+  /** True only for a message this seat should act on. */
+  forYou: boolean;
+  note: string;
+}
+
+/** Mark each message with whether it is for this seat to act on, and why. */
+export function addressFor(me: string, m: Message): Delivered {
+  if (m.to === me) {
+    return { ...m, addressedTo: "you", forYou: true, note: `Sent to you (${me}) by ${m.from}. Act on it as ${me}.` };
+  }
+  return {
+    ...m,
+    addressedTo: "all seats",
+    forYou: false,
+    note:
+      `Broadcast by ${m.from} to every seat: for information only. Do not act on it unless the text asks ` +
+      `${me} by name; if you are unsure, ask ${m.from} directly instead of acting.`,
+  };
+}
+
+/** What a seat receives: who it is, then its messages, each marked for it or not. */
+export function deliveryFor(ws: string, me: string, messages: Message[]) {
+  const info = listAgents(ws).find((a) => a.name === me) ?? { name: me };
+  return {
+    you: { seat: me, ...pickIdentity(info), summary: describeSeat(info), rule: seatRule(me) },
+    messages: messages.map((m) => addressFor(me, m)),
+  };
+}
+
+function pickIdentity(info: Partial<AgentInfo>) {
+  const out: Record<string, string> = {};
+  for (const key of ["product", "productId", "ide", "llm", "llmSource"] as const) {
+    if (info[key]) out[key] = info[key] as string;
+  }
+  return out;
 }

@@ -50,10 +50,37 @@ model behind it: Zoo pointed at an Anthropic model is still `zoo`. Resolution, h
 
 An unrecognised client keeps its own slugified name (`Gemini CLI` → `gemini-cli`) rather than taking
 another agent's seat, and is recorded in `hosts-seen.json` so you can map it deliberately. Generic MCP
-client libraries (for example `mcp-use`) are deliberately **not** mapped by default: map them per
-workspace in `hosts.json`, or have the agent call `discover`.
+client libraries (for example `mcp-use`) are **not** mapped on their own. The one exception is IBM Bob,
+whose agent introduces itself as `mcp-use`: when the application around it is IBM Bob, it takes `bob`.
 
-- `whoami` / `list_agents` show each seat's `host`, `hostVersion`, declared `llm` and `alive`
+## Who an agent is, and who a message is for
+
+An agent often cannot say which product it runs in or which model it is, so the bridge finds out and
+tells it. Each seat record carries:
+
+| Field | Meaning | Source |
+|---|---|---|
+| `product` | "Claude Code", "Zoo Code", "IBM Bob" | the MCP client name; for Zoo, the doorbell reads the extension's `displayName` |
+| `productId` | extension id and version | the process the server was launched from, or the doorbell |
+| `ide` | "IBM Bob - Insiders", "Visual Studio Code" | the process tree (the enclosing `.app`, or a known editor executable) |
+| `llm`, `llmSource` | the model, and how the bridge knows it | `detected` (Claude Code's session transcript; Zoo's settings via its API), else `configured` (`--llm` / `$AGENT_BRIDGE_LLM`), else `declared` (the agent's own `discover`) |
+
+A declared model never overwrites a detected one. IBM Bob does not expose its model locally, so set
+`AGENT_BRIDGE_LLM` in its MCP server config or let it declare one.
+
+Every delivery repeats the identity and marks each message:
+
+- `read_inbox` and `wait_for_messages` return `{ you, messages }`. `you.summary` reads like "You are seat
+  `zoo` on agent-bridge: Zoo Code running in IBM Bob - Insiders, model openai/glm-5-3 (detected …)", and
+  `you.rule` says to act only as that seat and never under another seat's name.
+- Each message has `addressedTo` (`"you"` or `"all seats"`), `forYou` and a `note`. A broadcast is
+  information: act on it only if it asks you by name.
+- The Zoo doorbell starts a task only for a message sent to `zoo`. Broadcasts are marked read and logged,
+  never run. Every task opens with Zoo's identity and says the requester is another agent.
+- The CLI's `wake`, `watch`, `inbox` and `session-start` print the same identity and mark each message
+  `TO YOU` or `BROADCAST, information only`.
+
+- `whoami` / `list_agents` show each seat's identity, `host`, `hostVersion` and `alive`
   (from its pid). A seat whose process has gone is listed `alive: false`, not hidden.
 - `discover { name, llm? }` claims or renames a seat and retires the one the process held before.
 - Seats registered through the CLI record the short-lived CLI process, so they show `alive: false`

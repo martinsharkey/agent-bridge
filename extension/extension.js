@@ -11,9 +11,16 @@
 // - Mailbox: ./mailbox.js, a copy of server/build/mailbox.js made by `npm run setup` (ESM, loaded with import()).
 //
 // Behaviour: on start, announces "bridge up" to all agents; then for each
-// message addressed to "zoo" (oldest first, one at a time, only while Zoo is
+// message sent directly to "zoo" (oldest first, one at a time, only while Zoo is
 // idle) starts a Zoo task with the message text, and writes Zoo's completion
-// result back as a reply. A Zoo follow-up question is forwarded to the sender;
+// result back as a reply. A broadcast is never a task: it is marked read and
+// logged, because a broadcast is information for every seat, not a request.
+//
+// Zoo is not told by its host which seat it holds or which model it is, so the
+// doorbell tells it: the seat record carries the product (the extension's
+// displayName), the application (vscode.env.appName) and the model read from
+// Zoo's own settings (getConfiguration), and every task Zoo is given opens with
+// that identity and the rule that it acts only as itself. A Zoo follow-up question is forwarded to the sender;
 // the sender's reply to that question is passed back into Zoo.
 
 const vscode = require("vscode");
@@ -119,6 +126,24 @@ async function activate(context) {
   }
   out.appendLine(`Using agent extension: ${zooExtId}`);
 
+  // --- Who Zoo is, for the seat record and every task ---
+  const zooExt = vscode.extensions.getExtension(zooExtId);
+  const pkg = (zooExt && zooExt.packageJSON) || {};
+  const product = pkg.displayName || zooExtId;
+  const productId = pkg.version ? `${zooExtId} ${pkg.version}` : zooExtId;
+  const ide = (vscode.env && vscode.env.appName) || undefined;
+  let identity = { host: mb.slugify(product) || "zoo", product, productId, ...(ide ? { ide } : {}) };
+  let identityAt = 0;
+  function refreshIdentity() {
+    if (Date.now() - identityAt < 10000) return identity;
+    identityAt = Date.now();
+    const model = zooModel(zoo);
+    identity = { ...identity, ...(model ? { llm: model, llmSource: "detected" } : {}) };
+    return identity;
+  }
+  const seatInfo = () => mb.listAgents(ws).find((a) => a.name === AGENT) || { name: AGENT, ...identity };
+  const youAre = () => `${mb.describeSeat(seatInfo())} ${mb.seatRule(AGENT)}`;
+
   // --- Zoo state tracking ---
   // Zoo state: "idle" only once observed idle; at activation an open task means wait (never evict).
   let state = "unknown";
@@ -149,7 +174,7 @@ async function activate(context) {
     if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
     if (message.type === "ask" && message.ask === "completion_result") finish(lastText.get(taskId) ?? "(no result text)");
     if (message.type === "ask" && message.ask === "followup" && !current.question) {
-      const q = mb.sendMessage(ws, AGENT, current.msg.from, `Zoo has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
+      const q = mb.sendMessage(ws, AGENT, current.msg.from, `zoo (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
         subject: "zoo-question",
       });
       current.question = q.id;
@@ -182,7 +207,7 @@ async function activate(context) {
 
   async function tick() {
     try {
-      mb.heartbeat(ws, AGENT);
+      mb.heartbeat(ws, AGENT, refreshIdentity());
       if (current) {
         // Zoo waiting on a human for >20 s (and not a forwarded question)? Tell the requester once.
         const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
@@ -206,11 +231,16 @@ async function activate(context) {
         return;
       }
       if (!(stackEmpty() || state === "idle")) return; // never evict work in progress
-      const next = mb.readInbox(ws, AGENT, { filter: (m) => !m.replyTo })[0];
+      // A broadcast is information for every seat, never a task for Zoo.
+      const broadcasts = mb.readInbox(ws, AGENT, { ack: true, filter: (m) => m.to !== AGENT });
+      for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
+      const next = mb.readInbox(ws, AGENT, { filter: (m) => m.to === AGENT && !m.replyTo })[0];
       if (!next) return;
       mb.readInbox(ws, AGENT, { ack: true, filter: (m) => m.id === next.id });
       const text =
-        `Request from ${next.from} via agent-bridge (message id ${next.id}). ` +
+        `${youAre()}\n\n` +
+        `This request was sent to you, ${AGENT}, by the seat ${next.from} via agent-bridge (message id ${next.id}). ` +
+        `${next.from} is another agent, not you. ` +
         `Work in ${ws}. Plain commands only: no pipes, no &&, no 2>&1. Do not run git. ` +
         `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
         `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
@@ -284,7 +314,7 @@ async function activate(context) {
   if (repairedAtStart.length) out.appendLine(`restored alwaysAllow for agent-bridge tools: ${repairedAtStart.join(", ")}`);
 
   // Announce: the bridge (and Zoo) are back.
-  mb.heartbeat(ws, AGENT);
+  mb.heartbeat(ws, AGENT, refreshIdentity());
   try {
     mb.sendMessage(ws, AGENT, "*", "BRIDGE UP: Zoo is reachable via agent-bridge in this workspace. Use ask/send to 'zoo'.", { subject: "bridge-up" });
   } catch (e) {
@@ -292,6 +322,27 @@ async function activate(context) {
   }
   log(`active for ${ws}`);
   timer = setInterval(tick, 1000);
+}
+
+/**
+ * The model Zoo is set to use, as "<provider>/<model>", read from its settings.
+ * Zoo keeps one model field per provider (apiModelId for Anthropic,
+ * openAiModelId, openRouterModelId, …), so pick the one named for the active
+ * provider and fall back to apiModelId.
+ */
+function zooModel(zoo) {
+  try {
+    if (typeof zoo.getConfiguration !== "function") return undefined;
+    const cfg = zoo.getConfiguration() || {};
+    const provider = String(cfg.apiProvider || "");
+    const squash = (k) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const key = Object.keys(cfg).find((k) => /ModelId$/.test(k) && cfg[k] && squash(k) === `${squash(provider)}modelid`);
+    const model = (key && cfg[key]) || cfg.apiModelId;
+    if (!model) return undefined;
+    return provider ? `${provider}/${model}` : String(model);
+  } catch {
+    return undefined;
+  }
 }
 
 function deactivate() {

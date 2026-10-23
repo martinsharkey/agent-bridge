@@ -110,13 +110,23 @@ if (cmd === "init") {
 
 const mb = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
 const ws = workspace();
+// Who this seat is, as the bridge recorded it, and the rule it acts under.
+const youAre = (seat) => {
+  const info = mb.listAgents(ws).find((a) => a.name === seat) ?? { name: seat };
+  return `${mb.describeSeat(info)} ${mb.seatRule(seat)}`;
+};
+const line = (seat, m) => {
+  const d = mb.addressFor(seat, m);
+  const tag = d.forYou ? "TO YOU" : "BROADCAST, information only";
+  return `- ${tag} from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`;
+};
 
 if (cmd === "ask") {
   const r = await mb.ask(ws, requireMe(), a1, body(a2), Number(a3 || 3600) * 1000);
   out(r);
   process.exit(r.reply ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
-else if (cmd === "inbox") out(mb.readInbox(ws, requireMe(), { ack: true }));
+else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
@@ -124,7 +134,14 @@ else if (cmd === "watch") {
   for (;;) {
     const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
     if (waiting.length > 0) {
-      out(waiting.map((m) => ({ id: m.id, from: m.from, subject: m.subject, body: m.body.slice(0, 800) })));
+      const seat = requireMe();
+      out({
+        you: youAre(seat),
+        messages: waiting.map((m) => {
+          const d = mb.addressFor(seat, m);
+          return { id: m.id, from: m.from, addressedTo: d.addressedTo, forYou: d.forYou, note: d.note, subject: m.subject, body: m.body.slice(0, 800) };
+        }),
+      });
       process.exit(0);
     }
     await new Promise((r) => setTimeout(r, 1000));
@@ -154,17 +171,22 @@ else if (cmd === "watch") {
     if (fresh.length > 0) {
       for (const m of fresh) woken.add(m.id);
       fs.writeFileSync(wokenFile, JSON.stringify([...woken].slice(-500)));
-      const lines = fresh.map((m) => `- from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`);
-      process.stdout.write(`agent-bridge: ${fresh.length} new message(s) for ${seat}. Read them with the read_inbox tool and act on them.\n${lines.join("\n")}\n`);
+      const lines = fresh.map((m) => line(seat, m));
+      const direct = fresh.filter((m) => m.to === seat).length;
+      process.stdout.write(
+        `agent-bridge: ${fresh.length} new message(s), ${direct} sent to you. ${youAre(seat)}\n` +
+          `Read them with the read_inbox tool. Act on the ones sent to you; broadcasts are information unless they ask ${seat} by name.\n` +
+          `${lines.join("\n")}\n`
+      );
       process.exit(2);
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
 } else if (cmd === "session-start") {
   const unread = me ? mb.readInbox(ws, me).length : 0;
-  const agents = mb.listAgents(ws).map((a) => `${a.name}${a.host ? `/${a.host}` : ""} ${a.alive ? "live" : "offline"}`).join(", ") || "none yet";
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host, a.llm].filter(Boolean).join(", ") || "unknown"}) ${a.alive ? "live" : "offline"}`).join("; ") || "none yet";
   console.log(
-    `[agent-bridge] Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
+    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask zoo "<request>" [seconds].`
   );

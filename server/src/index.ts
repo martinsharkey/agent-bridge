@@ -19,6 +19,14 @@
  * inheriting another agent's seat, and is recorded in hosts-seen.json so the
  * mapping can be completed from fact.
  *
+ * Who the seat *is* goes further than its name, because a model often cannot
+ * say which product it runs in or which model it is: the bridge records the
+ * product, the application around it (from the process tree) and the model
+ * (read from the host where it can be, else configured with --llm /
+ * $AGENT_BRIDGE_LLM, else whatever the agent declares). Every delivery repeats
+ * that identity and marks each message as sent to this seat or broadcast, so
+ * an agent never mistakes a broadcast, or another seat's request, for its own.
+ *
  * Workspace: --workspace, else $CLAUDE_PROJECT_DIR (set by Claude Code for MCP
  * servers), else the nearest ancestor holding .agent-bridge/.
  * The identity is fixed per process; callers cannot send as another agent.
@@ -51,9 +59,13 @@ import {
   resolveHostIdentity,
   recordUnknownHost,
   retireSeat,
+  productFor,
+  deliveryFor,
+  addressFor,
   type HostIdentity,
-  type Message,
+  type SeatMeta,
 } from "./mailbox.js";
+import { detectAncestry, claudeCodeModel } from "./host.js";
 
 export * from "./mailbox.js";
 
@@ -75,6 +87,33 @@ if (override !== "") assertName(override);
 
 let seat = override;
 let hostId: HostIdentity | null = null;
+const ancestry = detectAncestry();
+const configuredLlm = arg("llm") ?? process.env.AGENT_BRIDGE_LLM ?? "";
+
+/** Everything the bridge knows about this seat, read fresh where it can change. */
+function seatMeta(): SeatMeta {
+  const meta: SeatMeta = {};
+  if (hostId) {
+    meta.host = hostId.host;
+    if (hostId.version) meta.hostVersion = hostId.version;
+    const product = productFor(hostId.host);
+    // "Roo Code" is also what its forks report; a doorbell that knows the real
+    // product (Zoo Code) has recorded it, and this generic name must not replace it.
+    const recorded = seat ? listAgents(workspace).find((a) => a.name === seat)?.product : undefined;
+    if (product && !(hostId.host === "roo-code" && recorded)) meta.product = product;
+  }
+  if (ancestry.ide) meta.ide = ancestry.ide;
+  if (ancestry.extension) meta.productId = ancestry.extension;
+  const detected = hostId?.host === "claude-code" ? claudeCodeModel() : undefined;
+  if (detected) {
+    meta.llm = detected;
+    meta.llmSource = "detected";
+  } else if (configuredLlm) {
+    meta.llm = configuredLlm;
+    meta.llmSource = "configured";
+  }
+  return meta;
+}
 
 /** The seat this process holds, or an error telling the caller how to get one. */
 function requireSeat(): string {
@@ -83,6 +122,7 @@ function requireSeat(): string {
       "No identity set: this client sent no usable clientInfo and no --agent was given. Call 'discover' with your agent name."
     );
   }
+  heartbeat(workspace, seat, seatMeta());
   return seat;
 }
 
@@ -92,9 +132,16 @@ const fail = (e: unknown) => ({
   content: [{ type: "text" as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }],
   isError: true as const,
 });
-const brief = (m: Message) => m;
-
-const server = new McpServer({ name: "mcp-agent-bridge", version: "0.2.0" });
+const server = new McpServer(
+  { name: "mcp-agent-bridge", version: "0.4.0" },
+  {
+    instructions:
+      "agent-bridge connects the agents working in this workspace. Call 'whoami' to learn which seat, " +
+      "product and model you are. Every message you receive is marked addressedTo 'you' or 'all seats' " +
+      "and forYou true or false: act only on messages that are for you, treat broadcasts as information, " +
+      "and never act, sign or record anything under another seat's name.",
+  }
+);
 
 server.registerTool(
   "discover",
@@ -105,7 +152,7 @@ server.registerTool(
       "Call it to rename this seat, or when 'whoami' reports no identity. " +
       "The name is remembered against this host so restarts rejoin the same seat. " +
       "Declare 'llm' to tell other agents which model is behind the seat — the seat keeps " +
-      "its name when the model changes.",
+      "its name when the model changes. A model the bridge detected from the host outranks a declared one.",
     inputSchema: {
       name: z.string().describe("Your agent name (lowercase letters, digits, dashes; max 32 chars). E.g. 'bob', 'zoo', 'claude'."),
       llm: z.string().optional().describe("Optional model behind this seat, e.g. 'claude-opus-5', 'glm-5-3'."),
@@ -117,7 +164,7 @@ server.registerTool(
       const previous = seat;
       seat = name;
       writeAgentName(bridgeRoot(workspace), name, hostId?.host);
-      const info = heartbeat(workspace, name, { ...(llm ? { llm } : {}), ...(hostId ? { host: hostId.host, hostVersion: hostId.version } : {}) });
+      const info = heartbeat(workspace, name, { ...seatMeta(), ...(llm ? { llm, llmSource: "declared" as const } : {}) });
       // A rename retires the seat this process held, rather than leaving it listed as alive.
       if (previous !== "" && previous !== name) retireSeat(workspace, previous);
       return ok({ registered: info, host: hostId, workspace, agents: listAgents(workspace) });
@@ -131,15 +178,15 @@ server.registerTool(
   "whoami",
   {
     description:
-      "Return this agent's seat, the extension it is running on, the workspace mailbox path, " +
-      "and every registered agent with whether its process is still alive.",
+      "Who you are on the bridge: your seat, the product and application you run in, and your model " +
+      "(with how the bridge knows it). Also the workspace mailbox path and every registered agent with " +
+      "whether its process is still alive.",
     inputSchema: {},
   },
   async () => {
     try {
       const identity = requireSeat();
-      heartbeat(workspace, identity);
-      return ok({ agent: identity, host: hostId, workspace, agents: listAgents(workspace) });
+      return ok({ agent: identity, you: deliveryFor(workspace, identity, []).you, host: hostId, workspace, agents: listAgents(workspace) });
     } catch (e) {
       return fail(e);
     }
@@ -149,7 +196,9 @@ server.registerTool(
 server.registerTool(
   "send",
   {
-    description: "Send a message to another agent in this workspace (or '*' to broadcast). Returns the message id.",
+    description:
+      "Send a message to another agent in this workspace (or '*' to broadcast). Returns the message id. " +
+      "Address a request to the one seat that should act on it: a broadcast reaches every seat as information only.",
     inputSchema: {
       to: z.string().describe("Recipient agent name (e.g. 'claude', 'zoo', 'bob') or '*' for all agents"),
       body: z.string().describe("Message text"),
@@ -159,7 +208,7 @@ server.registerTool(
   async ({ to, body, subject }) => {
     try {
       const identity = requireSeat();
-      return ok(brief(sendMessage(workspace, identity, to, body, { subject })));
+      return ok(sendMessage(workspace, identity, to, body, { subject }));
     } catch (e) {
       return fail(e);
     }
@@ -169,13 +218,15 @@ server.registerTool(
 server.registerTool(
   "read_inbox",
   {
-    description: "Return unread messages addressed to this agent without waiting. Set ack=true to mark them read.",
+    description:
+      "Return unread messages for this agent without waiting, with who you are. Each message says whether it " +
+      "was sent to you (forYou: true) or broadcast to all seats (information only). Set ack=true to mark them read.",
     inputSchema: { ack: z.boolean().optional().describe("Mark returned messages as read (default true)") },
   },
   async ({ ack }) => {
     try {
       const identity = requireSeat();
-      return ok(readInbox(workspace, identity, { ack: ack ?? true }));
+      return ok(deliveryFor(workspace, identity, readInbox(workspace, identity, { ack: ack ?? true })));
     } catch (e) {
       return fail(e);
     }
@@ -186,7 +237,8 @@ server.registerTool(
   "wait_for_messages",
   {
     description:
-      "Block until at least one unread message arrives for this agent (returned and marked read) or the timeout passes (returns []). Use this to listen.",
+      "Block until at least one unread message arrives for this agent (returned and marked read) or the timeout " +
+      "passes (no messages). Returns who you are and each message marked as sent to you or broadcast. Use this to listen.",
     inputSchema: {
       timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_S).optional().describe("Maximum seconds to wait (default 300)"),
     },
@@ -194,7 +246,7 @@ server.registerTool(
   async ({ timeoutSeconds }) => {
     try {
       const identity = requireSeat();
-      return ok(await waitForMessages(workspace, identity, (timeoutSeconds ?? 300) * 1000));
+      return ok(deliveryFor(workspace, identity, await waitForMessages(workspace, identity, (timeoutSeconds ?? 300) * 1000)));
     } catch (e) {
       return fail(e);
     }
@@ -216,7 +268,8 @@ server.registerTool(
   async ({ to, body, subject, timeoutSeconds }) => {
     try {
       const identity = requireSeat();
-      return ok(await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject));
+      const result = await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject);
+      return ok({ ...result, reply: result.reply ? addressFor(identity, result.reply) : null });
     } catch (e) {
       return fail(e);
     }
@@ -235,7 +288,7 @@ server.registerTool(
   async ({ messageId, body }) => {
     try {
       const identity = requireSeat();
-      return ok(brief(replyTo(workspace, identity, messageId, body)));
+      return ok(replyTo(workspace, identity, messageId, body));
     } catch (e) {
       return fail(e);
     }
@@ -279,7 +332,7 @@ server.server.oninitialized = () => {
   try {
     const client = server.server.getClientVersion();
     if (client?.name) {
-      hostId = resolveHostIdentity(bridgeRoot(workspace), client.name, client.version);
+      hostId = resolveHostIdentity(bridgeRoot(workspace), client.name, client.version, ancestry.ide);
       if (hostId.derived) recordUnknownHost(bridgeRoot(workspace), hostId);
       if (seat === "") {
         // The seat this host used last time beats the mapped default, so a
@@ -289,7 +342,7 @@ server.server.oninitialized = () => {
     }
     if (seat !== "") {
       assertName(seat);
-      heartbeat(workspace, seat, hostId ? { host: hostId.host, hostVersion: hostId.version } : {});
+      heartbeat(workspace, seat, seatMeta());
       writeAgentName(bridgeRoot(workspace), seat, hostId?.host);
     }
   } catch {

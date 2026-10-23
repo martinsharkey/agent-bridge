@@ -34,6 +34,7 @@ class FakeZoo extends EventEmitter {
     return id;
   }
   async sendMessage() {}
+  getConfiguration() { return { apiProvider: "openai", openAiModelId: "glm-5-3", apiModelId: "unused" }; }
   getCurrentTaskStack() { return this.stack; }
   say(taskId: string, say: string, text: string) { this.emit("message", { taskId, message: { type: "say", say, text } }); }
   ask(taskId: string, ask: string, text = "") { this.emit("message", { taskId, message: { type: "ask", ask, text } }); }
@@ -47,7 +48,12 @@ function setup() {
   const fakeVscode = {
     window: { createOutputChannel: () => ({ appendLine: () => {} }), showInformationMessage: () => {} },
     workspace: { workspaceFolders: [{ uri: { fsPath: ws } }] },
-    extensions: { getExtension: (id: string) => (id === "zoocodeorganization.zoo-code" ? { isActive: true, exports: zoo } : undefined), all: [] },
+    extensions: {
+      getExtension: (id: string) =>
+        id === "zoocodeorganization.zoo-code" ? { isActive: true, exports: zoo, packageJSON: { displayName: "Zoo Code", version: "3.83.1" } } : undefined,
+      all: [],
+    },
+    env: { appName: "IBM Bob - Insiders" },
     commands: { registerCommand: () => ({ dispose() {} }) },
   };
   return { ws, zoo, fakeVscode };
@@ -108,6 +114,33 @@ describe("agent-bridge extension (fake Zoo)", () => {
       zoo.ask("task-1", "completion_result");
       await until(() => mb.transcript(ws, 50).some((m: any) => m.replyTo === req.id));
       assert.strictEqual(mb.transcript(ws, 50).find((m: any) => m.replyTo === req.id).body, "the result");
+    } finally { ext.deactivate(); }
+  });
+
+  it("never turns a broadcast into a Zoo task", async () => {
+    const { ws, zoo, ext, mb } = await start();
+    try {
+      mb.sendMessage(ws, "claude", "*", "CR-0001 raised; claude applies it");
+      await sleep(1500);
+      assert.strictEqual(zoo.tasks.length, 0, "a broadcast is information, not a request to zoo");
+      assert.strictEqual(mb.readInbox(ws, "zoo").length, 0, "it is marked read so it is not reconsidered");
+      mb.sendMessage(ws, "claude", "zoo", "now a real request");
+      await until(() => zoo.tasks.length === 1);
+    } finally { ext.deactivate(); }
+  });
+
+  it("tells Zoo who it is, and that the requester is someone else", async () => {
+    const { ws, zoo, ext, mb } = await start();
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "apply the change");
+      await until(() => zoo.tasks.length === 1);
+      const text = zoo.tasks[0];
+      assert.match(text, /You are seat `zoo` on agent-bridge: Zoo Code \(zoocodeorganization\.zoo-code 3\.83\.1\) running in IBM Bob - Insiders, model openai\/glm-5-3 \(detected/);
+      assert.match(text, /Act only as zoo/);
+      assert.match(text, /claude is another agent, not you/);
+      const seat = mb.listAgents(ws).find((a: any) => a.name === "zoo");
+      assert.strictEqual(seat.product, "Zoo Code");
+      assert.strictEqual(seat.llm, "openai/glm-5-3");
     } finally { ext.deactivate(); }
   });
 

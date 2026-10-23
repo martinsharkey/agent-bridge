@@ -2,7 +2,7 @@
   "name": "agent-bridge",
   "displayName": "Agent Bridge",
   "description": "Per-window doorbell connecting the workspace agent-bridge mailbox to Zoo Code, so other agents (e.g. Claude Code) can prompt Zoo synchronously.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "martinsharkey",
   "license": "UNLICENSED",
   "private": true,

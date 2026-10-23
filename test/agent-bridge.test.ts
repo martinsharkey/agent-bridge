@@ -14,7 +14,12 @@ import {
   heartbeat,
   transcript,
   bridgeRoot,
+  addressFor,
+  deliveryFor,
+  describeSeat,
+  resolveHostIdentity,
 } from "../server/src/mailbox.js";
+import { ideFromCommand, extensionFromCommand, lastModelInTranscript } from "../server/src/host.js";
 
 const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-"));
 
@@ -110,10 +115,11 @@ describe("agent-bridge mailbox (direct import)", () => {
 // --- End-to-end: two real MCP server processes over stdio ---
 const SERVER = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../server/build/index.js");
 
-function startServer(agent: string | null, ws: string) {
+function startServer(agent: string | null, ws: string, extraEnv: Record<string, string> = {}) {
   const args = agent === null ? [SERVER, "--workspace", ws] : [SERVER, "--agent", agent, "--workspace", ws];
-  // Hermetic: a caller's own AGENT_BRIDGE_NAME would otherwise override every test seat.
-  const { AGENT_BRIDGE_NAME: _ignored, ...env } = process.env;
+  // Hermetic: a caller's own seat, model or Claude Code session would otherwise leak into every test seat.
+  const { AGENT_BRIDGE_NAME: _n, AGENT_BRIDGE_LLM: _l, CLAUDE_CODE_SESSION_ID: _s, CLAUDE_CONFIG_DIR: _c, ...inherited } = process.env;
+  const env = { ...inherited, ...extraEnv };
   const proc = spawn(process.execPath, args, { env }) as ChildProcessWithoutNullStreams;
   let buf = "";
   const waiters = new Map<number, (v: any) => void>();
@@ -165,9 +171,11 @@ describe("agent-bridge MCP servers (end-to-end over stdio)", () => {
       );
       const asking = claude.call("ask", { to: "zoo", body: "status?", timeoutSeconds: 10 });
       const inbox = await zoo.call("wait_for_messages", { timeoutSeconds: 10 });
-      assert.strictEqual(inbox.data.length, 1);
-      assert.strictEqual(inbox.data[0].from, "claude", "sender identity comes from the server process, not the caller");
-      await zoo.call("reply", { messageId: inbox.data[0].id, body: "all good" });
+      assert.strictEqual(inbox.data.messages.length, 1);
+      assert.strictEqual(inbox.data.messages[0].from, "claude", "sender identity comes from the server process, not the caller");
+      assert.strictEqual(inbox.data.messages[0].forYou, true, "a request sent to zoo is marked for zoo");
+      assert.strictEqual(inbox.data.you.seat, "zoo", "every delivery says who the reader is");
+      await zoo.call("reply", { messageId: inbox.data.messages[0].id, body: "all good" });
       const res = await asking;
       assert.strictEqual(res.data.reply.body, "all good");
       const bad = await claude.call("send", { to: "../etc", body: "x" });
@@ -282,6 +290,101 @@ describe("agent-bridge seat discovery", () => {
     } finally {
       main.proc.kill();
       second.proc.kill();
+    }
+  });
+});
+
+// --- Routing: a message says who it is for, and the reader is told who it is ---
+describe("agent-bridge addressing and identity", () => {
+  it("marks a direct message for its recipient and a broadcast as information for everyone", () => {
+    const ws = tmpWs();
+    const direct = sendMessage(ws, "claude", "zoo", "apply CR-0001");
+    const broadcast = sendMessage(ws, "claude", "*", "CR-0002 raised");
+    assert.strictEqual(addressFor("zoo", direct).forYou, true);
+    const b = addressFor("zoo", broadcast);
+    assert.strictEqual(b.forYou, false, "a broadcast is never a request to one seat");
+    assert.strictEqual(b.addressedTo, "all seats");
+    assert.match(b.note, /information only/);
+    const d = deliveryFor(ws, "zoo", readInbox(ws, "zoo"));
+    assert.deepStrictEqual(d.messages.map((m) => m.forYou), [true, false]);
+    assert.match(d.you.rule, /Act only as zoo/);
+    assert.match(d.you.rule, /another seat's name/);
+  });
+
+  it("tells a seat what it is, and says so when the model is unknown", () => {
+    assert.strictEqual(
+      describeSeat({ name: "zoo", product: "Zoo Code", ide: "IBM Bob - Insiders", llm: "openai/glm-5-3", llmSource: "detected" }),
+      "You are seat `zoo` on agent-bridge: Zoo Code running in IBM Bob - Insiders, model openai/glm-5-3 (detected by the bridge from the host)."
+    );
+    assert.match(describeSeat({ name: "bob", product: "IBM Bob" }), /model unknown/);
+    assert.match(describeSeat({ name: "bob", llm: "claude-sonnet-4-5" }), /declared by the agent itself, not verified/);
+  });
+
+  it("never lets a model an agent declares replace one the bridge detected", () => {
+    const ws = tmpWs();
+    heartbeat(ws, "zoo", { llm: "openai/glm-5-3", llmSource: "detected" });
+    heartbeat(ws, "zoo", { llm: "claude-opus-5", llmSource: "declared" });
+    const zoo = listAgents(ws).find((a) => a.name === "zoo")!;
+    assert.strictEqual(zoo.llm, "openai/glm-5-3");
+    heartbeat(ws, "zoo", { llm: "openai/gpt-6-luna", llmSource: "detected" });
+    assert.strictEqual(listAgents(ws).find((a) => a.name === "zoo")!.llm, "openai/gpt-6-luna", "a new detection does replace it");
+    heartbeat(ws, "zoo", {});
+    assert.strictEqual(listAgents(ws).find((a) => a.name === "zoo")!.llmSource, "detected", "a plain heartbeat keeps it");
+  });
+
+  it("recognises IBM Bob's agent, which introduces itself as the generic mcp-use library", () => {
+    const ws = tmpWs();
+    const inBob = resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5", "IBM Bob - Insiders");
+    assert.strictEqual(inBob.host, "ibm-bob");
+    assert.strictEqual(inBob.name, "bob");
+    assert.strictEqual(resolveHostIdentity(bridgeRoot(ws), "mcp-use", "2.2.5", "Visual Studio Code").host, "mcp-use",
+      "outside IBM Bob, mcp-use is just a library and gets no one's seat");
+  });
+
+  it("reads the application and extension from the process tree", () => {
+    const helper = "/Applications/IBM Bob - Insiders.app/Contents/Frameworks/IBM Bob - Insiders Helper (Plugin).app/Contents/MacOS/IBM Bob - Insiders Helper (Plugin) --type=utility";
+    assert.strictEqual(ideFromCommand(helper), "IBM Bob - Insiders");
+    assert.strictEqual(ideFromCommand("/usr/share/code/code --type=extensionHost"), "Visual Studio Code");
+    assert.strictEqual(ideFromCommand("/usr/bin/node server.js"), undefined);
+    assert.strictEqual(
+      extensionFromCommand("/Users/x/.bobide-insiders/extensions/anthropic.claude-code-2.1.302-darwin-arm64/resources/native-binary/claude --verbose"),
+      "anthropic.claude-code 2.1.302"
+    );
+  });
+
+  it("takes Claude Code's model from the last API response, not from a tool's input", () => {
+    const text = [
+      JSON.stringify({ type: "assistant", message: { model: "claude-opus-5", content: [] } }),
+      JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5", content: [{ type: "tool_use", input: { model: "opus" } }] } }),
+    ].join("\n");
+    assert.strictEqual(lastModelInTranscript(text), "claude-opus-5-5");
+  });
+
+  it("over MCP: reports the detected Claude Code model and marks a broadcast as not for the reader", async () => {
+    const ws = tmpWs();
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), "ab-claude-config-"));
+    const session = "0f0e0d0c-1111-2222-3333-444455556666";
+    fs.mkdirSync(path.join(config, "projects", "-some-project"), { recursive: true });
+    fs.writeFileSync(path.join(config, "projects", "-some-project", `${session}.jsonl`),
+      JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5" } }) + "\n");
+    const claude = startServer(null, ws, { CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: session });
+    const zoo = startServer(null, ws, { AGENT_BRIDGE_LLM: "openai/glm-5-3" });
+    try {
+      await claude.init("claude-code");
+      await zoo.init("Zoo Code");
+      const who = await claude.call("whoami", {});
+      assert.strictEqual(who.data.you.llm, "claude-opus-5-5");
+      assert.strictEqual(who.data.you.llmSource, "detected");
+      assert.strictEqual(who.data.you.product, "Claude Code");
+      assert.match(who.data.you.summary, /You are seat `claude`/);
+      await claude.call("send", { to: "*", body: "FYI: CR-0001 raised" });
+      const inbox = await zoo.call("read_inbox", {});
+      assert.strictEqual(inbox.data.messages[0].forYou, false);
+      assert.strictEqual(inbox.data.you.llm, "openai/glm-5-3");
+      assert.strictEqual(inbox.data.you.llmSource, "configured");
+    } finally {
+      claude.proc.kill();
+      zoo.proc.kill();
     }
   });
 });
