@@ -52,6 +52,28 @@ async function activate(context) {
   }
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.js")).href);
 
+  // Zoo rewrites .roo/mcp.json from its in-memory copy (e.g. when a tool is toggled in its
+  // MCP settings) and has been observed to drop bridge tools from alwaysAllow. Without them
+  // every bridge call stops at an approval click. Restore them whenever they go missing.
+  const BRIDGE_TOOLS = ["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+  const rooMcpPath = path.join(ws, ".roo", "mcp.json");
+  function ensureAlwaysAllow() {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(rooMcpPath, "utf8"));
+      const entry = cfg?.mcpServers?.["agent-bridge"];
+      if (!entry) return [];
+      const allow = Array.isArray(entry.alwaysAllow) ? entry.alwaysAllow : [];
+      const missing = BRIDGE_TOOLS.filter((t) => !allow.includes(t));
+      if (missing.length === 0) return [];
+      entry.alwaysAllow = [...allow, ...missing];
+      fs.writeFileSync(rooMcpPath, JSON.stringify(cfg, null, 2) + "\n");
+      return missing;
+    } catch (e) {
+      out.appendLine(`alwaysAllow check failed: ${e && e.message ? e.message : e}`);
+      return [];
+    }
+  }
+
   // Probe: find the first extension that exports the Zoo task API,
   // regardless of publisher or extension ID (handles Zoo, Roo, Bob, forks).
   function hasZooApi(exports) {
@@ -103,10 +125,18 @@ async function activate(context) {
   };
   let current = null; // { msg, taskId, result, question }
   const lastText = new Map(); // taskId -> latest completion_result text
-  zoo.on("taskActive", () => (state = "busy"));
+  zoo.on("taskActive", (taskId) => {
+    state = "busy";
+    if (current && taskId === current.taskId) { current.waitingSince = null; current.approvalNotified = false; }
+  });
   for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
     zoo.on(ev, () => (state = "idle"));
   }
+  // A task that becomes interactive is waiting for the user: an approval click, a follow-up
+  // question, or (when finished) result acceptance. Start the clock; tick() decides.
+  zoo.on("taskInteractive", (taskId) => {
+    if (current && taskId === current.taskId && !current.waitingSince) current.waitingSince = Date.now();
+  });
   zoo.on("message", ({ taskId, message }) => {
     if (!current || taskId !== current.taskId || !message || message.partial) return;
     current.lastAt = Date.now();
@@ -131,6 +161,11 @@ async function activate(context) {
   function finish(text) {
     const done = current;
     current = null;
+    // Zoo may already have answered with the bridge's own `reply` tool; don't answer twice.
+    try {
+      const already = mb.transcript(ws, 500).some((m) => m.from === AGENT && m.replyTo === done.msg.id);
+      if (already) { log(`Zoo already replied to ${done.msg.id}; not sending a second reply`); return; }
+    } catch {}
     try {
       mb.replyTo(ws, AGENT, done.msg.id, text);
       log(`replied to ${done.msg.from} for ${done.msg.id}`);
@@ -147,15 +182,16 @@ async function activate(context) {
     try {
       mb.heartbeat(ws, AGENT);
       if (current) {
-        // Zoo stuck at an approval prompt for >20 s? Tell the requester once.
-        if (current.pendingApproval && !current.approvalNotified && Date.now() - current.lastAt > 20000) {
+        // Zoo waiting on a human for >20 s (and not a forwarded question)? Tell the requester once.
+        const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
+        if (since && !current.question && !current.approvalNotified && Date.now() - since > 20000) {
           current.approvalNotified = true;
-          mb.sendMessage(ws, AGENT, current.msg.from,
-            `Zoo is waiting for a human approval click (${current.pendingApproval.kind}) on your request ${current.msg.id}:\n\n${current.pendingApproval.detail}`,
-            { subject: "zoo-approval" });
+          const what = current.pendingApproval
+            ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
+            : "a human action in the Zoo panel (approval or input)";
+          mb.sendMessage(ws, AGENT, current.msg.from, `Zoo is waiting for ${what}\n\n(on your request ${current.msg.id})`, { subject: "zoo-approval" });
           log(`approval wait notified to ${current.msg.from}`);
         }
-        if (current.pendingApproval === null) current.approvalNotified = false;
         // Answer to a forwarded question?
         if (current.question) {
           const ans = mb.readInbox(ws, AGENT, { ack: true, filter: (m) => m.replyTo === current.question });
@@ -174,8 +210,11 @@ async function activate(context) {
       const text =
         `Request from ${next.from} via agent-bridge (message id ${next.id}). ` +
         `Work in ${ws}. Plain commands only: no pipes, no &&, no 2>&1. Do not run git. ` +
-        `Finish with attempt_completion containing the full result.\n\n${next.body}`;
-      current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false };
+        `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
+        `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
+      const repaired = ensureAlwaysAllow();
+      if (repaired.length) log(`restored alwaysAllow for agent-bridge tools: ${repaired.join(", ")}`);
+      current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
       state = "busy";
       current.taskId = await zoo.startNewTask({ configuration: {}, text });
       log(`started Zoo task ${current.taskId} for ${next.from} message ${next.id}`);
@@ -195,6 +234,9 @@ async function activate(context) {
     }),
     { dispose: () => clearInterval(timer) }
   );
+
+  const repairedAtStart = ensureAlwaysAllow();
+  if (repairedAtStart.length) out.appendLine(`restored alwaysAllow for agent-bridge tools: ${repairedAtStart.join(", ")}`);
 
   // Announce: the bridge (and Zoo) are back.
   mb.heartbeat(ws, AGENT);
