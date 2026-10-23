@@ -139,3 +139,32 @@ approval button (the extension tells the requester when that happens).
 ```bash
 npm run setup && npm test
 ```
+
+## Updates
+
+Deployed copies update themselves from **release tags** on this repository. Pushes to `main` are not
+deployed until they are tagged.
+
+What the extension does (one minute after VS Code starts, then every 6 hours, or on demand with
+**Agent Bridge: Check for updates**):
+
+1. `git fetch --tags` in `~/.agent-bridge`; if the highest `vX.Y.Z` tag is newer than the installed
+   `package.json` version, clone that tag into `~/.agent-bridge-staging`.
+2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` and `npm test`
+   there. If anything fails, the update is discarded and the installed version keeps running.
+3. Wait until no bridge request is in flight, then swap: the live clone moves to
+   `~/.agent-bridge-previous`, the staged clone becomes `~/.agent-bridge`.
+4. Re-run `init` for the workspace (idempotent), reinstall the extension VSIX, broadcast
+   `BRIDGE UPDATED vA -> vB` to all agents, and ask before reloading the window.
+
+CLI and hooks use the new version at once; MCP servers on their next restart; the extension after the
+reload. Only one VS Code window per machine updates at a time (lock file). **Agent Bridge: Roll back to
+previous version** swaps `~/.agent-bridge-previous` back in.
+
+### Releasing
+
+```bash
+# bump "version" in package.json (and extension/package.json) to X.Y.Z, commit, then:
+npm run setup && npm test
+git tag vX.Y.Z && git push origin main --tags
+```

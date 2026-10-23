@@ -33,6 +33,8 @@ const ZOO_IDS = [
 const AGENT = "zoo";
 
 let timer;
+let updateTimer;
+let firstCheck;
 let out;
 
 async function activate(context) {
@@ -227,7 +229,50 @@ async function activate(context) {
     }
   }
 
+  // --- Self-updater: follow release tags on the bridge's git remote ---
+  const { Updater, defaultHome } = require("./updater.js");
+  const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
+  const updater = new Updater({
+    home,
+    log,
+    isIdle: () => !current,
+    workspaces: () => [ws],
+    installVsix: async (vsix) => {
+      await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsix));
+    },
+    promptReload: async (version) => {
+      const pick = await vscode.window.showInformationMessage(
+        `Agent Bridge updated to ${version}. Reload the window to run the new extension (CLI, hooks and server are already updated).`,
+        "Reload Window", "Later");
+      if (pick === "Reload Window") await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    },
+    announce: (version, from) => {
+      try {
+        mb.sendMessage(ws, AGENT, "*", `BRIDGE UPDATED: ${from} -> ${version}. Reconnect the agent-bridge MCP server to load the new server build.`, { subject: "bridge-updated" });
+      } catch (e) { log(`update announce failed: ${e.message}`); }
+    },
+  });
+  const checkForUpdates = async (manual) => {
+    const r = await updater.check();
+    log(`update check: ${JSON.stringify(r)}`);
+    if (manual) {
+      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
+        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+        "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+      if (msg) vscode.window.showInformationMessage(msg);
+    }
+  };
+  firstCheck = setTimeout(() => checkForUpdates(false), 60 * 1000);
+  updateTimer = setInterval(() => checkForUpdates(false), 6 * 60 * 60 * 1000);
+
   context.subscriptions.push(
+    vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
+    vscode.commands.registerCommand("agentBridge.rollback", async () => {
+      const r = await updater.rollback();
+      log(`rollback: ${JSON.stringify(r)}`);
+      if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
+    }),
+    { dispose: () => { clearInterval(updateTimer); clearTimeout(firstCheck); } },
     vscode.commands.registerCommand("agentBridge.status", () => {
       const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ");
       vscode.window.showInformationMessage(`Agent bridge: ${current ? `working on ${current.msg.id}` : stackEmpty() || state === "idle" ? "Zoo idle — ready" : "waiting: Zoo has an open task (finish it or start a New Task)"} · agents: ${agents}`);
@@ -251,6 +296,8 @@ async function activate(context) {
 
 function deactivate() {
   clearInterval(timer);
+  clearInterval(updateTimer);
+  clearTimeout(firstCheck);
 }
 
 module.exports = { activate, deactivate };
