@@ -116,7 +116,7 @@ async function activate(context) {
         : null;
     if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
     if (message.type === "ask" && message.ask === "completion_result") finish(lastText.get(taskId) ?? "(no result text)");
-    if (message.type === "ask" && message.ask === "followup") {
+    if (message.type === "ask" && message.ask === "followup" && !current.question) {
       const q = mb.sendMessage(ws, AGENT, current.msg.from, `Zoo has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
         subject: "zoo-question",
       });
