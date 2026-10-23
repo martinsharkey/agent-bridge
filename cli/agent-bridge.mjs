@@ -32,7 +32,7 @@ function workspace() {
     return process.cwd();
   }
 }
-const me = process.env.AGENT_BRIDGE_NAME || "claude";
+const me = process.env.AGENT_BRIDGE_NAME || "bob";
 const out = (x) => console.log(JSON.stringify(x, null, 2));
 const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
 

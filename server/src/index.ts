@@ -28,6 +28,10 @@ import {
   ask,
   replyTo,
   transcript,
+  discoverWorkspace,
+  readAgentName,
+  writeAgentName,
+  bridgeRoot,
   type Message,
 } from "./mailbox.js";
 
@@ -38,9 +42,19 @@ function arg(name: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
 
-const agent = arg("agent") ?? process.env.AGENT_BRIDGE_NAME ?? "";
-const workspace = path.resolve(arg("workspace") ?? process.env.CLAUDE_PROJECT_DIR ?? process.cwd());
-assertName(agent);
+// Resolve workspace: explicit arg > CLAUDE_PROJECT_DIR > walk up from cwd looking for .agent-bridge/
+const rawWorkspace = arg("workspace") ?? process.env.CLAUDE_PROJECT_DIR;
+const workspace = rawWorkspace
+  ? path.resolve(rawWorkspace)
+  : (discoverWorkspace() ?? path.resolve(process.cwd()));
+
+// Resolve agent identity: explicit arg > env var > persisted .name file in the mailbox
+const rawAgent = arg("agent") ?? process.env.AGENT_BRIDGE_NAME ?? "";
+const persistedName = rawAgent === "" ? readAgentName(bridgeRoot(workspace)) : null;
+const agent = rawAgent !== "" ? rawAgent : (persistedName ?? "");
+
+// Only validate now if we have an identity — if not, a `discover` tool call will set it
+if (agent !== "") assertName(agent);
 
 const MAX_WAIT_S = 3600;
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
@@ -50,15 +64,43 @@ const fail = (e: unknown) => ({
 });
 const brief = (m: Message) => m;
 
-const server = new McpServer({ name: "mcp-agent-bridge", version: "0.1.0" });
+const server = new McpServer({ name: "mcp-agent-bridge", version: "0.2.0" });
+
+server.registerTool(
+  "discover",
+  {
+    description:
+      "Register this agent on the bridge and discover who else is present. " +
+      "Call this first if you have no pre-configured --agent identity. " +
+      "Provide your name; it is persisted in the workspace mailbox so future restarts " +
+      "find it automatically without needing --agent. Returns workspace path and all registered agents.",
+    inputSchema: {
+      name: z.string().describe("Your agent name (lowercase letters, digits, dashes; max 32 chars). E.g. 'bob', 'zoo', 'gemini'."),
+    },
+  },
+  async ({ name }) => {
+    try {
+      assertName(name);
+      // Mutate the runtime identity for this process
+      (globalThis as Record<string, unknown>)["_bridgeAgent"] = name;
+      writeAgentName(bridgeRoot(workspace), name);
+      heartbeat(workspace, name);
+      return ok({ registered: name, workspace, agents: listAgents(workspace) });
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
 
 server.registerTool(
   "whoami",
   { description: "Return this agent's bridge identity, workspace mailbox path and registered agents.", inputSchema: {} },
   async () => {
     try {
-      heartbeat(workspace, agent);
-      return ok({ agent, workspace, agents: listAgents(workspace) });
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      heartbeat(workspace, identity);
+      return ok({ agent: identity, workspace, agents: listAgents(workspace) });
     } catch (e) {
       return fail(e);
     }
@@ -77,7 +119,9 @@ server.registerTool(
   },
   async ({ to, body, subject }) => {
     try {
-      return ok(brief(sendMessage(workspace, agent, to, body, { subject })));
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      return ok(brief(sendMessage(workspace, identity, to, body, { subject })));
     } catch (e) {
       return fail(e);
     }
@@ -92,7 +136,9 @@ server.registerTool(
   },
   async ({ ack }) => {
     try {
-      return ok(readInbox(workspace, agent, { ack: ack ?? true }));
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      return ok(readInbox(workspace, identity, { ack: ack ?? true }));
     } catch (e) {
       return fail(e);
     }
@@ -110,7 +156,9 @@ server.registerTool(
   },
   async ({ timeoutSeconds }) => {
     try {
-      return ok(await waitForMessages(workspace, agent, (timeoutSeconds ?? 300) * 1000));
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      return ok(await waitForMessages(workspace, identity, (timeoutSeconds ?? 300) * 1000));
     } catch (e) {
       return fail(e);
     }
@@ -131,7 +179,9 @@ server.registerTool(
   },
   async ({ to, body, subject, timeoutSeconds }) => {
     try {
-      return ok(await ask(workspace, agent, to, body, (timeoutSeconds ?? 300) * 1000, subject));
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      return ok(await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject));
     } catch (e) {
       return fail(e);
     }
@@ -149,7 +199,9 @@ server.registerTool(
   },
   async ({ messageId, body }) => {
     try {
-      return ok(brief(replyTo(workspace, agent, messageId, body)));
+      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
+      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      return ok(brief(replyTo(workspace, identity, messageId, body)));
     } catch (e) {
       return fail(e);
     }
@@ -183,5 +235,5 @@ server.registerTool(
   }
 );
 
-heartbeat(workspace, agent);
+if (agent !== "") heartbeat(workspace, agent);
 await server.connect(new StdioServerTransport());

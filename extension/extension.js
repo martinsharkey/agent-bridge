@@ -21,7 +21,15 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
-const ZOO_ID = "zoocodeorganization.zoo-code";
+// Known Zoo/Roo-family extension IDs — extended as forks appear.
+// The real guard is the API probe below; this list just avoids activating
+// every extension in the host to find the right one.
+const ZOO_IDS = [
+  "zoocodeorganization.zoo-code",   // Zoo Code
+  "rooveterinaryinc.roo-cline",     // Roo Code
+  "ibm.bob-code",                   // IBM Bob built-in agent runner
+  "saoudrizwan.claude-dev",         // Cline (fallback)
+];
 const AGENT = "zoo";
 
 let timer;
@@ -29,21 +37,63 @@ let out;
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
-  const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const rooMcp = ws && path.join(ws, ".roo", "mcp.json");
-  const enabled = ws && fs.existsSync(rooMcp) && fs.readFileSync(rooMcp, "utf8").includes("agent-bridge");
-  if (!enabled) {
-    out.appendLine("agent-bridge not configured in this workspace (.roo/mcp.json); idle. Run `agent-bridge init` to enable.");
+
+  // Find the first workspace folder that has .roo/mcp.json with agent-bridge configured.
+  // This handles both single-root and multi-root workspaces.
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const ws = folders.map(f => f.uri.fsPath).find(p => {
+    try {
+      return fs.readFileSync(path.join(p, ".roo", "mcp.json"), "utf8").includes("agent-bridge");
+    } catch { return false; }
+  });
+  if (!ws) {
+    out.appendLine("agent-bridge not configured in any workspace folder (.roo/mcp.json); idle. Run `agent-bridge init` to enable.");
     return;
   }
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.js")).href);
 
-  const zooExt = vscode.extensions.getExtension(ZOO_ID);
-  if (!zooExt) {
-    out.appendLine("Zoo Code not installed; idle.");
+  // Probe: find the first extension that exports the Zoo task API,
+  // regardless of publisher or extension ID (handles Zoo, Roo, Bob, forks).
+  function hasZooApi(exports) {
+    return exports &&
+      typeof exports.startNewTask === "function" &&
+      typeof exports.on === "function";
+  }
+
+  let zoo = null;
+  let zooExtId = null;
+
+  // 1. Try known IDs first (avoids activating everything).
+  for (const id of ZOO_IDS) {
+    const ext = vscode.extensions.getExtension(id);
+    if (!ext) continue;
+    try {
+      const api = ext.isActive ? ext.exports : await ext.activate();
+      if (hasZooApi(api)) { zoo = api; zooExtId = id; break; }
+    } catch {}
+  }
+
+  // 2. Fallback: scan all installed extensions for any that export the API.
+  if (!zoo) {
+    for (const ext of vscode.extensions.all) {
+      if (ZOO_IDS.includes(ext.id)) continue; // already tried
+      try {
+        // Only activate extensions that look like AI coding agents by their ID.
+        if (!/cline|roo|zoo|bob|aider|cursor|copilot-chat/i.test(ext.id)) continue;
+        const api = ext.isActive ? ext.exports : await ext.activate();
+        if (hasZooApi(api)) { zoo = api; zooExtId = ext.id; break; }
+      } catch {}
+    }
+  }
+
+  if (!zoo) {
+    out.appendLine(
+      "No Zoo-compatible AI agent extension found. Tried: " + ZOO_IDS.join(", ") +
+      " and scanned all agent-like extensions. Install Zoo Code, Roo Code, or IBM Bob Code."
+    );
     return;
   }
-  const zoo = zooExt.isActive ? zooExt.exports : await zooExt.activate();
+  out.appendLine(`Using agent extension: ${zooExtId}`);
 
   // --- Zoo state tracking ---
   // Zoo state: "idle" only once observed idle; at activation an open task means wait (never evict).

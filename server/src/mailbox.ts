@@ -44,6 +44,45 @@ export function assertName(name: string, field = "agent name"): void {
 export function bridgeRoot(workspaceRoot: string): string {
   return path.join(workspaceRoot, ".agent-bridge");
 }
+
+/**
+ * Walk up from `startDir` (default: cwd) to find the nearest directory that
+ * contains a `.agent-bridge/` mailbox. Returns the workspace root (the parent
+ * of `.agent-bridge/`), or null if none is found.
+ */
+export function discoverWorkspace(startDir?: string): string | null {
+  let dir = path.resolve(startDir ?? process.cwd());
+  const root = path.parse(dir).root;
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".agent-bridge"))) return dir;
+    if (dir === root) return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
+ * Read the persisted agent name from `<bridgeRoot>/.name`. Returns null if
+ * the file does not exist.
+ */
+export function readAgentName(bridgeRootDir: string): string | null {
+  const file = path.join(bridgeRootDir, ".name");
+  try {
+    return fs.readFileSync(file, "utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist an agent name into `<bridgeRoot>/.name` so the server can re-use it
+ * on restart without needing `--agent`.
+ */
+export function writeAgentName(bridgeRootDir: string, name: string): void {
+  fs.mkdirSync(bridgeRootDir, { recursive: true });
+  writeAtomic(path.join(bridgeRootDir, ".name"), name);
+}
 function messagesDir(ws: string): string {
   return path.join(bridgeRoot(ws), "messages");
 }
