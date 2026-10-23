@@ -4,3 +4,5 @@ extension/mailbox.js
 *.vsix
 .agent-bridge/
 .DS_Store
+vrag/.chromadb/
+vrag/__pycache__/
