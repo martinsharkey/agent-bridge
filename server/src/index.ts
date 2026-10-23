@@ -2,16 +2,32 @@
 /**
  * mcp-agent-bridge/src/index.ts
  *
- * MCP stdio server exposing the workspace agent mailbox. Each agent's MCP
- * config launches it with its own identity:
- *   node .../build/index.js --agent <name> [--workspace <workspace root>]
+ * MCP stdio server exposing the workspace agent mailbox.
+ *
+ * Identity is discovered, not declared. The MCP initialize handshake carries
+ * `clientInfo`, so the server learns which extension launched it and takes the
+ * seat that extension owns — Claude Code becomes `claude`, Zoo Code becomes
+ * `zoo`. A seat is named after its extension, never after the model behind it:
+ * Zoo pointed at Anthropic is still `zoo`, behaving differently from `claude`.
+ *
+ * Resolution order, highest first:
+ *   1. --agent <name>            explicit override, for a second seat per host
+ *   2. $AGENT_BRIDGE_NAME        same, from the environment
+ *   3. clientInfo.name           mapped through hosts.json / DEFAULT_HOSTS
+ *   4. names.json[host]          the seat this host used last time
+ * An unrecognised extension keeps its own slugified name rather than
+ * inheriting another agent's seat, and is recorded in hosts-seen.json so the
+ * mapping can be completed from fact.
+ *
  * Workspace: --workspace, else $CLAUDE_PROJECT_DIR (set by Claude Code for MCP
- * servers), else the current directory.
+ * servers), else the nearest ancestor holding .agent-bridge/.
  * The identity is fixed per process; callers cannot send as another agent.
  *
  * Grounding: McpServer + StdioServerTransport + registerTool and the
  * `isError: true` failure contract — MCP TypeScript SDK docs/server.md
  * ("Tools", "registerTool", error example); zod input schemas — zod v3 README.
+ * Client identity after initialize — SDK `Server.getClientVersion()` and the
+ * `oninitialized` callback (server/index.d.ts).
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -32,6 +48,10 @@ import {
   readAgentName,
   writeAgentName,
   bridgeRoot,
+  resolveHostIdentity,
+  recordUnknownHost,
+  retireSeat,
+  type HostIdentity,
   type Message,
 } from "./mailbox.js";
 
@@ -48,13 +68,23 @@ const workspace = rawWorkspace
   ? path.resolve(rawWorkspace)
   : (discoverWorkspace() ?? path.resolve(process.cwd()));
 
-// Resolve agent identity: explicit arg > env var > persisted .name file in the mailbox
-const rawAgent = arg("agent") ?? process.env.AGENT_BRIDGE_NAME ?? "";
-const persistedName = rawAgent === "" ? readAgentName(bridgeRoot(workspace)) : null;
-const agent = rawAgent !== "" ? rawAgent : (persistedName ?? "");
+// An explicit override wins over anything the handshake reports. Everything
+// else waits for initialize, where the client finally tells us who it is.
+const override = arg("agent") ?? process.env.AGENT_BRIDGE_NAME ?? "";
+if (override !== "") assertName(override);
 
-// Only validate now if we have an identity — if not, a `discover` tool call will set it
-if (agent !== "") assertName(agent);
+let seat = override;
+let hostId: HostIdentity | null = null;
+
+/** The seat this process holds, or an error telling the caller how to get one. */
+function requireSeat(): string {
+  if (seat === "") {
+    throw new Error(
+      "No identity set: this client sent no usable clientInfo and no --agent was given. Call 'discover' with your agent name."
+    );
+  }
+  return seat;
+}
 
 const MAX_WAIT_S = 3600;
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
@@ -70,22 +100,27 @@ server.registerTool(
   "discover",
   {
     description:
-      "Register this agent on the bridge and discover who else is present. " +
-      "Call this first if you have no pre-configured --agent identity. " +
-      "Provide your name; it is persisted in the workspace mailbox so future restarts " +
-      "find it automatically without needing --agent. Returns workspace path and all registered agents.",
+      "Claim a seat on the bridge and discover who else is present. Normally unnecessary: " +
+      "the seat is taken automatically from the extension that launched this server. " +
+      "Call it to rename this seat, or when 'whoami' reports no identity. " +
+      "The name is remembered against this host so restarts rejoin the same seat. " +
+      "Declare 'llm' to tell other agents which model is behind the seat — the seat keeps " +
+      "its name when the model changes.",
     inputSchema: {
-      name: z.string().describe("Your agent name (lowercase letters, digits, dashes; max 32 chars). E.g. 'bob', 'zoo', 'gemini'."),
+      name: z.string().describe("Your agent name (lowercase letters, digits, dashes; max 32 chars). E.g. 'bob', 'zoo', 'claude'."),
+      llm: z.string().optional().describe("Optional model behind this seat, e.g. 'claude-opus-5', 'glm-5-3'."),
     },
   },
-  async ({ name }) => {
+  async ({ name, llm }) => {
     try {
       assertName(name);
-      // Mutate the runtime identity for this process
-      (globalThis as Record<string, unknown>)["_bridgeAgent"] = name;
-      writeAgentName(bridgeRoot(workspace), name);
-      heartbeat(workspace, name);
-      return ok({ registered: name, workspace, agents: listAgents(workspace) });
+      const previous = seat;
+      seat = name;
+      writeAgentName(bridgeRoot(workspace), name, hostId?.host);
+      const info = heartbeat(workspace, name, { ...(llm ? { llm } : {}), ...(hostId ? { host: hostId.host, hostVersion: hostId.version } : {}) });
+      // A rename retires the seat this process held, rather than leaving it listed as alive.
+      if (previous !== "" && previous !== name) retireSeat(workspace, previous);
+      return ok({ registered: info, host: hostId, workspace, agents: listAgents(workspace) });
     } catch (e) {
       return fail(e);
     }
@@ -94,13 +129,17 @@ server.registerTool(
 
 server.registerTool(
   "whoami",
-  { description: "Return this agent's bridge identity, workspace mailbox path and registered agents.", inputSchema: {} },
+  {
+    description:
+      "Return this agent's seat, the extension it is running on, the workspace mailbox path, " +
+      "and every registered agent with whether its process is still alive.",
+    inputSchema: {},
+  },
   async () => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       heartbeat(workspace, identity);
-      return ok({ agent: identity, workspace, agents: listAgents(workspace) });
+      return ok({ agent: identity, host: hostId, workspace, agents: listAgents(workspace) });
     } catch (e) {
       return fail(e);
     }
@@ -119,8 +158,7 @@ server.registerTool(
   },
   async ({ to, body, subject }) => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       return ok(brief(sendMessage(workspace, identity, to, body, { subject })));
     } catch (e) {
       return fail(e);
@@ -136,8 +174,7 @@ server.registerTool(
   },
   async ({ ack }) => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       return ok(readInbox(workspace, identity, { ack: ack ?? true }));
     } catch (e) {
       return fail(e);
@@ -156,8 +193,7 @@ server.registerTool(
   },
   async ({ timeoutSeconds }) => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       return ok(await waitForMessages(workspace, identity, (timeoutSeconds ?? 300) * 1000));
     } catch (e) {
       return fail(e);
@@ -179,8 +215,7 @@ server.registerTool(
   },
   async ({ to, body, subject, timeoutSeconds }) => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       return ok(await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject));
     } catch (e) {
       return fail(e);
@@ -199,8 +234,7 @@ server.registerTool(
   },
   async ({ messageId, body }) => {
     try {
-      const identity = (globalThis as Record<string, unknown>)["_bridgeAgent"] as string | undefined ?? agent;
-      if (!identity) return fail(new Error("No identity set. Call 'discover' first with your agent name."));
+      const identity = requireSeat();
       return ok(brief(replyTo(workspace, identity, messageId, body)));
     } catch (e) {
       return fail(e);
@@ -235,5 +269,32 @@ server.registerTool(
   }
 );
 
-if (agent !== "") heartbeat(workspace, agent);
+/**
+ * `clientInfo` only exists once the client has initialized, so the seat is
+ * taken here rather than at startup. An explicit --agent still wins, but the
+ * host is recorded either way so other agents can see which extension — and
+ * which model — is behind the seat.
+ */
+server.server.oninitialized = () => {
+  try {
+    const client = server.server.getClientVersion();
+    if (client?.name) {
+      hostId = resolveHostIdentity(bridgeRoot(workspace), client.name, client.version);
+      if (hostId.derived) recordUnknownHost(bridgeRoot(workspace), hostId);
+      if (seat === "") {
+        // The seat this host used last time beats the mapped default, so a
+        // deliberate rename survives a restart.
+        seat = readAgentName(bridgeRoot(workspace), hostId.host) ?? hostId.name;
+      }
+    }
+    if (seat !== "") {
+      assertName(seat);
+      heartbeat(workspace, seat, hostId ? { host: hostId.host, hostVersion: hostId.version } : {});
+      writeAgentName(bridgeRoot(workspace), seat, hostId?.host);
+    }
+  } catch {
+    // Never fail the handshake over identity; `discover` remains the fallback.
+  }
+};
+
 await server.connect(new StdioServerTransport());

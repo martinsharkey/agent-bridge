@@ -9,7 +9,7 @@
 //   agent-bridge watch                            exit when an unsolicited message arrives (for background use)
 //   agent-bridge agents | transcript [n] | session-start
 //
-// Identity: $AGENT_BRIDGE_NAME (default "claude").
+// Identity: $AGENT_BRIDGE_NAME (required; no default).
 // Workspace: --workspace <dir>, else $CLAUDE_PROJECT_DIR, else git top-level, else cwd.
 import fs from "node:fs";
 import path from "node:path";
@@ -32,7 +32,16 @@ function workspace() {
     return process.cwd();
   }
 }
-const me = process.env.AGENT_BRIDGE_NAME || "bob";
+// No default seat: the CLI cannot see an MCP handshake, so it cannot discover
+// who it is. Guessing here is how a caller silently sends as another agent.
+const me = process.env.AGENT_BRIDGE_NAME || "";
+const requireMe = () => {
+  if (!me) {
+    console.error("agent-bridge: set AGENT_BRIDGE_NAME to your seat (e.g. AGENT_BRIDGE_NAME=claude) — refusing to guess.");
+    process.exit(2);
+  }
+  return me;
+};
 const out = (x) => console.log(JSON.stringify(x, null, 2));
 const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
 
@@ -56,14 +65,14 @@ function init(ws) {
   // Claude Code project MCP config (.mcp.json); workspace comes from CLAUDE_PROJECT_DIR.
   mergeJson(path.join(ws, ".mcp.json"), (d) => {
     d.mcpServers ??= {};
-    d.mcpServers["agent-bridge"] = { command: "node", args: [serverFor("claude"), "--agent", "claude"] };
+    d.mcpServers["agent-bridge"] = { command: "node", args: [serverFor("claude")] }; // seat comes from the MCP handshake
   });
   // Zoo project MCP config (.roo/mcp.json); Zoo substitutes ${workspaceFolder} and ${env:VAR}.
   mergeJson(path.join(ws, ".roo", "mcp.json"), (d) => {
     d.mcpServers ??= {};
     d.mcpServers["agent-bridge"] = {
       command: "node",
-      args: [serverFor("zoo"), "--agent", "zoo", "--workspace", "${workspaceFolder}"],
+      args: [serverFor("zoo"), "--workspace", "${workspaceFolder}"], // seat comes from the MCP handshake
       timeout: 3600,
       alwaysAllow: tools,
     };
@@ -103,32 +112,63 @@ const mb = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.
 const ws = workspace();
 
 if (cmd === "ask") {
-  const r = await mb.ask(ws, me, a1, body(a2), Number(a3 || 3600) * 1000);
+  const r = await mb.ask(ws, requireMe(), a1, body(a2), Number(a3 || 3600) * 1000);
   out(r);
   process.exit(r.reply ? 0 : 5);
-} else if (cmd === "send") out(mb.sendMessage(ws, me, a1, body(a2)));
-else if (cmd === "inbox") out(mb.readInbox(ws, me, { ack: true }));
+} else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
+else if (cmd === "inbox") out(mb.readInbox(ws, requireMe(), { ack: true }));
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
   const fresh = (m) => !m.replyTo || m.subject === "zoo-question" || m.subject === "zoo-approval";
   for (;;) {
-    const waiting = mb.readInbox(ws, me, { filter: fresh });
+    const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
     if (waiting.length > 0) {
       out(waiting.map((m) => ({ id: m.id, from: m.from, subject: m.subject, body: m.body.slice(0, 800) })));
       process.exit(0);
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
+} else if (cmd === "wake") {
+  // For a Claude Code hook with "asyncRewake": block until a message this seat
+  // has not yet been woken for arrives, print it, exit 2 — which wakes an idle
+  // session. Exit 0 means nothing to wake for (another waker holds the seat).
+  const seat = requireMe();
+  const dir = path.join(ws, ".agent-bridge", "agents");
+  fs.mkdirSync(dir, { recursive: true });
+  const lock = path.join(dir, `${seat}.waker.pid`);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+  try {
+    const held = Number(fs.readFileSync(lock, "utf8"));
+    if (held && held !== process.pid && alive(held)) process.exit(0); // one waker per seat
+  } catch { /* no lock yet */ }
+  fs.writeFileSync(lock, String(process.pid));
+  const release = () => { try { if (Number(fs.readFileSync(lock, "utf8")) === process.pid) fs.unlinkSync(lock); } catch {} };
+  process.on("exit", release);
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => process.exit(0));
+  // Announced-but-unread messages must not wake the seat on every turn.
+  const wokenFile = path.join(dir, `${seat}.woken`); // not .json: agents/*.json is read as seat records
+  const woken = new Set((() => { try { return JSON.parse(fs.readFileSync(wokenFile, "utf8")); } catch { return []; } })());
+  for (;;) {
+    const fresh = mb.readInbox(ws, seat).filter((m) => !woken.has(m.id));
+    if (fresh.length > 0) {
+      for (const m of fresh) woken.add(m.id);
+      fs.writeFileSync(wokenFile, JSON.stringify([...woken].slice(-500)));
+      const lines = fresh.map((m) => `- from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`);
+      process.stdout.write(`agent-bridge: ${fresh.length} new message(s) for ${seat}. Read them with the read_inbox tool and act on them.\n${lines.join("\n")}\n`);
+      process.exit(2);
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 } else if (cmd === "session-start") {
-  const unread = mb.readInbox(ws, me).length;
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ") || "none yet";
+  const unread = me ? mb.readInbox(ws, me).length : 0;
+  const agents = mb.listAgents(ws).map((a) => `${a.name}${a.host ? `/${a.host}` : ""} ${a.alive ? "live" : "offline"}`).join(", ") || "none yet";
   console.log(
-    `[agent-bridge] Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me}: ${unread}. Agents: ${agents}. ` +
-      `Re-arm the inbox watcher now: run \`node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} watch\` in the background, and re-arm it after every wake. ` +
-      `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} ask zoo "<request>" [seconds].`
+    `[agent-bridge] Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
+      `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
+      `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask zoo "<request>" [seconds].`
   );
 } else {
-  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | agents | transcript [n] | session-start");
+  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start");
   process.exit(64);
 }

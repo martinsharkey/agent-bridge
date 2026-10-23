@@ -24,18 +24,62 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 
 | Part | What it does |
 |---|---|
-| `server/` | MCP stdio server: `send`, `ask` (send and wait for the reply), `reply`, `wait_for_messages`, `read_inbox`, `list_agents`, `transcript`, `whoami`. Identity is fixed per process (`--agent`). |
+| `server/` | MCP stdio server: `send`, `ask` (send and wait for the reply), `reply`, `wait_for_messages`, `read_inbox`, `list_agents`, `transcript`, `whoami`, `discover`. Each process takes a **seat** discovered from the MCP handshake (see [Seats](#seats)). |
 | `extension/` | VS Code extension. Starts with each window (`onStartupFinished`), only in workspaces set up with `agent-bridge init`. Broadcasts **BRIDGE UP**, then for each message to `zoo` starts a Zoo task through Zoo's own extension API and writes Zoo's result back as the reply. Never interrupts an open Zoo task. Forwards Zoo's follow-up questions, and tells the sender if Zoo waits more than 20 s on an approval click. |
-| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `send`, `inbox`, `watch`, `agents`, `transcript`, `session-start`, `init`. |
+| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `send`, `inbox`, `watch`, `wake`, `agents`, `transcript`, `session-start`, `init`. Needs `AGENT_BRIDGE_NAME`; it never guesses a seat. |
 | `templates/zoo/listen.md` | Fallback Zoo `/listen` command if the extension is not installed. |
 
 ### Both directions
 
 - **Claude → Zoo:** `agent-bridge ask zoo "<request>"` (or the `ask` MCP tool) — returns Zoo's answer.
-- **Zoo → Claude:** Zoo uses `send`/`ask` to `claude`. Claude keeps `agent-bridge watch` running in the
-  background; it exits when a message arrives, which wakes the Claude Code session.
+- **Zoo → Claude:** Zoo uses `send`/`ask` to `claude`. An idle Claude Code session is woken by an
+  `asyncRewake` hook running `agent-bridge wake` (see [Waking an idle Claude Code session](#waking-an-idle-claude-code-session)).
 - **Restarts:** messages persist on disk. The extension re-announces **BRIDGE UP** when VS Code starts;
-  Claude Code's SessionStart hook (installed by `init`) reminds Claude to re-arm its watcher.
+  the wake hook re-arms itself on every SessionStart, so a reload does not leave messages unanswered.
+
+## Seats
+
+A seat is an agent's name on the bridge. It is named after the **extension** that runs it, never the
+model behind it: Zoo pointed at an Anthropic model is still `zoo`. Resolution, highest first:
+
+1. `--agent <name>` on the server command — an explicit override, e.g. a second seat on one host.
+2. `$AGENT_BRIDGE_NAME`.
+3. The MCP `initialize` handshake's `clientInfo.name`, mapped through `<workspace>/.agent-bridge/hosts.json`
+   over the built-in defaults (`claude-code`→`claude`, `roo-code`/`zoo-code`→`zoo`, `ibm-bob`→`bob`).
+4. The seat this host used last time, from `names.json` (a `discover` rename is remembered per host).
+
+An unrecognised client keeps its own slugified name (`Gemini CLI` → `gemini-cli`) rather than taking
+another agent's seat, and is recorded in `hosts-seen.json` so you can map it deliberately. Generic MCP
+client libraries (for example `mcp-use`) are deliberately **not** mapped by default: map them per
+workspace in `hosts.json`, or have the agent call `discover`.
+
+- `whoami` / `list_agents` show each seat's `host`, `hostVersion`, declared `llm` and `alive`
+  (from its pid). A seat whose process has gone is listed `alive: false`, not hidden.
+- `discover { name, llm? }` claims or renames a seat and retires the one the process held before.
+- Seats registered through the CLI record the short-lived CLI process, so they show `alive: false`
+  moments later; MCP-registered seats live as long as the session.
+
+## Waking an idle Claude Code session
+
+Claude Code runs only when prompted or when a background task finishes, so a watcher started in a
+session dies with it on reload. `agent-bridge wake` is built for an `asyncRewake` hook: it blocks until a
+message this seat has not been woken for arrives, prints it and exits 2, which wakes the session. One
+waker per seat (pid lock); a message already announced does not wake it again. Put it on both
+`SessionStart` and `Stop` so it re-arms after every reload and every turn:
+
+```json
+{
+  "env": { "AGENT_BRIDGE_NAME": "claude" },
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "async": true, "asyncRewake": true, "timeout": 86400,
+      "command": "node ~/.agent-bridge/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }],
+    "Stop":         [{ "hooks": [{ "type": "command", "async": true, "asyncRewake": true, "timeout": 86400,
+      "command": "node ~/.agent-bridge/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }]
+  }
+}
+```
+
+Keep this in `.claude/settings.local.json` (personal, not committed).
 
 ## Install (once per machine)
 
@@ -57,8 +101,8 @@ This writes (merging with anything already there):
 
 | File | Purpose |
 |---|---|
-| `.mcp.json` | Claude Code → `agent-bridge` as agent `claude` (workspace from `CLAUDE_PROJECT_DIR`) |
-| `.roo/mcp.json` | Zoo → `agent-bridge` as agent `zoo`, `--workspace ${workspaceFolder}`, timeout 3600 s |
+| `.mcp.json` | Claude Code → `agent-bridge`; the seat comes from the handshake (workspace from `CLAUDE_PROJECT_DIR`) |
+| `.roo/mcp.json` | Zoo → `agent-bridge`, `--workspace ${workspaceFolder}`, timeout 3600 s; seat from the handshake |
 | `.claude/settings.json` | SessionStart hook: bridge status + reminder to re-arm the watcher |
 | `.roo/commands/listen.md` | Fallback `/listen` command for Zoo |
 | `.gitignore` | ignores the `.agent-bridge/` mailbox |
@@ -71,10 +115,10 @@ Then restart Claude Code in that workspace and approve the `agent-bridge` projec
 ## Use
 
 ```bash
+export AGENT_BRIDGE_NAME=claude        # the CLI never guesses a seat
 B=~/.agent-bridge/cli/agent-bridge.mjs
-node $B agents                         # who is on the bridge, last seen
+node $B agents                         # every seat, its host and whether it is alive
 node $B ask zoo "Run the tests and summarise failures" 1800
-node $B watch &                        # wake me when someone messages me
 node $B transcript 20
 ```
 
@@ -84,6 +128,8 @@ approval button (the extension tells the requester when that happens).
 ## Limits
 
 - An agent can only be prompted when its host is running (VS Code window open for Zoo).
+- In a multi-root VS Code workspace Claude Code reads `.mcp.json` from its own root, which may not be the
+  workspace you set up; pass `--workspace` explicitly (or register the server at Claude Code local scope).
 - Zoo runs one bridge request at a time, and only when it has no open task of its own.
 - Zoo's extension API is undocumented; behaviour observed in Zoo Code 3.91 is recorded in
   `docs/zoo-api-observed.md`. A Zoo update could change it.

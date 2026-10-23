@@ -11,6 +11,7 @@ import {
   ask,
   replyTo,
   listAgents,
+  heartbeat,
   transcript,
   bridgeRoot,
 } from "../server/src/mailbox.js";
@@ -89,6 +90,14 @@ describe("agent-bridge mailbox (direct import)", () => {
     assert.strictEqual(reply, null);
   });
 
+  it("ignores anything in agents/ that is not a seat record", () => {
+    const ws = tmpWs();
+    heartbeat(ws, "claude");
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "agents", "stray.json"), JSON.stringify(["id-1", "id-2"]));
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "agents", "nameless.json"), JSON.stringify({ pid: 1 }));
+    assert.deepStrictEqual(listAgents(ws).map((a) => a.name), ["claude"], "a stray file must not crash or join the seat list");
+  });
+
   it("lists agents and returns a chronological transcript", () => {
     const ws = tmpWs();
     sendMessage(ws, "claude", "zoo", "one");
@@ -101,8 +110,11 @@ describe("agent-bridge mailbox (direct import)", () => {
 // --- End-to-end: two real MCP server processes over stdio ---
 const SERVER = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../server/build/index.js");
 
-function startServer(agent: string, ws: string) {
-  const proc = spawn(process.execPath, [SERVER, "--agent", agent, "--workspace", ws]) as ChildProcessWithoutNullStreams;
+function startServer(agent: string | null, ws: string) {
+  const args = agent === null ? [SERVER, "--workspace", ws] : [SERVER, "--agent", agent, "--workspace", ws];
+  // Hermetic: a caller's own AGENT_BRIDGE_NAME would otherwise override every test seat.
+  const { AGENT_BRIDGE_NAME: _ignored, ...env } = process.env;
+  const proc = spawn(process.execPath, args, { env }) as ChildProcessWithoutNullStreams;
   let buf = "";
   const waiters = new Map<number, (v: any) => void>();
   proc.stdout.on("data", (d) => {
@@ -130,8 +142,8 @@ function startServer(agent: string, ws: string) {
     const r = await rpc("tools/call", { name, arguments: args });
     return { isError: r.result?.isError === true, data: r.result?.isError ? r.result.content[0].text : JSON.parse(r.result.content[0].text) };
   };
-  const init = async () => {
-    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } });
+  const init = async (clientName = "test") => {
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: clientName, version: "0" } });
     proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   };
   return { proc, rpc, call, init };
@@ -149,7 +161,7 @@ describe("agent-bridge MCP servers (end-to-end over stdio)", () => {
       const tools = await claude.rpc("tools/list", {});
       assert.deepStrictEqual(
         tools.result.tools.map((t: any) => t.name).sort(),
-        ["ask", "list_agents", "read_inbox", "reply", "send", "transcript", "wait_for_messages", "whoami"]
+        ["ask", "discover", "list_agents", "read_inbox", "reply", "send", "transcript", "wait_for_messages", "whoami"]
       );
       const asking = claude.call("ask", { to: "zoo", body: "status?", timeoutSeconds: 10 });
       const inbox = await zoo.call("wait_for_messages", { timeoutSeconds: 10 });
@@ -169,6 +181,111 @@ describe("agent-bridge MCP servers (end-to-end over stdio)", () => {
   });
 });
 
+// --- Identity discovered from the MCP handshake, not a hardcoded flag ---
+describe("agent-bridge seat discovery", () => {
+  it("takes its seat from the extension that launched it, with no --agent", async () => {
+    const ws = tmpWs();
+    const a = startServer(null, ws);
+    const b = startServer(null, ws);
+    try {
+      await a.init("Claude Code");
+      await b.init("Zoo Code");
+      const who = await a.call("whoami", {});
+      assert.strictEqual(who.data.agent, "claude", "Claude Code takes the claude seat");
+      assert.strictEqual(who.data.host.host, "claude-code");
+      const whoB = await b.call("whoami", {});
+      assert.strictEqual(whoB.data.agent, "zoo", "Zoo Code takes the zoo seat");
+
+      // Two seats coexist in one workspace — the bug the shared .name file caused.
+      const seats = whoB.data.agents.map((x: any) => x.name).sort();
+      assert.deepStrictEqual(seats, ["claude", "zoo"]);
+
+      // A seat keeps its name when the model behind it changes.
+      await b.call("discover", { name: "zoo", llm: "claude-opus-5" });
+      const after = await b.call("whoami", {});
+      assert.strictEqual(after.data.agent, "zoo", "a different LLM does not rename the seat");
+      const zooInfo = after.data.agents.find((x: any) => x.name === "zoo");
+      assert.strictEqual(zooInfo.llm, "claude-opus-5");
+      assert.strictEqual(zooInfo.host, "zoo-code", "host survives a later heartbeat");
+    } finally {
+      a.proc.kill();
+      b.proc.kill();
+    }
+  });
+
+  it("does not hand an unknown extension somebody else's seat, and records it", async () => {
+    const ws = tmpWs();
+    const known = startServer(null, ws);
+    const unknown = startServer(null, ws);
+    try {
+      await known.init("Claude Code");
+      await unknown.init("Gemini CLI");
+      const who = await unknown.call("whoami", {});
+      assert.strictEqual(who.data.agent, "gemini-cli", "unmapped client keeps its own slug");
+      assert.strictEqual(who.data.host.derived, true);
+      const seen = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "hosts-seen.json"), "utf8"));
+      assert.strictEqual(seen["gemini-cli"].client, "Gemini CLI", "recorded so hosts.json can be filled in from fact");
+    } finally {
+      known.proc.kill();
+      unknown.proc.kill();
+    }
+  });
+
+  it("reports whether each registered seat is still running", async () => {
+    const ws = tmpWs();
+    const a = startServer(null, ws);
+    await a.init("Claude Code");
+    const gone = startServer(null, ws);
+    await gone.init("Zoo Code");
+    // The seat is taken on notifications/initialized, which has no response.
+    // A later request on the same stream is processed after it, so this
+    // confirms registration before the process is killed.
+    assert.strictEqual((await gone.call("whoami", {})).data.agent, "zoo");
+    const exited = new Promise((r) => gone.proc.once("exit", r));
+    gone.proc.kill();
+    await exited; // reaped, so its pid is genuinely gone rather than a zombie
+    try {
+      const who = await a.call("whoami", {});
+      const byName = Object.fromEntries(who.data.agents.map((x: any) => [x.name, x]));
+      assert.strictEqual(byName.claude.alive, true);
+      assert.strictEqual(byName.zoo.alive, false, "a seat that left is offline, not absent");
+    } finally {
+      a.proc.kill();
+    }
+  });
+
+  it("retires the handshake seat when a process renames itself", async () => {
+    const ws = tmpWs();
+    const a = startServer(null, ws);
+    try {
+      await a.init("Some Library");
+      assert.strictEqual((await a.call("whoami", {})).data.agent, "some-library");
+      await a.call("discover", { name: "bob" });
+      const seats = (await a.call("whoami", {})).data.agents.map((x: any) => x.name);
+      assert.deepStrictEqual(seats, ["bob"], "the old seat is gone, not listed alive beside the new one");
+      const names = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "names.json"), "utf8"));
+      assert.strictEqual(names["some-library"], "bob", "the rename is remembered for this host only");
+    } finally {
+      a.proc.kill();
+    }
+  });
+
+  it("lets --agent override the discovered seat for a second agent on one host", async () => {
+    const ws = tmpWs();
+    const main = startServer(null, ws);
+    const second = startServer("claude-reviewer", ws);
+    try {
+      await main.init("Claude Code");
+      await second.init("Claude Code");
+      assert.strictEqual((await main.call("whoami", {})).data.agent, "claude");
+      assert.strictEqual((await second.call("whoami", {})).data.agent, "claude-reviewer");
+    } finally {
+      main.proc.kill();
+      second.proc.kill();
+    }
+  });
+});
+
 // --- init writes portable workspace config ---
 import { execFileSync } from "node:child_process";
 describe("agent-bridge init", () => {
@@ -180,7 +297,7 @@ describe("agent-bridge init", () => {
     execFileSync(process.execPath, [cli, "init", ws]); // idempotent
     const claude = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf8"));
     assert.ok(claude.mcpServers.other, "existing server kept");
-    assert.deepStrictEqual(claude.mcpServers["agent-bridge"].args.slice(-2), ["--agent", "claude"]);
+    assert.ok(!claude.mcpServers["agent-bridge"].args.includes("--agent"), "no hardcoded seat: identity comes from the handshake");
     const zoo = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8"));
     assert.ok(zoo.mcpServers["agent-bridge"].args.includes("${workspaceFolder}"));
     assert.strictEqual(zoo.mcpServers["agent-bridge"].timeout, 3600);

@@ -32,10 +32,46 @@ export interface AgentInfo {
   name: string;
   lastSeen: string;
   pid: number;
+  /** The extension/host this agent runs in, as reported over MCP initialize. */
+  host?: string;
+  hostVersion?: string;
+  /** The model behind the seat. A seat keeps its name when its model changes. */
+  llm?: string;
+  /** Computed by listAgents from `pid`; never persisted. */
+  alive?: boolean;
+}
+
+/** What the MCP client told us about itself during initialize. */
+export interface HostIdentity {
+  /** Raw `clientInfo.name` from the initialize handshake. */
+  client: string;
+  version?: string;
+  /** The bridge's canonical host slug. */
+  host: string;
+  /** The seat name this host takes by default. */
+  name: string;
+  /** True when `client` matched no known host and the name was derived. */
+  derived: boolean;
 }
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MAX_BODY = 200_000;
+
+/**
+ * Default host → seat names. A seat is named after the extension it runs in,
+ * not the model behind it: Zoo pointed at Anthropic is still `zoo`.
+ * Override per workspace in `<bridgeRoot>/hosts.json`.
+ */
+const DEFAULT_HOSTS: Record<string, string> = {
+  "claude-code": "claude",
+  claude: "claude",
+  "roo-code": "zoo",
+  "zoo-code": "zoo",
+  roo: "zoo",
+  zoo: "zoo",
+  "ibm-bob": "bob",
+  bob: "bob",
+};
 
 export function assertName(name: string, field = "agent name"): void {
   if (!NAME_RE.test(name)) throw new Error(`invalid ${field} "${name}": use lowercase letters, digits and dashes (max 32)`);
@@ -62,26 +98,104 @@ export function discoverWorkspace(startDir?: string): string | null {
   }
 }
 
-/**
- * Read the persisted agent name from `<bridgeRoot>/.name`. Returns null if
- * the file does not exist.
- */
-export function readAgentName(bridgeRootDir: string): string | null {
-  const file = path.join(bridgeRootDir, ".name");
+/** Lowercase, dash-separated, trimmed to the 32 chars a name allows. */
+export function slugify(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/, "");
+}
+
+/** Workspace host → seat overrides, merged over DEFAULT_HOSTS. */
+function hostMap(bridgeRootDir: string): Record<string, string> {
   try {
-    return fs.readFileSync(file, "utf8").trim() || null;
+    const raw = JSON.parse(fs.readFileSync(path.join(bridgeRootDir, "hosts.json"), "utf8")) as Record<string, string>;
+    const normalised: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) normalised[slugify(k)] = v;
+    return { ...DEFAULT_HOSTS, ...normalised };
+  } catch {
+    return { ...DEFAULT_HOSTS };
+  }
+}
+
+/**
+ * Derive a seat identity from what the MCP client said about itself. An
+ * unrecognised client keeps its own slugified name rather than inheriting
+ * somebody else's seat, and is reported with `derived: true` so the first
+ * connection from a new extension can be recorded and mapped deliberately.
+ */
+export function resolveHostIdentity(bridgeRootDir: string, client: string, version?: string): HostIdentity {
+  const host = slugify(client) || "unknown";
+  const map = hostMap(bridgeRootDir);
+  const mapped = map[host];
+  const name = mapped ?? host;
+  return { client, ...(version ? { version } : {}), host, name, derived: mapped === undefined };
+}
+
+/** Record an unmapped client so `hosts.json` can be filled in from fact, not guesswork. */
+export function recordUnknownHost(bridgeRootDir: string, id: HostIdentity): void {
+  const file = path.join(bridgeRootDir, "hosts-seen.json");
+  let seen: Record<string, { client: string; version?: string; firstSeen: string; lastSeen: string }> = {};
+  try {
+    seen = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* first sighting */
+  }
+  const now = new Date().toISOString();
+  seen[id.host] = {
+    client: id.client,
+    ...(id.version ? { version: id.version } : {}),
+    firstSeen: seen[id.host]?.firstSeen ?? now,
+    lastSeen: now,
+  };
+  fs.mkdirSync(bridgeRootDir, { recursive: true });
+  writeAtomic(file, JSON.stringify(seen, null, 2));
+}
+
+/**
+ * Read the seat name persisted for `host` from `<bridgeRoot>/names.json`.
+ * With no host, falls back to the legacy single-seat `.name` file, which could
+ * only ever hold one name for the whole workspace.
+ */
+export function readAgentName(bridgeRootDir: string, host?: string): string | null {
+  if (host) {
+    try {
+      const names = JSON.parse(fs.readFileSync(path.join(bridgeRootDir, "names.json"), "utf8")) as Record<string, string>;
+      const found = names[host];
+      if (found) return found;
+    } catch {
+      /* fall through to the legacy file */
+    }
+    return null;
+  }
+  try {
+    return fs.readFileSync(path.join(bridgeRootDir, ".name"), "utf8").trim() || null;
   } catch {
     return null;
   }
 }
 
 /**
- * Persist an agent name into `<bridgeRoot>/.name` so the server can re-use it
- * on restart without needing `--agent`.
+ * Persist a seat name against its host in `<bridgeRoot>/names.json`, so several
+ * agents in one workspace each remember their own seat across restarts.
  */
-export function writeAgentName(bridgeRootDir: string, name: string): void {
+export function writeAgentName(bridgeRootDir: string, name: string, host?: string): void {
   fs.mkdirSync(bridgeRootDir, { recursive: true });
-  writeAtomic(path.join(bridgeRootDir, ".name"), name);
+  if (!host) {
+    writeAtomic(path.join(bridgeRootDir, ".name"), name);
+    return;
+  }
+  const file = path.join(bridgeRootDir, "names.json");
+  let names: Record<string, string> = {};
+  try {
+    names = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* first seat in this workspace */
+  }
+  names[host] = name;
+  writeAtomic(file, JSON.stringify(names, null, 2));
 }
 function messagesDir(ws: string): string {
   return path.join(bridgeRoot(ws), "messages");
@@ -100,14 +214,69 @@ function writeAtomic(file: string, data: string): void {
   fs.renameSync(tmp, file);
 }
 
-export function heartbeat(ws: string, agent: string): AgentInfo {
+/** True when a process with this pid is still running. */
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    // Signal 0 performs the permission and existence check without delivering anything.
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means the process exists but belongs to another user.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Register or refresh this process against `agent`. Metadata is merged, so a
+ * plain heartbeat from a later send never erases the host or model recorded at
+ * registration.
+ */
+export function heartbeat(ws: string, agent: string, meta: Partial<Pick<AgentInfo, "host" | "hostVersion" | "llm">> = {}): AgentInfo {
   assertName(agent);
   ensureDirs(ws);
-  const info: AgentInfo = { name: agent, lastSeen: new Date().toISOString(), pid: process.pid };
-  writeAtomic(path.join(agentsDir(ws), `${agent}.json`), JSON.stringify(info));
+  const file = path.join(agentsDir(ws), `${agent}.json`);
+  let prev: Partial<AgentInfo> = {};
+  try {
+    prev = JSON.parse(fs.readFileSync(file, "utf8")) as AgentInfo;
+  } catch {
+    /* first registration */
+  }
+  const info: AgentInfo = {
+    name: agent,
+    lastSeen: new Date().toISOString(),
+    pid: process.pid,
+    ...(meta.host ?? prev.host ? { host: meta.host ?? prev.host } : {}),
+    ...(meta.hostVersion ?? prev.hostVersion ? { hostVersion: meta.hostVersion ?? prev.hostVersion } : {}),
+    ...(meta.llm ?? prev.llm ? { llm: meta.llm ?? prev.llm } : {}),
+  };
+  writeAtomic(file, JSON.stringify(info));
   return info;
 }
 
+/**
+ * Remove `name`'s seat record if this process holds it. Used when a process
+ * renames itself, so the seat it handshook into does not linger beside the one
+ * it chose — still reported alive, because the pid is the same.
+ */
+export function retireSeat(ws: string, name: string, pid: number = process.pid): boolean {
+  assertName(name);
+  const file = path.join(agentsDir(ws), `${name}.json`);
+  try {
+    const info = JSON.parse(fs.readFileSync(file, "utf8")) as AgentInfo;
+    if (info.pid !== pid) return false;
+    fs.unlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Every registered seat, annotated with whether its process is still running.
+ * A seat whose pid has gone is reported `alive: false` rather than hidden, so a
+ * caller can tell "never joined" from "joined and left".
+ */
 export function listAgents(ws: string): AgentInfo[] {
   ensureDirs(ws);
   return fs
@@ -120,7 +289,10 @@ export function listAgents(ws: string): AgentInfo[] {
         return null;
       }
     })
-    .filter((a): a is AgentInfo => a !== null)
+    // Only seat records count. Anything else in agents/ — a stray or
+    // half-migrated file — must not break every agent's whoami.
+    .filter((a): a is AgentInfo => a !== null && typeof a === "object" && !Array.isArray(a) && typeof a.name === "string")
+    .map((a) => ({ ...a, alive: isPidAlive(a.pid) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
