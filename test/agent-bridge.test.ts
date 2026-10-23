@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -116,7 +117,7 @@ describe("agent-bridge mailbox (direct import)", () => {
 });
 
 // --- End-to-end: two real MCP server processes over stdio ---
-const SERVER = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../server/build/index.js");
+const SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../server/build/index.js");
 
 function startServer(agent: string | null, ws: string, extraEnv: Record<string, string> = {}) {
   const args = agent === null ? [SERVER, "--workspace", ws] : [SERVER, "--agent", agent, "--workspace", ws];
@@ -483,7 +484,7 @@ describe("agent-bridge init", () => {
   it("writes Claude Code + Zoo config, hook, listen command and gitignore without clobbering existing config", () => {
     const ws = tmpWs();
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
-    const cli = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../cli/agent-bridge.mjs");
+    const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
     execFileSync(process.execPath, [cli, "init", ws]);
     execFileSync(process.execPath, [cli, "init", ws]); // idempotent
     const claude = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf8"));
@@ -497,5 +498,21 @@ describe("agent-bridge init", () => {
     assert.ok(fs.existsSync(path.join(ws, ".roo", "commands", "listen.md")));
     const gi = fs.readFileSync(path.join(ws, ".gitignore"), "utf8");
     assert.strictEqual(gi.match(/\.agent-bridge\//g)?.length, 1);
+  });
+
+  it("writes $HOME-relative paths with '/' on every platform, so committed config works on macOS and Windows", () => {
+    const ws = tmpWs();
+    const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
+    // Count the install as under the home folder: os.homedir() reads USERPROFILE on Windows and HOME elsewhere.
+    const home = path.resolve(path.dirname(cli), "..", "..");
+    execFileSync(process.execPath, [cli, "init", ws], { env: { ...process.env, HOME: home, USERPROFILE: home } });
+    const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(ws, ...p), "utf8"));
+    const claudeArg: string = read(".mcp.json").mcpServers["agent-bridge"].args[0];
+    const zooArg: string = read(".roo", "mcp.json").mcpServers["agent-bridge"].args[0];
+    const hook: string = read(".claude", "settings.json").hooks.SessionStart[0].hooks[0].command;
+    assert.match(claudeArg, /^\$\{HOME\}\//, claudeArg);
+    assert.match(zooArg, /^\$\{env:HOME\}\//, zooArg);
+    assert.match(hook, /"\$HOME\//, hook);
+    for (const p of [claudeArg, zooArg, hook]) assert.ok(!p.includes("\\"), "a backslash in committed config: " + p);
   });
 });

@@ -1,6 +1,6 @@
 node_modules/
 server/build/
-extension/mailbox.js
+extension/mailbox.mjs
 *.vsix
 .agent-bridge/
 .DS_Store

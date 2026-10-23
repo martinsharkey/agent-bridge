@@ -8,7 +8,8 @@
 // - Zoo API (activate() return value): startNewTask({configuration,text}) → taskId,
 //   sendMessage(text), getCurrentTaskStack(), events message/taskActive/taskIdle/
 //   taskInteractive/taskCompleted/taskAborted — observed in Zoo Code 3.91 (docs/zoo-api-observed.md).
-// - Mailbox: ./mailbox.js, a copy of server/build/mailbox.js made by `npm run setup` (ESM, loaded with import()).
+// - Mailbox: ./mailbox.mjs, a copy of server/build/mailbox.js made by `npm run setup` (ESM, loaded with import();
+//   .mjs so Node treats it as ESM whatever its version; this package itself is CommonJS).
 //
 // Behaviour: on start, announces "bridge up" to all agents; then for each
 // message sent directly to "zoo" (oldest first, one at a time, only while Zoo is
@@ -59,7 +60,7 @@ async function activate(context) {
     out.appendLine("agent-bridge not configured in any workspace folder (.roo/mcp.json); idle. Run `agent-bridge init` to enable.");
     return;
   }
-  const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.js")).href);
+  const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
 
   // Zoo rewrites .roo/mcp.json from its in-memory copy (e.g. when a tool is toggled in its
   // MCP settings) and has been observed to drop bridge tools from alwaysAllow. Without them

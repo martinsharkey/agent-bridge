@@ -133,6 +133,10 @@ code-insiders --install-extension ~/.agent-bridge/extension/agent-bridge.vsix   
 
 Requires Node.js 20+ and Zoo Code. VS Code activates a newly installed extension without a reload.
 
+**Windows:** the workspace config refers to the bridge as `${HOME}/.agent-bridge/...` (with `/`, so the
+same committed files work on macOS too). Windows does not set `HOME` itself, so set it once for your user
+(`setx HOME %USERPROFILE%`) and then fully quit and reopen VS Code; a window reload keeps the old environment.
+
 ## Set up a workspace
 
 ```bash

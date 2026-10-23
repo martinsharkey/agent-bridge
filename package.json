@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Workspace-scoped, two-way agent bridge for Claude Code and Zoo Code (MCP mailbox + VS Code doorbell extension)",
   "type": "module",
@@ -8,7 +8,7 @@
     "agent-bridge": "cli/agent-bridge.mjs"
   },
   "scripts": {
-    "setup": "npm install --prefix server && npm run build --prefix server && cp server/build/mailbox.js extension/mailbox.js && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix --cwd extension 2>/dev/null || (cd extension && npx --yes @vscode/vsce@3 package --no-dependencies --skip-license -o agent-bridge.vsix)",
-    "test": "npx --yes tsx --test test/*.test.ts"
+    "setup": "node scripts/setup.mjs",
+    "test": "node scripts/run-tests.mjs"
   }
 }

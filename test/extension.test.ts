@@ -1,3 +1,4 @@
+import { fileURLToPath, pathToFileURL } from "node:url";
 // Exercises extension/extension.js against a fake `vscode` module and a fake
 // Zoo API (an EventEmitter with startNewTask/sendMessage/getCurrentTaskStack).
 import { describe, it, before, after } from "node:test";
@@ -10,9 +11,9 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const Module = require("node:module");
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const extPath = path.join(root, "extension", "extension.js");
-const mailboxPath = path.join(root, "extension", "mailbox.js");
+const mailboxPath = path.join(root, "extension", "mailbox.mjs");
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 8000) {
@@ -63,7 +64,7 @@ describe("agent-bridge extension (fake Zoo)", () => {
   let origLoad: any;
   let current: any;
   before(() => {
-    assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first (copies mailbox.js into extension/)");
+    assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first (copies mailbox.mjs into extension/)");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return current.fakeVscode;
@@ -78,7 +79,7 @@ describe("agent-bridge extension (fake Zoo)", () => {
     const ext = require(extPath);
     const subs: any[] = [];
     await ext.activate({ subscriptions: subs });
-    const mb = await import(mailboxPath);
+    const mb = await import(pathToFileURL(mailboxPath).href);
     return { ...current, ext, mb };
   }
 

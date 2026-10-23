@@ -41,6 +41,12 @@ function latestReleaseTag(tags) {
 }
 
 function run(cmd, args, opts = {}) {
+  // On Windows npm and npx are .cmd scripts, which execFile runs only through a shell
+  // (Node >= 20.12, CVE-2024-27980). The arguments here are fixed by this file, never user input.
+  if (process.platform === "win32" && (cmd === "npm" || cmd === "npx")) {
+    cmd = `${cmd}.cmd`;
+    opts = { shell: true, ...opts };
+  }
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));

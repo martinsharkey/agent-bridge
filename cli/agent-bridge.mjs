@@ -48,7 +48,9 @@ const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(
 
 // Paths written into workspace config. Prefer a $HOME-relative form so configs travel between machines
 // that install the bridge at ~/.agent-bridge.
-const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length) : null;
+// Always '/', whatever the platform: the config is committed and read on macOS and Windows alike,
+// and Node accepts '/' on Windows (a '\' written on Windows cannot be resolved on a Mac).
+const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length).split(path.sep).join("/") : null;
 const serverFor = (style) =>
   homeRel ? (style === "zoo" ? `\${env:HOME}${homeRel}/server/build/index.js` : `\${HOME}${homeRel}/server/build/index.js`) : path.join(HOME_DIR, "server/build/index.js");
 const cliFor = () => (homeRel ? `"$HOME${homeRel}/cli/agent-bridge.mjs"` : JSON.stringify(path.join(HOME_DIR, "cli/agent-bridge.mjs")));

@@ -76,7 +76,8 @@ export interface Ancestry {
 
 /** The application bundle or install directory an executable belongs to. */
 export function appRootOf(exe: string): string | undefined {
-  const bundle = /^(.*?\/[^/]+\.app)\/Contents\//.exec(exe);
+  // Either separator: a macOS path has only '/', and a Windows-built path may carry '\' before it.
+  const bundle = /^(.*?[\\/][^\\/]+\.app)[\\/]Contents[\\/]/.exec(exe);
   if (bundle) return bundle[1];
   // Linux and Windows-style installs keep resources/app beside the executable.
   const dir = path.dirname(exe);
@@ -105,7 +106,8 @@ export function readIde(appRoot: string): IdeInfo | undefined {
 
 /** The extension folder an executable lives in: `<…>/extensions/<publisher.name>-<version>[-platform]`. */
 export function extensionDirOf(exe: string): string | undefined {
-  const m = /^(.*\/extensions\/[^/]+)\//.exec(exe);
+  // Either separator, as in appRootOf: on Windows an extension sits at ...\extensions\<id>\...
+  const m = /^(.*[\\/]extensions[\\/][^\\/]+)[\\/]/.exec(exe);
   return m && fs.existsSync(path.join(m[1], "package.json")) ? m[1] : undefined;
 }
 
