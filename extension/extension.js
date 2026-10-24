@@ -205,7 +205,8 @@ async function activate(context) {
     // Whenever `current` gets a taskId, the request is written to
     // <workspace>/.agent-bridge/inflight-<seat>.json so a restarted extension
     // can restore it and still reply when the task finishes. Deleted in finish()
-    // and when starting the task fails.
+    // and when starting the task fails. A delegated request also records the
+    // child task id (#27), so a reload during delegation keeps waiting.
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
     function saveInflight() {
       if (!current || !current.taskId) return;
@@ -215,6 +216,7 @@ async function activate(context) {
           msgId: current.msg.id,
           from: current.msg.from,
           taskId: current.taskId,
+          ...(current.childTaskId ? { childTaskId: current.childTaskId } : {}),
           startedAt: current.lastAt ?? Date.now(),
         }));
       } catch (e) {
@@ -231,8 +233,13 @@ async function activate(context) {
     const stackEmpty = () => {
       try { return (api.getCurrentTaskStack() ?? []).length === 0; } catch { return false; }
     };
-    let current = null; // { msg, taskId, result, question }
+    let current = null; // { msg, taskId, childTaskId, result, question }
     const lastText = new Map(); // taskId -> latest completion_result text
+    // The task currently being tracked: the parent, or the child while a
+    // delegation (#27) is running. Approval waits and questions on the child
+    // must still reach the requester.
+    const isTracked = (taskId) =>
+      current && (taskId === current.taskId || (current.childTaskId && taskId === current.childTaskId));
     api.on("taskActive", (taskId) => {
       state = "busy";
       if (current && taskId === current.taskId) { current.waitingSince = null; current.approvalNotified = false; }
@@ -242,19 +249,21 @@ async function activate(context) {
     }
     // A task that becomes interactive is waiting for the user: an approval
     // click, a follow-up question, or (when finished) result acceptance. Start
-    // the clock; tick() decides.
+    // the clock; tick() decides. Follows the child while delegated (#27).
     api.on("taskInteractive", (taskId) => {
-      if (current && taskId === current.taskId && !current.waitingSince) current.waitingSince = Date.now();
+      if (isTracked(taskId) && !current.waitingSince) current.waitingSince = Date.now();
     });
     api.on("message", ({ taskId, message }) => {
-      if (!current || taskId !== current.taskId || !message || message.partial) return;
+      if (!current || !isTracked(taskId) || !message || message.partial) return;
       current.lastAt = Date.now();
       current.pendingApproval =
         message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
           ? { kind: message.ask, detail: (message.text ?? "").slice(0, 600) }
           : null;
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
-      if (message.type === "ask" && message.ask === "completion_result") finish(lastText.get(taskId) ?? "(no result text)");
+      // Only the PARENT's completion_result finishes the request (#27): the
+      // child's own completion_result precedes the parent being resumed.
+      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
       if (message.type === "ask" && message.ask === "followup" && !current.question) {
         const q = mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
           subject: `${SEAT}-question`,
@@ -263,8 +272,61 @@ async function activate(context) {
         log(`forwarded question ${q.id} to ${current.msg.from}`);
       }
     });
+
+    // --- #27: delegation is not an abort ------------------------------------
+    // Observed in Zoo 3.91 (corpora/vendor/zoo-code/observed/
+    // delegation-events-3.91.md): delegateParentAndOpenChild disposes the
+    // parent (removeClineFromStack -> abortTask -> "taskAborted") BEFORE it
+    // emits "taskDelegated" at the end; and reopenParentFromDelegation aborts
+    // the child before emitting "taskDelegationCompleted", then re-creates and
+    // resumes the PARENT with the same id, whose completion_result is the real
+    // result. So an abort that is closely followed by a delegation (parent) or
+    // a delegation completion (child) is part of the delegation flow, not a
+    // cancel: hold it for a grace period and cancel the hold if the matching
+    // event arrives.
+    const ABORT_GRACE_MS = Number(process.env.AGENT_BRIDGE_ABORT_GRACE_MS || 5000);
+    let abortHold = null; // { taskId, timer }
+    function clearAbortHold() {
+      if (abortHold) { clearTimeout(abortHold.timer); abortHold = null; }
+    }
     api.on("taskAborted", (taskId) => {
-      if (current && taskId === current.taskId) finish(`ABORTED: the ${product} task was cancelled before completing.`);
+      if (!current) return;
+      if (taskId === current.taskId && current.childTaskId) {
+        log(`ignoring abort of parent ${taskId}: it delegated to child ${current.childTaskId}`);
+        return;
+      }
+      if (!isTracked(taskId)) return;
+      clearAbortHold();
+      abortHold = {
+        taskId,
+        timer: setTimeout(() => {
+          abortHold = null;
+          if (current && isTracked(taskId)) {
+            finish(`ABORTED: the ${product} task was cancelled before completing.`);
+          }
+        }, ABORT_GRACE_MS),
+      };
+    });
+    api.on("taskDelegated", (parent, child) => {
+      if (!current || parent !== current.taskId) return;
+      clearAbortHold();
+      current.childTaskId = child;
+      saveInflight();
+      try {
+        mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask <${child}>; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
+        log(`request ${current.msg.id} delegated to subtask ${child}`);
+      } catch (e) {
+        log(`progress note failed: ${e && e.message ? e.message : e}`);
+      }
+    });
+    api.on("taskDelegationCompleted", (parent, child) => {
+      if (current && parent === current.taskId) {
+        clearAbortHold();
+        log(`subtask ${child} completed for request ${current.msg.id}; parent ${parent} resuming`);
+      }
+    });
+    api.on("taskDelegationResumed", (parent, child) => {
+      if (current && parent === current.taskId) log(`parent ${parent} resumed after subtask ${child}`);
     });
 
     function finish(text) {
@@ -293,6 +355,38 @@ async function activate(context) {
       try {
         mb.heartbeat(ws, SEAT, refreshIdentity());
         if (current) {
+          // F4 (#25): the request may have been cancelled while the task runs.
+          // Only the issuer or the human seat can have marked it; the mailbox
+          // already sent them the one CANCELLED reply. Cancel the host task
+          // only when it is still the persisted one — never the user's own.
+          try {
+            const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
+            if (msgNow && msgNow.cancelled) {
+              let stackNow = [];
+              try { stackNow = api.getCurrentTaskStack() ?? []; } catch {}
+              if (current.taskId && stackNow[0] === current.taskId) {
+                try {
+                  api.cancelCurrentTask();
+                  log(`cancelled ${product} task ${current.taskId} for cancelled request ${current.msg.id}`);
+                } catch (e) {
+                  log(`cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
+                }
+                current = null;
+                clearInflight();
+                clearAbortHold();
+                return;
+              }
+              if (!current.cancelNotified) {
+                current.cancelNotified = true;
+                try {
+                  mb.sendMessage(ws, SEAT, current.msg.from, `CANCEL NOT APPLIED: ${product}'s current task is not this request (message ${current.msg.id}); the running task was left alone.`, { subject: "cancel-not-applied" });
+                  log(`cancel of ${current.msg.id} not applied: current task differs`);
+                } catch (e) {
+                  log(`cancel-not-applied note failed: ${e && e.message ? e.message : e}`);
+                }
+              }
+            }
+          } catch {}
           // The agent waiting on a human for >20 s (and not a forwarded
           // question)? Tell the requester once.
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
@@ -375,9 +469,16 @@ async function activate(context) {
         clearInflight();
         return;
       }
+      // F4: a cancelled request is never re-attached or replayed.
+      if (msg.cancelled) {
+        log(`inflight restore: message ${saved.msgId} was cancelled; discarding`);
+        clearInflight();
+        return;
+      }
       current = {
         msg,
         taskId: saved.taskId,
+        childTaskId: saved.childTaskId ?? null,
         question: null,
         lastAt: Date.now(),
         pendingApproval: null,
@@ -391,7 +492,9 @@ async function activate(context) {
       // case after a reload: it re-registers the surviving task. Read the stack
       // before any await, so it reflects the moment of activation.
       try {
-        if ((api.getCurrentTaskStack() ?? []).includes(saved.taskId)) return;
+        const stackNow = api.getCurrentTaskStack() ?? [];
+        // The parent, or the child while a delegation is running (#27).
+        if (stackNow.includes(saved.taskId) || (saved.childTaskId && stackNow.includes(saved.childTaskId))) return;
       } catch {}
 
       // Did the agent finish the task while the bridge was down? Then no events fire.

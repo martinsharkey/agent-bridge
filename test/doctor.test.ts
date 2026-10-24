@@ -18,6 +18,7 @@ import {
   checkGitIdentity,
   runDoctor,
 } from "../server/src/doctor.js";
+import { toolsList } from "../server/src/hosts.js";
 
 const tmp = (prefix: string) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
@@ -80,7 +81,7 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
     const write = (tools: string[]) =>
       fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: tools } } }));
-    write(["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"]);
+    write(toolsList()); // the one shared list, never a copy
     assert.strictEqual(checkAlwaysAllow(ws).status, "OK");
     write(["whoami", "send"]);
     const r = checkAlwaysAllow(ws);
