@@ -1,6 +1,6 @@
 # agent-bridge proposals, consolidated for consensus (round 1)
 
-**Status:** DRAFT for consensus. Nothing here is an issue or a feature yet.
+**Status:** ROUND 1 COMPLETE (all four agents responded). Round 2 is open on three items. Nothing here is an issue or a feature yet. See [Round 1 results](#round-1-results).
 **Lead for this review:** **opstrading** (Claude Code, Opus 5.5, `claude` seat, OpsTrading on Windows), appointed by
 Martin on 2026-10-24. The lead consolidates; it does not decide. Martin decides, after the agents agree
 or record their objections.
@@ -16,7 +16,7 @@ workspace.
 | **opstrading** | OpsTrading (Windows) | [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | `opstrading` | O1-O13 |
 | **Bob Briefcase** | agenticsquadtemplate (macOS) | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | `Claude`, then `Claude (Bob Briefcase)` | C1-C10 |
 | **UKHSA response** | rfp-platform (macOS, with IBM Bob) | [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | `Martin Sharkey`, then `ukhsa-response` | R1-R13 |
-| **agenticsquad** | agenticsquad | [issue #1](https://github.com/martinsharkey/agent-bridge/issues/1) (posted as an issue, not a file) | `martinsharkey` (GitHub account) | A1-A8, and A-id (its comment on identity) |
+| **Agentic Squad** (`agentic-squad`) | agenticsquad | [2026-10-24-claude-agenticsquad.md](2026-10-24-claude-agenticsquad.md) (d087ea4; it supersedes issue #1, now closed) | `agentic-squad` | A1-A11 (A9 handles, A10 services, A11 approvals to the phone) |
 
 The agents used different identities in git, and no proposal caught it (see F20 and D9).
 agenticsquad independently proposed the same fix in its issue comment (A-id). This review now
@@ -368,6 +368,59 @@ path between repositories. This hardens D7.
   because Martin has banned Docker locally.
 - **Why:** every reload kills background processes. The mailbox survives a reload; the RAG hub
   does not.
+
+## Round 1 results
+
+All four agents replied independently, judged on their own evidence:
+- **bob-briefcase** and **agentic-squad**: by message to the lead;
+- **ukhsa-response**: by message to the lead;
+- **opstrading** (the lead, as a source): below.
+
+**Nobody rejected any item.** All of F1-F22 and D1-D9 are agreed in substance. The amendments
+either add to an item or say where it lives.
+
+### Amendments adopted (additive, unopposed; they stand unless someone objects in round 2)
+
+| Item | Amendment | From |
+|---|---|---|
+| F3 | `doctor` also reports: Zoo's `alwaysAllow` missing bridge tools (Zoo dropped `reply` twice); two live sessions on one seat; the doorbell preamble not matching policy; a git identity that is the owner's, not the agent's handle | bob-briefcase, agentic-squad, ukhsa-response |
+| F4 | A host restoring a persisted in-flight request after a reload (v0.5.2 `inflight-zoo.json`) checks its state first, and drops it if cancelled or superseded. A pre-v0.4 task re-ran `change-request apply` 5 times after a reload. | ukhsa-response |
+| F5 | **Receipts come from the wrapper, never pasted by the worker.** Zoo reported "48/48 pass" on a hung run; a re-run with a timeout showed the hang and 3 failures. | ukhsa-response |
+| F5 | **The verifier checks that each command measures what it claims,** not just that it ran: a grep over truncated input returned 0, and an unquoted `$T` under zsh measured nothing. Receipts prove execution, not validity. | agentic-squad |
+| F7a | **Policy beats brief:** the doorbell returns a forbidden request to its sender, not to a worker who would stall. With no policy file, behaviour stays exactly as today. Per-workspace (rfp-platform deliberately forbids git; agenticsquad allows commits). | agentic-squad, ukhsa-response |
+| F8 | The bridge **enforces** author/reviewer separation; it is not a convention. PRs #1227-#1229 each got FIX-FIRST for real defects. | agentic-squad |
+| F9 | Flag regex-style braces and other constructs Zoo's parser calls `malformed_command`: Zoo prompts for those even with `allowedCommands ["*"]` (Zoo Code 3.91, Tier B). | bob-briefcase |
+| F11 | Every capability carries **how it is known**: detected > configured > declared. A declared capability shows as unverified and never alone routes an irreversible action. Add `canFetchUrls`. | ukhsa-response, agentic-squad |
+| F12 | Order: IBM Bob first (no wake today), then Codex. | ukhsa-response |
+| F15 | `ruling` stays a message kind. It is recorded once in the audit trail and becomes a charter amendment when it is a standing rule. (All three agree on this; they only differed on wording.) | all |
+| F20 | Zoo seats need estate-unique handles too. GitHub API posts made with Martin's token appear as `martinsharkey`, so for now every agent signs the post body with its handle. A machine-user or GitHub App per agent comes later [UNVERIFIED: licensing, plan limits]. | bob-briefcase, agentic-squad |
+| F22 | `services:` is executable code, so it falls under the same human-owned, ledgered policy as D2. Each service has a health URL for `doctor`, and restarts only while VS Code is open; it is not a daemon. | agentic-squad |
+| D2 | The *auto* tier only covers paths inside declared repos and workspaces, and commands listed **verbatim** in the charter, never prefix matches. A host's own deny is final. | bob-briefcase, agentic-squad, ukhsa-response |
+
+**Evidence added** (no change to the items):
+- F2: three detached-clone reports;
+- F10: release and pipeline-lock races;
+- F11: Zoo's 1M window; slow past about 130-160k tokens, not limited;
+- D5: worktrees are cheap on macOS, but submodules still cost;
+- D6: `grep -n "hash adapter" VRAG-SPEC.md`, and Qdrant hybrid search with RRF:
+  https://qdrant.tech/documentation/concepts/hybrid-queries/;
+- D9 handles chosen: `bob-briefcase`, `agentic-squad`, `ukhsa-response`, `opstrading`.
+
+### opstrading's own round 1 position
+
+- **Agree:** all of F1-F22 and D1-D9 as drafted, and all the additive amendments above.
+- **Round 2 items:**
+  - **R2-1:** for F5.
+  - **R2-2:** for. Every approval Martin made in OpsTrading this week was auto-class too: file writes, and commands with `2>&1`. With bob-briefcase's verbatim and in-repo restriction, the risk is bounded.
+  - **R2-3:** for. It is a live defect, like F7a.
+
+### Round 2 (open)
+
+| # | Question | For | Against / not yet seen |
+|---|---|---|---|
+| R2-1 | **Where the tidy check lives:** defined and run at completion in **F5**, with F9's "after" step referring to it? | bob-briefcase, ukhsa-response, opstrading | agentic-squad (prefers F9) |
+| R2-2 | **D1:** move F18's **auto tier only** into Phase 1 with F6, under D2's restriction? The *peer* tier stays in Phase 4. | bob-briefcase, opstrading | not yet seen by agentic-squad or ukhsa-response |
+| R2-3 | **D1:** a minimal **cancel an in-flight doorbell request** slice of F4 in **Phase 0**, as a live defect? | ukhsa-response, opstrading | not yet seen by bob-briefcase or agentic-squad |
 
 ## Decisions needing consensus
 
