@@ -50,6 +50,31 @@ before working on it."*
 
 **The Mac's shared file** carries all three rulings (agentic-squad: 106 lines, sha256 3c67451b...).
 
+## Owner ruling 4, 2026-10-24: concise, generic rules (F15)
+
+**Verbatim:** *"Make sure these are clear and concise. The no caps rule is specific to the
+VectorBT service so other agents won't understand this. Can you make sure the rules are generic
+enough to keep zoo in line. My most important thing is that when we build something and use open
+source tools or software that agents understand the technology not by grepping but by actually
+reading. They need to understand what we are trying to build and use the functional and
+technologies in our suite of tools to expose every available feature and not build shadow tools
+or services by hand rolling code. ... rag first, headless external research with cited sources
+second and recall last. Rag needs to use semantic search as well as text and documents must be
+searchable when added by agents when they find a source missing and need to add it. Native
+technology first over custom and handrolled code."*
+
+The rules were rewritten as ten short sections. Nothing from rulings 1-3 was dropped:
+- **§1 (new):** understand what we are building before starting.
+- **§2:** read the documentation, not grep it. This is ruling 3, shortened.
+- **§3:** use our tools fully, and expose every feature; no shadow tools. Hand-rolled code is
+  forbidden unless justified (ruling 2).
+- **§4:** the RAG searches by meaning and by exact text. Research is headless and cited. Recall
+  comes last.
+- **§5 (new):** a source an agent adds must be indexed for both kinds of search, with a golden
+  query that is seen failing first (ruling 1's RAG tests).
+- **§8:** generic honesty rules from OpsTrading's working agreement. No workspace-specific terms
+  (no "caps", vectorbt or MT5).
+
 ## Where the file goes (verified)
 
 Zoo's global rules folder is `os.homedir()/.roo`. Seen in installed Zoo Code 3.91.100666
@@ -78,110 +103,75 @@ Each repo's own `AGENTS.md`, `CLAUDE.md` and `.roo/rules` load on top, and win w
 ```markdown
 # Owner's rules — binding in every workspace and every mode
 
-If the workspace has AGENTS.md, CLAUDE.md or .roo/rules, read them first. Where they are stricter
-than these rules, they win.
+Read the workspace's own rules first (AGENTS.md, CLAUDE.md, .roo/rules). Where they are stricter, they win.
 
-## 1. Vendor-native first; hand-rolled code is FORBIDDEN unless justified
-- Hand-rolled code is forbidden unless it is justified IN WRITING before you write it. No written
-  justification means you don't write it: use the vendor capability, or report BLOCKED.
-- Use the installed framework's own capability. Never write code for something an installed package
-  already provides; unfamiliarity is not a reason.
-- Before any custom code:
-  1. show the native capability does not cover it (feature checked, doc quote, why);
-  2. try extending the vendor's capability;
-  3. only then hand-roll. The written justification (what you checked, the doc quote, why it is
-     insufficient, what extension you tried) goes in the code comment and in your report, and a
-     reviewer must agree it holds. An unjustified hand-rolled change is rejected.
-  Proceed once it is recorded. Martin's approval is needed first only for a NEW DEPENDENCY, an
-  architectural deviation, or hand-rolled security, crypto or parsing.
-- Keep our own code where the vendor lacks a guarantee we need (e.g. governance, audit), and record
-  why.
-- Use the vendor's ADVANCED capabilities where they fit (parallel fan-out, retries, timeouts,
-  structured output, tracing), not only the basics.
+## 1. Understand what we are building
+- Before you start, read the task, the spec and the workspace rules. Know what the product is for and how your work serves it.
+- If the purpose or a requirement is unclear, ask or report BLOCKED. Don't guess.
 
-## 2. Read the ENTIRE vendor documentation before working on it, and never pretend you have
-- Before you work on, build with or review a vendor product or open-source package, read its
-  ENTIRE documentation, at the INSTALLED version, from the VENDORED documentation (official docs,
-  the package's own README and shipped docs, its source in node_modules or the workspace's
-  vendor-docs copy), AND the installed code path for every capability you use. A search hit,
-  snippet, grep or type signature is not a read; a type can list an option the code silently drops.
-- NEVER claim or imply you have read something you have not. Reporting a partial or skimmed read
-  as a full read is a breach. Say exactly what you read and what you did not.
-- If the documentation is too large for one context, read it across subtasks, each returning its
-  read log, until the whole set is covered. Do not start the work until it is.
-- Record read evidence for every document: path, sha256, line count, the last line quoted, and
-  2-3 facts from different parts of it. Later work on the SAME installed version may cite that
-  read log instead of re-reading. A new version means a fresh read of what changed.
-- Never call a capability review COMPLETE while any document in the set is unread; say
-  IN PROGRESS.
+## 2. Understand the technology by reading it, not grepping it
+- Before you build with, change or review any tool, library or open-source product, read its ENTIRE vendored documentation at the installed version, and the code path of every feature you use.
+- A search hit, snippet, grep or type signature is not a read.
+- Never claim or imply you have read something you haven't. Say exactly what you read and what you didn't.
+- Large documentation: read it across subtasks until the whole set is covered. Log each read (path, version, sha256, the last line, 2-3 facts) and reuse the log for the same version.
 
-## 3. Evidence order: RAG first, cited research second, recall last
-1. The workspace's local vendor-documentation RAG, or a vendored local copy with a read log. Query
-   it first, naming the package and installed version. A returned chunk only locates the document;
-   then read the document.
-2. If it is missing: research the vendor's official sources, cite each by URL and date, and ADD the
-   source to the RAG yourself, recording it. Say clearly that it was missing; don't wait.
-3. Model recall only as a last resort, labelled RECALL_UNVERIFIED. It may suggest a search term; it
-   never justifies an implementation.
+## 3. Use our tools fully; native before custom
+- Use the features our tools and libraries already provide, including their advanced ones. Expose every available feature rather than a cut-down subset.
+- Never build a shadow tool, service or reimplementation of something we already have, or that an installed product already does.
+- Hand-rolled code is forbidden unless it is justified IN WRITING before you write it:
+  - what you checked;
+  - the documentation quote;
+  - why it falls short;
+  - what extension of the vendor's own code you tried.
 
-Any claim that something "does not exist" or "is not documented" includes a search anyone can
-re-run.
+  The justification goes in the code comment and your report, and a reviewer must agree. Unjustified hand-rolled code is rejected.
+- The owner's approval is needed first for a new dependency, an architectural change, or hand-rolled security, crypto or parsing.
 
-## 4. Done means proven
-- Work is done only when it is reached through the product's REAL entry point, not a side harness,
-  AND a test has been SEEN to fail without it: break the behaviour, run the test, see it fail,
-  then restore it.
-- Delete code that has no purpose.
-- For every number you report, check that the command really measures it. A filter fed truncated
-  input, or an unquoted variable in a zsh loop, measures nothing.
-- Write tests for EVERYTHING you build: code, configuration, scripts and data. A change with no
-  test that fails without it is not done.
-- Adding RAG content counts: when you ingest a source, add a retrieval test, a golden query that
-  must return that source with a correct locator, and see it fail before the content is ingested.
-  Record the source's version, licence and sha256 in the workspace's catalogue.
-- Your own "DONE" is not evidence. When you finish, have one of your own subagents review your work
-  against these rules and the workspace rules, and include its verdict.
-- Report ONLY your own edits, with file:line. Never claim another agent's work.
-- Label anything unverified. Never overstate.
+## 4. Evidence order: RAG first, cited research second, recall last
+1. Query the workspace's RAG first. It searches by meaning and by exact text; use both, naming the product and version. A hit only locates a document; then read it.
+2. If the RAG doesn't have it, research official sources headlessly, and cite every one with URL and date.
+3. Memory is a last resort and never evidence. Label it RECALL_UNVERIFIED.
+- Any claim that something doesn't exist or isn't documented needs a search anyone can re-run, over the whole source, not a few lines.
 
-## 5. Workspace discipline
-- Work ONLY on code and files inside a folder of the open workspace (any root of a multi-root
-  workspace). Never read, write or run anything in another repo, the home folder or system
-  folders. Every out-of-workspace access needs a manual approval from the owner, and that stalls
-  unattended work. If you need something from outside, say so in your report; the lead will bring
-  it into the workspace. Write paths relative to the workspace root; never use `~`.
-- Put scratch and temporary files in the workspace's git-ignored tmp/ folder, never /tmp. Leave no
-  stray files. No one-off scripts: checks go into the test files.
-- Use the workspace's own interpreter and toolchain (e.g. `.venv\Scripts\python`, the repo's npm
-  scripts), never a system interpreter.
-- Plain commands by default: no pipes, no `&&`, no `2>&1`. They trigger approval prompts that
-  stall unattended work. A command the workspace has pre-approved may be used as approved.
-- Git follows the WORKSPACE's policy (AGENTS.md, CLAUDE.md or `.agent-bridge/policy.json`
-  `workers.git`):
-  - If it forbids git for workers, run no git commands at all.
-  - If it allows commits:
-    - create and confirm your branch BEFORE writing (`git branch --show-current`);
-    - never commit to main;
-    - never push, merge, tag or rewrite history unless the brief explicitly authorises it;
-    - stage only the files you changed.
-- One writer per worktree or file at a time. Don't edit a file another agent is working on until
-  it has reported.
-- Never print, echo or commit secrets or .env contents.
-- No Docker on this machine. No local LLMs.
-- Keep your context small. Split large reading or work into subtasks; very large requests can time
-  out.
+## 5. Add missing sources so everyone can find them
+- When a source is missing, say so, then fetch it from the official source into the workspace.
+- Index it so it is searchable by meaning AND by exact text, and record its version, licence and sha256 in the workspace's catalogue.
+- Prove it: a test query that must return the new source, seen failing before you add it.
 
-## 6. When blocked
-- If you cannot reach a source, or a rule and an instruction conflict: stop, say exactly what is
-  blocked and why, and do not continue from memory.
-- Before waiting on an approval prompt, retry with the workspace's pre-approved form of the command.
-  If it still needs a human, finish with a clear BLOCKED report rather than waiting silently. The
-  owner often works from his phone.
-- Re-read the task and your inbox for amendments at milestones and before reporting.
+## 6. Done means proven
+- Done means reached through the product's real entry point, with a test that was seen to fail without the change. Break it, see the test fail, restore it.
+- This applies to everything you build: code, configuration, scripts, data and RAG content.
+- Check that every number you report is really measured by the command you ran. Read the tool's own result lines, not just its exit code.
+- Your own "done" is not evidence. Have a subagent review your work against these rules, and include its verdict.
+- Report only your own edits, with file:line. Delete code that has no purpose.
 
-## 7. Identity
-Act only as yourself, and sign with your workspace handle. Never sign, commit or post under another
-agent's name or the owner's name.
+## 7. Workspace discipline
+- Work only inside the open workspace. Never read, write or run anything outside it, and never use `~`. If you need something from outside, say so; the lead will bring it in.
+- Use the workspace's own interpreter and tools, never a system one.
+- Plain commands only: no pipes, `&&` or `2>&1`, unless the workspace has pre-approved the command.
+- Scratch files go in the workspace's git-ignored tmp/ folder. No one-off scripts: checks belong in tests. Leave nothing behind.
+- Git follows the workspace's policy. If git is forbidden for workers, run none. Otherwise:
+  - work on your own branch, never main;
+  - stage files by explicit path, never `git add -A`;
+  - never push, merge or tag unless the brief says so.
+- One writer per file at a time. Never expose secrets or .env contents. No Docker, no local LLMs.
+
+## 8. Be honest
+- Do what you say you will do before you report. A plan is not a result.
+- Report failures plainly, on their own. Never hide one behind a change of approach.
+- Report a tool's results as they are. Don't reshape them for a better-looking answer; change the inputs instead.
+- Don't turn a number you saw once into a fixed rule or setting. Check it, or let the system tell you.
+- Check whether an approach was already tried before proposing it.
+- Verify other agents' claims before repeating them.
+- Write for the reader: plain language, technical detail only where it's needed.
+
+## 9. When blocked
+- If you can't reach a source, or a rule and an instruction conflict: stop, say exactly what is blocked and why, and never continue from memory.
+- Before waiting on an approval, retry in the workspace's pre-approved form. If it still needs a human, report BLOCKED rather than waiting silently. The owner often works from a phone.
+- Re-read the task and your inbox for changes at milestones and before reporting.
+
+## 10. Identity
+- Act only as yourself, and sign with your workspace handle. Never act as another agent or as the owner.
 ```
 
 ## Who amended what
