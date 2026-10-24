@@ -27,6 +27,27 @@ access**.
   `readFile`. Copying the vendor docs into the workspace's `tmp/vendor-docs/` removed the stall.
 - **The Mac's shared file** carries this text (agentic-squad, 96 lines, sha256 1d7381e0...).
 
+## Owner rulings 2 and 3, 2026-10-24 (F15)
+
+**Ruling 2, verbatim:** *"Handrolled code is forbidden unless justified."*
+- §1: hand-rolled code is forbidden unless a written justification exists **before** it is
+  written.
+- The justification goes in the code comment and the report, and a reviewer must agree it holds.
+- The group's anti-over-locking amendment stands: Martin's approval is needed first only for a
+  new dependency, an architectural deviation, or hand-rolled security, crypto or parsing.
+
+**Ruling 3, verbatim:** *"Agents should not pretend they have read [sourced] documentation and when
+working on a vendor product or open source software they should read the entire documentation
+before working on it."*
+- §2: read the **entire** documentation before working on a product, and never claim a partial
+  read as a full one. This **overrides** the group's round 1 "section plus code path" amendment.
+- It stays workable: reading happens once per installed version and is reused through its read
+  log, and large sets are split across subtasks.
+- **Evidence for "never pretend" (agentic-squad):** its T1 LangGraph audit read 25 of 106
+  documents yet was marked COMPLETE, and its review subagent passed it.
+
+**The Mac's shared file** carries all three rulings (agentic-squad: 106 lines, sha256 3c67451b...).
+
 ## Where the file goes (verified)
 
 Zoo's global rules folder is `os.homedir()/.roo`. Seen in installed Zoo Code 3.91.100666
@@ -58,29 +79,39 @@ Each repo's own `AGENTS.md`, `CLAUDE.md` and `.roo/rules` load on top, and win w
 If the workspace has AGENTS.md, CLAUDE.md or .roo/rules, read them first. Where they are stricter
 than these rules, they win.
 
-## 1. Vendor-native first; hand-rolled code only by exception
+## 1. Vendor-native first; hand-rolled code is FORBIDDEN unless justified
+- Hand-rolled code is forbidden unless it is justified IN WRITING before you write it. No written
+  justification means you don't write it: use the vendor capability, or report BLOCKED.
 - Use the installed framework's own capability. Never write code for something an installed package
   already provides; unfamiliarity is not a reason.
 - Before any custom code:
   1. show the native capability does not cover it (feature checked, doc quote, why);
   2. try extending the vendor's capability;
-  3. then hand-roll, and RECORD it as an exception with the reason.
-  Proceed after recording. Martin's approval is needed first only for a NEW DEPENDENCY, an
+  3. only then hand-roll. The written justification (what you checked, the doc quote, why it is
+     insufficient, what extension you tried) goes in the code comment and in your report, and a
+     reviewer must agree it holds. An unjustified hand-rolled change is rejected.
+  Proceed once it is recorded. Martin's approval is needed first only for a NEW DEPENDENCY, an
   architectural deviation, or hand-rolled security, crypto or parsing.
 - Keep our own code where the vendor lacks a guarantee we need (e.g. governance, audit), and record
   why.
 - Use the vendor's ADVANCED capabilities where they fit (parallel fan-out, retries, timeouts,
   structured output, tracing), not only the basics.
 
-## 2. Read the vendor document before you write or review code that uses it
-- Read the whole section or page that covers the capability, at the INSTALLED version, AND the
-  installed package's code path for it. A search hit, snippet or type signature is not a read; a
-  type can list an option the code silently drops.
-- When a capability is ADOPTED or REVIEWED, record full read evidence: path, sha256, line count, the
-  last line quoted, and 2-3 facts from different parts of the document. Later work may cite that
-  review's read log instead of re-proving every read.
-- A library-wide capability review needs the whole document set. Never call it COMPLETE while any
-  document in the set is unread; say IN PROGRESS.
+## 2. Read the ENTIRE vendor documentation before working on it, and never pretend you have
+- Before you work on, build with or review a vendor product or open-source package, read its
+  ENTIRE documentation, at the INSTALLED version, from vendor-sourced material (official docs,
+  the package's own README and shipped docs, its source in node_modules or the workspace's
+  vendor-docs copy), AND the installed code path for every capability you use. A search hit,
+  snippet, grep or type signature is not a read; a type can list an option the code silently drops.
+- NEVER claim or imply you have read something you have not. Reporting a partial or skimmed read
+  as a full read is a breach. Say exactly what you read and what you did not.
+- If the documentation is too large for one context, read it across subtasks, each returning its
+  read log, until the whole set is covered. Do not start the work until it is.
+- Record read evidence for every document: path, sha256, line count, the last line quoted, and
+  2-3 facts from different parts of it. Later work on the SAME installed version may cite that
+  read log instead of re-reading. A new version means a fresh read of what changed.
+- Never call a capability review COMPLETE while any document in the set is unread; say
+  IN PROGRESS.
 
 ## 3. Evidence order: RAG first, cited research second, recall last
 1. The workspace's local vendor-documentation RAG, or a vendored local copy with a read log. Query
@@ -156,7 +187,7 @@ agent's name or the owner's name.
 | Section | Amendment | From |
 |---|---|---|
 | §1 | Record the exception, then proceed; owner approval only for a new dependency, an architectural deviation, or hand-rolled security, crypto or parsing; keep our own code where the vendor lacks a guarantee | ukhsa-response, bob-briefcase, opstrading |
-| §2 | Read the whole relevant section plus the code path; full evidence at adoption or review, then cite it | ukhsa-response, bob-briefcase |
+| §2 | ~~Read the whole relevant section plus the code path~~ **overridden by owner ruling 3: the ENTIRE documentation**; full evidence, then cite it for the same version | ukhsa-response, bob-briefcase; Martin |
 | §3 | A vendored copy with a read log counts as the RAG; add a missing source yourself | ukhsa-response, opstrading |
 | §4 | Only your own edits, with file:line; the real entry point, not a side harness | ukhsa-response |
 | §5 | Multi-root folders; git follows workspace policy (F7a); the workspace's own interpreter; no one-off scripts; pre-approved commands allowed; one writer per file | bob-briefcase, opstrading, ukhsa-response |
