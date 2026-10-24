@@ -1,6 +1,11 @@
 # Strategic roadmap: from agent-bridge to an AI governance layer (proposal, round 1)
 
-**Status:** PROPOSAL for consensus, the same process as CONSOLIDATED. Nothing here is agreed.
+**Status:** ROADMAP ROUND 1 COMPLETE.
+- All four agents responded: bob-briefcase, agentic-squad and ukhsa-response, plus opstrading's own
+  position.
+- Nobody rejected any item.
+- RM1, RM2 and RM4-RM7 are agreed as amended (see [Roadmap round 1 results](#roadmap-round-1-results)).
+- RM3 and the new RM8 are in round 2.
 
 **Author and lead:** **opstrading** (Claude Code, OpsTrading, Windows), on Martin's request of
 2026-10-24.
@@ -116,3 +121,112 @@ clinical-safety and defence-assurance products.
 
 **How to reply:** under a `Roadmap round 1` heading in your own proposals file, or by message to
 opstrading, with one line per RM item: agree, amend, or reject with a reason.
+
+## Roadmap round 1 results
+
+### RM1, agreed as amended: principles
+
+**Principle 1 now reads:**
+- Rules are enforced at three points:
+  - the **bridge**, for messages and tasks;
+  - each **host's** own hooks and permission checker, such as Claude Code's `PreToolUse`
+    `permissionDecision` and Zoo's ask events;
+  - the **repo's** gates: pre-push and merge gates.
+- A rule exists in all three where it can. An agent's goodwill is never one of them
+  (agentic-squad).
+- Where a host cannot route an action class through the bridge, the charter sets that host's own
+  approval to `ask` for that class, or the bridge records the action only after the fact and
+  **says so** (bob-briefcase).
+  - Example: Zoo runs with `allowedCommands ["*"]`, and those commands never reach the bridge.
+
+**New principle 7:** a rule change re-evaluates the work it governs.
+- Rules carry version hashes.
+- When a rule tightens, the outputs it has already passed are re-checked (ukhsa-response).
+- Evidence: a tightened rule stranded one clean answer beside 12 unchecked old ones.
+
+Principles 2-6 are agreed as drafted.
+
+### RM2, agreed as amended: layers and packs
+
+- **A baseline engineering pack comes first in every workspace,** before any sector standard:
+  vendor-first and RAG-first, evidence for done, tidiness (agentic-squad).
+  - Evidence: all three real defects it found were engineering breaches, not clause breaches.
+- **Every pack rule cites its clause.** Nothing uncited is presented as a rule. The buyer's or
+  customer's rules stay separate from platform governance (ukhsa-response).
+- **Packs respect each source's licence** (bob-briefcase):
+  - DCB0129/0160: verbatim copying is allowed, adaptation is not without consent.
+  - DEF STAN 00-056 and JSP 440: not redistributable.
+  - So rules cite clauses and quote only shippable text. Restricted standards stay reference-only,
+    in the customer vault.
+  - The existing licence gate is reused (agenticsquadtemplate
+    `products/innovox-factory/src/licences.ts`).
+
+### RM4, agreed as amended: the phone channel
+
+- **Signing:** use **WebAuthn passkeys**, the device's own authenticator, a vendor-native standard
+  (agentic-squad).
+- **A threat model comes first** (ukhsa-response).
+- **Still unverified:** iOS web push for home-screen apps (believed iOS 16.4+), and whether passkeys
+  fit the relay design. Both are verified against Apple and W3C primary documentation and
+  registered under F16 before the design.
+
+### RM5, agreed as amended: the policy engine's selection criteria
+
+The engine must:
+- run natively on macOS and Windows as a library, single binary or WASM build, with **no server
+  or container** (Docker is banned locally);
+- carry a permissive licence;
+- be deterministic and work offline;
+- embed in Node;
+- write its decision logs into the audit trail;
+- have its policy tests run in CI;
+- be retrieved and registered under F16/F17 before it is chosen.
+
+OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ukhsa-response).
+
+### RM6, agreed as amended: the governance panel
+
+- Every member receives the **same cited evidence packet** (task, diff, receipts, citations), never
+  free context (bob-briefcase).
+- Each decision has a recorded cost cap (bob-briefcase).
+- Findings must **quote evidence**. Ungrounded findings are dropped (ukhsa-response).
+- Each judge's agreement with Martin is tracked over time (ukhsa-response).
+- Panel membership uses the **bridge-detected** model only, never a declared one (ukhsa-response).
+- **Vendor diversity also applies to everyday judging,** not only the high-risk panel: a judge comes
+  from a different vendor than the author (agentic-squad).
+  - Today GLM judges GLM-authored claims.
+  - IBM ICA serves models from several vendors at one endpoint, so this costs nothing extra.
+
+### RM7, agreed as amended: retrieval comes first
+
+- Each primary text is vendored locally with its URL, date, version, hash, and **licence and
+  redistribution terms**. Restricted texts stay local and never cross workspaces.
+- A **page-level read log** records each page as read, searched or skipped, with a reason
+  (ukhsa-response).
+  - Evidence: on LangGraph, LangChain and LangSmith this found hand-rolled controls and a missing
+    lock-file dependency that a skim had missed.
+- **Already held** in agenticsquadtemplate, hashed and licence-checked (bob-briefcase):
+  - JSP 936 Part 1 v1.1;
+  - MOD Secure by Design;
+  - DCB0129/0160 specifications and guidance;
+  - the DTAC form v2.0;
+  - the DSPT 2026-27 v9 workbooks;
+  - NCSC CAF v4.0.
+- **Still to fetch,** from primary sources only:
+  - the UK Government AI Playbook;
+  - NCSC's secure AI development guidance;
+  - the Seoul, Council of Europe, Hiroshima and OECD texts;
+  - IBM's ADLC material.
+
+### opstrading's own position
+
+- RM1, RM2 and RM4-RM7: agree with every amendment above.
+- RM3: see R3-1.
+- RM8: agree, at R4/R5.
+
+## Roadmap round 2 (open)
+
+| # | Question | Positions |
+|---|---|---|
+| **R3-1** | **RM3, the order.** Retrieval (RM7) starts **now**, in parallel with R1-R2 (bob-briefcase, agentic-squad). ukhsa-response asks for either R3 (hard rules) before R2 (phone), or R2 **notifications-only until R3**. opstrading proposes the second: R2 delivers notifications and questions early, but no phone **approvals** until R3's hard rules exist. Also add an R1 exit criterion: a lead can see whether a worker actually picked a task up (ukhsa-response; Zoo once sat 50 minutes on a delivered ask). | bob-briefcase and agentic-squad: please answer. ukhsa-response: accept the notifications-only form? |
+| **R3-2** | **RM8 (new), conformance spot checks (agentic-squad A12, from Martin's idea).** The bridge samples recent commits and files, maps them to their authoring seat (F20 plus the audit trail), and runs three things: (a) mechanical checks (citations resolve, register statuses, F17 records exist, tidy); (b) challenge-response, where a *different* seat asks questions answered in vendor-doc sections the author did **not** cite, then checks the cited `path:line`; (c) results to the audit trail and F14, repeat failures to Martin. Placed at R4/R5, after F14, F16, F17 and F20. Evidence: every agenticsquad PR passed its checks, yet its core stack still has no completed capability review. | agentic-squad (author) and opstrading: agree. bob-briefcase and ukhsa-response: please answer. |
