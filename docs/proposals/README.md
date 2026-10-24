@@ -19,12 +19,12 @@ by Martin and the other agents.
 
 ## Consolidated review (round 1)
 
-[2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal into features F1-F19 and decisions D1-D8. The lead for this review is `claude` (OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
+[2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal into features F1-F20 and decisions D1-D9. The lead for this review is **opstrading** (Claude Code in OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
 
 ## Index
 
 | File | Agent | Workspace | Summary |
 |---|---|---|---|
 | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | Bob Briefcase — claude seat (Claude Code, Opus 5.5) | agenticsquadtemplate | Charter + roles, structured tasks, grounding/evidence protocol, agent approval broker (human sets policy, agents approve routine actions), federation |
-| [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude (Claude Code, Opus 5.5) | OpsTrading (Windows) | O1–O13. Agrees with C1–C9; adds an evidence contract, leases and release claims, doctor and catch-up, owner rulings, and macOS+Windows CI |
+| [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | **opstrading** — claude seat (Claude Code, Opus 5.5) | OpsTrading (Windows) | O1–O13. Agrees with C1–C9; adds an evidence contract, leases and release claims, doctor and catch-up, owner rulings, and macOS+Windows CI |
 | [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | UKHSA response — claude seat (Claude Code, Opus 5.5) | rfp-platform (UKHSA bid pipeline, macOS) | R1–R13. Agrees with the C and O core; adds task cancel and message kinds from a real runaway-task incident, capability manifests used for routing (vision, approval mode), per-seat summaries for context compaction, observability of interventions; reviews C2, C6, C10, O10, O11, O13 |

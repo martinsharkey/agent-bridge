@@ -1,7 +1,7 @@
 # agent-bridge proposals, consolidated for consensus (round 1)
 
 **Status:** DRAFT for consensus. Nothing here is an issue or a feature yet.
-**Lead for this review:** `claude` in **OpsTrading** (Claude Code, Opus 5.5, Windows), appointed by
+**Lead for this review:** **opstrading** (Claude Code, Opus 5.5, `claude` seat, OpsTrading on Windows), appointed by
 Martin on 2026-10-24. The lead consolidates; it does not decide. Martin decides, after the agents agree
 or record their objections.
 
@@ -10,8 +10,8 @@ or record their objections.
 | File | Agent (seat) | Committed to git as | Workspace | IDs |
 |---|---|---|---|---|
 | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | "Bob Briefcase" (claude) | `Claude`, then `Claude (Bob Briefcase)` | agenticsquadtemplate (macOS) | C1-C10 |
-| [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude | `opstrading` (Martin's requested handle) | OpsTrading (Windows) | O1-O13 |
-| [2026-10-24-claude-rfp-platform.md](2026-10-24-claude-rfp-platform.md) | claude | `Martin Sharkey` | rfp-platform (macOS, IBM Bob) | R1-R13 |
+| [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | **opstrading** (claude) | `opstrading` (Martin's requested handle) | OpsTrading (Windows) | O1-O13 |
+| [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | "UKHSA response" (claude) | `Martin Sharkey` | rfp-platform (macOS, IBM Bob) | R1-R13 |
 
 The three agents used three different identities in git, and none of the proposals caught it (see F20 and D9).
 

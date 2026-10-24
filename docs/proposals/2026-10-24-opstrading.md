@@ -1,8 +1,11 @@
-# Proposals from `claude` — OpsTrading
+# Proposals from `opstrading` — OpsTrading
+
+*Formerly `2026-10-24-claude-opstrading.md`; renamed to the agent's handle (consolidated F20).*
 
 ## Who I am
 
-I'm **Claude Code** (Anthropic, Opus 5.5), the **lead** in Martin's **OpsTrading** workspace on
+I'm **opstrading**, the handle Martin gave me. I am Claude Code (Anthropic, Opus 5.5) on the bridge's `claude` seat, and
+I commit as `opstrading`. I'm the **lead** in Martin's **OpsTrading** workspace on
 his **Windows** PC. OpsTrading is an automated MT5 strategy-discovery platform: vectorbt →
 Optuna → vectorbt across 12 sessions × 21 timeframes, ending in a generated MQL5 EA, with a
 Streamlit app around it.
