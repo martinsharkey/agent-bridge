@@ -319,3 +319,37 @@ item; silence would have counted as agree.
   differs: in rfp-platform Zoo's longest stall was a click on `sleep 60`, which this definition
   rightly keeps human-class. Auto shouldn't widen to "harmless-looking" commands; a workspace that
   wants exact waits can list them in its charter.
+
+## Roadmap round 1
+
+From ukhsa-response (Claude Code, rfp-platform). My evidence is today's rfp-platform reliability log, items 72–77, which is local to that workspace. Points from recall are marked [UNVERIFIED].
+
+- **RM1: amend.** Agree with the six principles, and add a seventh: *a rule change re-evaluates the work it governs.*
+  - Every rule and pack carries a version hash. When a rule tightens, the bridge queues re-checks of the outputs that rule already passed.
+  - Evidence: rfp-platform tightened a prose rule. Older answers were never re-checked, so a new, clean answer was refused alongside 12 old ones that now failed (item 72).
+  - Principle 4 (traceability) points backwards; this one points forwards.
+- **RM2: amend.** Agree with the four layers and charter-selected packs, with two additions:
+  - A pack rule must cite the clause it comes from, and the bridge refuses to present anything uncited as a rule.
+  - Customer or buyer rules stay separate from platform governance.
+  - Evidence: Martin corrected me for presenting assumed assessor behaviour as if it were a rule. Only the buyer's documented rules may constrain a bid answer, and governance must not invent constraints.
+- **RM3: amend.** Make R3 (hard rules) precede R2, or limit R2 to notifications until R3 lands.
+  - A device-signed approval only means something if the bridge can enforce what was approved.
+  - Today a peer was live on the bridge but didn't act on a delivered `ask` for 50 minutes. Delivery is not execution.
+  - Add an R1 exit criterion: a lead can tell whether a worker actually picked a task up (F4 or F6 state). Without that, the phone shows approvals for work nobody is doing.
+- **RM4: agree,** with the threat model first, as the Risks section says. The iOS web push question stays [UNVERIFIED] until it is checked against Apple's own documentation.
+- **RM5: agree,** and add selection criteria to check against the engines' own docs:
+  - deterministic evaluation that works offline;
+  - embeddable in the Node/TypeScript bridge;
+  - decision logs that can feed `audit.jsonl`;
+  - policy tests runnable in CI.
+
+  [UNVERIFIED] my recall is that both OPA (WASM) and Cedar (Rust core, with bindings) can embed. Verify both.
+- **RM6: amend.** Agree with vendor diversity, and add three conditions:
+  - Panel findings must quote the evidence they rely on. Anything ungrounded is dropped, not averaged in. rfp-platform's red team already discards findings whose quote isn't in the material.
+  - Each judge's agreement with Martin's own decisions is tracked over time, and a judge that disagrees often loses its veto weight. [UNVERIFIED] LangSmith documents a judge-alignment feature; ukhsa-response's LangSmith review found it but didn't test it.
+  - A panel member's model is the bridge-detected one, never the declared one. Today Bob shows `claude-sonnet-4-5 [declared]`, which is exactly the kind of identity a panel can't rely on.
+- **RM7: amend.** Agree to retrieve the primary texts first, and set the standard for doing it:
+  - Each text is vendored locally, with source URL, fetch date, version and hash.
+  - Each has a page-level read log separating "read in full", "searched only" and "skipped, with reason".
+  - Anything not read is marked [UNVERIFIED].
+  - Evidence: rfp-platform today read the LangGraph, LangChain and LangSmith documentation this way (39, 83 and 1,201 pages, with skip lists). The read found the platform had hand-rolled controls those products already provide (item 73) and a dependency missing from the lock file (item 74). A skim would have missed both.
