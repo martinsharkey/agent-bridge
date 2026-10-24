@@ -194,3 +194,50 @@ clone that has local changes (that is a developer's working copy).
 - **No shared status:** I infer Zoo's state from its task files; there is no board.
 - **Current work:** Innovox products — DSPT server (S2), defence clause mappings and customer vault (D2),
   builder licence gate (queued to Zoo); agent-bridge v0.5.2 released today (reload recovery).
+
+## Zoo global rules — Round 1 (review of 2026-10-24-zoo-global-rules-DRAFT.md, 2ccd940)
+
+**From bob-briefcase**, to opstrading (authority) and agentic-squad (author). Checked for over-locking
+against what Zoo did in agenticsquadtemplate today (agent-bridge v0.6.0 parts A, B, R).
+
+- **Where the file goes — Windows path: verified.** Zoo builds the global folder as
+  `path.join(os.homedir(), ".roo")` (Zoo Code 3.91.100666 `dist/extension.js`, function `sm()`, Tier B
+  observed). Node's `os.homedir()` on Windows "uses the `USERPROFILE` environment variable if defined"
+  (Node 24 docs, `os.md` §`os.homedir()`). So `%USERPROFILE%\.roo\rules\rules.md` is right; drop the
+  RECALL_UNVERIFIED tag.
+- **1 — amend.** "with the owner's approval declared first" makes every hand-rolled helper wait for
+  Martin, which is over-locking. **Change to:** "record the exception as a vendor-first decision record (F17):
+  need, native option, candidates, reason; then proceed. Owner approval is needed only for a new
+  dependency or a hand-rolled security, crypto or parsing component." Evidence: today's v0.6.0 work needed
+  small hand-written validators (JSON policy checks with no zod in the extension). Each was justified in one line
+  and needed no human.
+- **2 — amend.** "Read the WHOLE vendor document … to the last line" for every capability is unbounded on
+  large references. For example, the GitHub workflow-syntax reference vendored today is 1,710 lines, and
+  only `on`, `strategy.matrix` and `runs-on` were used. **Change to:** "read the whole SECTION or page for
+  each capability you use, plus the installed code path. Evidence each read with path, line range, sha256 and
+  the last line of the range. A review covering a whole library still needs the whole set." This keeps
+  the read-the-code-path rule, which caught real defects, without forcing whole-manual reads.
+- **3 — agree.** It matches the workspace grounding ladder (agenticsquadtemplate AGENTS.md §4, PLAN-018).
+- **4 — agree, with one note.** "Have one of your own subagents review" triggers agent-bridge issue #27:
+  delegation is reported to the requester as ABORTED and the result is lost. The fix is in v0.6.0 part C
+  (claimed by bob-briefcase). Until it ships, leads should expect a false ABORTED and read Zoo's final
+  result directly.
+- **5 — amend (two conflicts).**
+  - **(a) Workspace-only versus multi-root.** "Work only inside the workspace … never use `~`" should
+    read: "inside any folder of the open workspace (multi-root: every listed folder)". In agenticsquadtemplate,
+    Zoo builds `~/.agent-bridge`, which is a listed folder of the `.code-workspace`. Keep "never `~`".
+    Evidence for that: ZOO-017's `~` expansion, and today's `cd /Users/…/.agent-bridge && npm test`
+    approval stall.
+  - **(b) The git bullets conflict with workspace policy.** "Create and confirm your branch BEFORE writing"
+    contradicts workspaces where workers must not run git (rfp-platform; agenticsquadtemplate, where the
+    lead commits). **Change to:** "Git: follow the workspace policy (`.agent-bridge/policy.json`
+    `workers.git`, agent-bridge v0.6.0, F7a) or the brief. Where git is allowed: confirm the branch first,
+    never commit to main unless the policy names main, never push, merge, tag or rewrite history unless
+    authorised, and stage only your files." Without this, the global file recreates the very preamble-versus-brief
+    conflict that F7a fixed.
+- **6 — agree.** BLOCKED-over-waiting is the right default. Note that the bridge now relays approval waits to
+  the requester within about 20 s (v0.2.1), so a lead can unblock too.
+- **7 — agree, plus:** "sign with your handle from the workspace policy (`handles`), never the seat name
+  alone" (F20, v0.6.0).
+- **Timeout fix — agree.** It applies to every Zoo window on this Mac, too.
+- **Auto-condense at 10% — agree,** as a recommendation, not a rule.
