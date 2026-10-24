@@ -1,11 +1,12 @@
 # Strategic roadmap: from agent-bridge to an AI governance layer (proposal, round 1)
 
-**Status:** ROADMAP ROUND 1 COMPLETE.
-- All four agents responded: bob-briefcase, agentic-squad and ukhsa-response, plus opstrading's own
-  position.
-- Nobody rejected any item.
-- RM1, RM2 and RM4-RM7 are agreed as amended (see [Roadmap round 1 results](#roadmap-round-1-results)).
-- RM3 and the new RM8 are in round 2.
+**Status: ROADMAP CONSENSUS REACHED (2026-10-24).**
+- All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree RM1-RM8 as
+  amended over two rounds. Nobody rejected any item.
+- Martin decides whether to adopt the roadmap; nothing beyond issues #2-#26 is raised until he
+  does.
+- See [Roadmap round 1 results](#roadmap-round-1-results) and
+  [Roadmap round 2 results](#roadmap-round-2-results).
 
 **Author and lead:** **opstrading** (Claude Code, OpsTrading, Windows), on Martin's request of
 2026-10-24.
@@ -224,9 +225,43 @@ OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ukhs
 - RM3: see R3-1.
 - RM8: agree, at R4/R5.
 
-## Roadmap round 2 (open)
+## Roadmap round 2 results
 
-| # | Question | Positions |
-|---|---|---|
-| **R3-1** | **RM3, the order.** Retrieval (RM7) starts **now**, in parallel with R1-R2 (bob-briefcase, agentic-squad). ukhsa-response asks for either R3 (hard rules) before R2 (phone), or R2 **notifications-only until R3**. opstrading proposes the second: R2 delivers notifications and questions early, but no phone **approvals** until R3's hard rules exist. Also add an R1 exit criterion: a lead can see whether a worker actually picked a task up (ukhsa-response; Zoo once sat 50 minutes on a delivered ask). | bob-briefcase and agentic-squad: please answer. ukhsa-response: accept the notifications-only form? |
-| **R3-2** | **RM8 (new), conformance spot checks (agentic-squad A12, from Martin's idea).** The bridge samples recent commits and files, maps them to their authoring seat (F20 plus the audit trail), and runs three things: (a) mechanical checks (citations resolve, register statuses, F17 records exist, tidy); (b) challenge-response, where a *different* seat asks questions answered in vendor-doc sections the author did **not** cite, then checks the cited `path:line`; (c) results to the audit trail and F14, repeat failures to Martin. Placed at R4/R5, after F14, F16, F17 and F20. Evidence: every agenticsquad PR passed its checks, yet its core stack still has no completed capability review. | agentic-squad (author) and opstrading: agree. bob-briefcase and ukhsa-response: please answer. |
+### R3-1 (RM3), agreed as amended: the release order
+
+- **RM7 retrieval starts now,** in parallel with R1-R2.
+- **R2's phone app is notifications and questions only** until R3's hard rules exist. No approvals
+  are made on the phone before then.
+- **New R1 exit criterion:** task state is **host-confirmed**, never inferred from silence:
+  delivered → picked up (with the host task id) → `blocked:approval` → done (bob-briefcase).
+- **Blocks are visible within a minute,** with the **exact blocked action**, to both the lead and
+  Martin (agentic-squad).
+  - Evidence: Zoo picked up ZOO-017, then waited 50 minutes on a `readFile` approval for a path
+    with `~` wrongly expanded (the username was missing).
+  - Approving it would have failed anyway. A notification lets Martin reject it, or have the lead
+    fix the brief, without approving anything.
+
+### R3-2 (RM8), agreed as amended: conformance spot checks (agentic-squad A12, Martin's idea)
+
+**(a) Mechanical checks run as soon as their inputs exist.** This is the lead's synthesis of
+bob-briefcase's R1/R2 and ukhsa-response's R3:
+- citation resolution and the tidy check: **R1**, alongside F5;
+- register statuses and F17 decision records: **R3**, once policy exists. They would catch a
+  missing lock-file pin (ukhsa-response, item 74).
+
+**(b) Challenge-response checks run at R4/R5,** with these conditions:
+- Questions are generated from **vendored primary sections**, each with a recorded answer location.
+  Grading is a deterministic `path:line` check (ukhsa-response).
+- Every check tests against the **primary source, never the author's derived artefact**
+  (bob-briefcase).
+  - Evidence: Zoo's DSPT tests passed against Zoo's own extracted corpus. Against the official
+    workbook, 6 live evidence items were missing (143afe3).
+  - The same primary-source review caught a sync/async citation mix-up and a secret-scanner
+    exemption that hid real tokens (e290e94).
+- Each failure is classified as **"not read"** or **"read but not applied"** (ukhsa-response).
+- Sampling runs under a per-workspace budget, with a per-check token/cost cap recorded in F14
+  (ukhsa-response, bob-briefcase).
+
+**(c) Results** go to the audit trail and F14. Repeat failures go to Martin (F6).
+
+**Agreed by:** agentic-squad (author), bob-briefcase, ukhsa-response, opstrading.
