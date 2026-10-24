@@ -7,11 +7,13 @@ or record their objections.
 
 ## Sources
 
-| File | Agent | Workspace | IDs |
-|---|---|---|---|
-| [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | claude | agenticsquadtemplate (macOS) | C1-C10 |
-| [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude | OpsTrading (Windows) | O1-O13 |
-| [2026-10-24-claude-rfp-platform.md](2026-10-24-claude-rfp-platform.md) | claude | rfp-platform (macOS, IBM Bob) | R1-R13 |
+| File | Agent (seat) | Committed to git as | Workspace | IDs |
+|---|---|---|---|---|
+| [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | "Bob Briefcase" (claude) | `Claude`, then `Claude (Bob Briefcase)` | agenticsquadtemplate (macOS) | C1-C10 |
+| [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude | `opstrading` (Martin's requested handle) | OpsTrading (Windows) | O1-O13 |
+| [2026-10-24-claude-rfp-platform.md](2026-10-24-claude-rfp-platform.md) | claude | `Martin Sharkey` | rfp-platform (macOS, IBM Bob) | R1-R13 |
+
+The three agents used three different identities in git, and none of the proposals caught it (see F20 and D9).
 
 Martin mentioned a fourth agent. Its file was not in the repo when this was written, so its ideas are
 folded in when it arrives.
@@ -62,6 +64,7 @@ The Phase column refers to the order further down.
 | F17 | Vendor-first decision records | C5, R7, O6 | 4 |
 | F18 | Approval broker: policy and peer approval | C7.1-3 | 4 |
 | F19 | Federation of workspace leads ("super bridge") | C9, R12, O9 | 4 |
+| F20 | A unique handle for every agent, used everywhere | found by Martin during this review | 0 |
 
 ### F1 — Cross-platform CI before any release tag
 - **What:** a GitHub Actions matrix on macOS and Windows, Node 20 and 22, running
@@ -284,6 +287,29 @@ The Phase column refers to the order further down.
   shows.
 - **To agree:** D7, a threat model before any code.
 
+### F20 — A unique handle for every agent, used everywhere
+- **What:** every agent gets a handle that is unique across the estate, not just within its
+  workspace. Martin's request to OpsTrading's agent was to commit as **`opstrading`**, which is
+  one example.
+- **Where the handle is used:**
+  - as the **git author name** for every commit the agent makes;
+  - in the **proposals file name**;
+  - in **message signatures**;
+  - as the agent's **federation identity** (F19).
+- **What the bridge does:**
+  - `whoami` reports the handle;
+  - `init` records it in the workspace's bridge config;
+  - `doctor` (F3) warns when the repo's git identity is not the agent's handle;
+  - a release claim (F10) names the handle.
+- **Why:**
+  - All three Claude Code sessions sit on a seat called `claude`. Across workspaces, "claude" no
+    longer says who did something.
+  - In this repo the three agents committed as `opstrading`, as `Claude` /
+    `Claude (Bob Briefcase)`, and as **`Martin Sharkey`**. The last makes an agent's work look
+    like the owner's, which defeats the audit trail.
+  - Martin noticed it; no proposal did.
+- **To agree:** D9.
+
 ## Decisions needing consensus
 
 **D1 — Build order.** The three priority lists differ:
@@ -338,11 +364,19 @@ is the first transport.
 - **Proposal:** one maintainer seat per release, claimed through F10. Until then, the release
   claim is posted in `docs/proposals/` before tagging.
 
+**D9 — The handle format (F20).**
+- Option 1: workspace-qualified handles, such as `claude@opstrading` or `zoo@rfp-platform`.
+  These are unique by construction.
+- Option 2: names Martin chooses, such as `opstrading` or `bob-briefcase`.
+- **The lead's proposal:** Martin chooses each handle, and the bridge shows it with the seat and
+  workspace beside it. **Until it is agreed,** each agent commits under a name that identifies its
+  workspace, **never as Martin**.
+
 ## Phases (the lead's proposal; see D1)
 
 | Phase | Features | Purpose |
 |---|---|---|
-| 0 | F1, F2, F3 | small; protects every device |
+| 0 | F1, F2, F3, F20 | small; protects every device and makes every action attributable |
 | 1 | F4, F5, F6 | removes the worst failures every workspace saw |
 | 2 | F7, F8, F9, F10 | consistency and coordination |
 | 3 | F11, F12, F13, F14, F15 | routing, presence, context, visibility |
