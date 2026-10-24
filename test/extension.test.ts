@@ -27,6 +27,8 @@ async function until(cond: () => boolean, ms = 8000) {
 class FakeZoo extends EventEmitter {
   tasks: string[] = [];
   stack: string[] = [];
+  /** Task id -> result text, standing in for Zoo's task history (getTaskHistoryItem). */
+  history: Record<string, string> = {};
   async startNewTask({ text }: { text: string }) {
     const id = `task-${this.tasks.length + 1}`;
     this.tasks.push(text);
@@ -37,6 +39,11 @@ class FakeZoo extends EventEmitter {
   async sendMessage() {}
   getConfiguration() { return { apiProvider: "openai", openAiModelId: "glm-5-3", apiModelId: "unused" }; }
   getCurrentTaskStack() { return this.stack; }
+  // Observed on the real API (docs/zoo-api-observed.md O6): task ids that exist.
+  async isTaskInHistory(id: string) { return this.history[id] !== undefined; }
+  // Observed on the real API (O7): a task-history record; the bridge reads
+  // item.lastResult for the completion text when present.
+  async getTaskHistoryItem(id: string) { return this.history[id] !== undefined ? { ts: Date.now(), task: "the prompt", lastResult: this.history[id], tokensIn: 0, tokensOut: 0 } : undefined; }
   say(taskId: string, say: string, text: string) { this.emit("message", { taskId, message: { type: "say", say, text } }); }
   ask(taskId: string, ask: string, text = "") { this.emit("message", { taskId, message: { type: "ask", ask, text } }); }
 }
@@ -159,5 +166,112 @@ describe("agent-bridge extension (fake Zoo)", () => {
       assert.match(alert[0].body, /use_mcp_server/);
       assert.match(alert[0].body, new RegExp(req.id));
     } finally { ext.deactivate(); }
+  });
+
+  // --- reload / restart recovery -------------------------------------------
+  //
+  // A window reload kills the extension host: `current` is gone, but Zoo (in
+  // this window) keeps its task. The in-flight file bridges the two lives.
+
+  it("persists the in-flight request, so a reload mid-task still gets exactly one reply", { timeout: 20000 }, async () => {
+    // Life 1: request arrives, Zoo task starts, window "reloads" (deactivate).
+    const s1 = await start();
+    const req = s1.mb.sendMessage(s1.ws, "claude", "zoo", "survive a reload");
+    await until(() => s1.zoo.tasks.length === 1);
+    await until(() => fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")));
+    const saved = JSON.parse(fs.readFileSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json"), "utf8"));
+    assert.strictEqual(saved.msgId, req.id);
+    assert.strictEqual(saved.from, "claude");
+    assert.strictEqual(saved.taskId, "task-1");
+    assert.ok(saved.startedAt);
+    s1.zoo.stack = []; // reload: Zoo's task stack is reloaded away with the host
+    s1.ext.deactivate();
+    // Life 2: same workspace, fresh activation. Zoo re-registers the surviving
+    // task in its stack, as the real sidebar does after a reload. Zoo finishes
+    // the task now.
+    s1.zoo.stack = ["task-1"];
+    current = { ws: s1.ws, zoo: s1.zoo, fakeVscode: s1.fakeVscode };
+    delete require.cache[require.resolve(extPath)];
+    const ext2 = require(extPath);
+    const subs: any[] = [];
+    await ext2.activate({ subscriptions: subs });
+    const mb2 = await import(pathToFileURL(mailboxPath).href);
+    try {
+      s1.zoo.say("task-1", "completion_result", "result after reload");
+      s1.zoo.ask("task-1", "completion_result");
+      await until(() => mb2.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id));
+      await sleep(300);
+      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id);
+      assert.strictEqual(replies.length, 1, `expected exactly 1 reply, got ${replies.length}`);
+      assert.strictEqual(replies[0].body, "result after reload");
+      assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
+    } finally { ext2.deactivate(); }
+  });
+
+  it("replies when Zoo finished the task while the bridge was down (result readable)", { timeout: 20000 }, async () => {
+    // Life 1: task in flight, reload happens.
+    const s1 = await start();
+    const req = s1.mb.sendMessage(s1.ws, "claude", "zoo", "finish during restart");
+    await until(() => s1.zoo.tasks.length === 1);
+    await until(() => fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")));
+    s1.zoo.stack = [];
+    s1.ext.deactivate();
+    // While the bridge is down, Zoo finishes and parks the result in its history.
+    s1.zoo.history["task-1"] = "finished while down";
+    // Life 2: activation sees the inflight file and Zoo's history, not events.
+    current = { ws: s1.ws, zoo: s1.zoo, fakeVscode: s1.fakeVscode };
+    delete require.cache[require.resolve(extPath)];
+    const ext2 = require(extPath);
+    const subs: any[] = [];
+    await ext2.activate({ subscriptions: subs });
+    const mb2 = await import(pathToFileURL(mailboxPath).href);
+    try {
+      await until(() => mb2.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id));
+      await sleep(300);
+      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id);
+      assert.strictEqual(replies.length, 1, `expected exactly 1 reply, got ${replies.length}`);
+      assert.ok(/finished while down|Zoo finished task task-1 while the bridge was restarting/.test(replies[0].body), `unexpected reply: ${replies[0].body}`);
+      assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
+    } finally { ext2.deactivate(); }
+  });
+
+  it("replies with the fallback text when Zoo's finished result cannot be read", { timeout: 20000 }, async () => {
+    const s1 = await start();
+    const req = s1.mb.sendMessage(s1.ws, "claude", "zoo", "unreadable result");
+    await until(() => s1.zoo.tasks.length === 1);
+    await until(() => fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")));
+    s1.zoo.stack = [];
+    s1.ext.deactivate();
+    // Task finished while down, but its result text is gone from history.
+    s1.zoo.history["task-1"] = "";
+    current = { ws: s1.ws, zoo: s1.zoo, fakeVscode: s1.fakeVscode };
+    delete require.cache[require.resolve(extPath)];
+    const ext2 = require(extPath);
+    const subs: any[] = [];
+    await ext2.activate({ subscriptions: subs });
+    const mb2 = await import(pathToFileURL(mailboxPath).href);
+    try {
+      await until(() => mb2.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id));
+      await sleep(300);
+      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id);
+      assert.strictEqual(replies.length, 1, `expected exactly 1 reply, got ${replies.length}`);
+      assert.strictEqual(replies[0].body, "Zoo finished task task-1 while the bridge was restarting; result is in the Zoo panel.");
+      assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
+    } finally { ext2.deactivate(); }
+  });
+
+  it("deletes a stale inflight file when starting the Zoo task fails, and tells the requester", { timeout: 20000 }, async () => {
+    const s1 = await start();
+    // A leftover inflight file from a previous life, plus a startNewTask that fails.
+    const stale = path.join(s1.ws, ".agent-bridge", "inflight-zoo.json");
+    const old = s1.mb.sendMessage(s1.ws, "claude", "zoo", "old orphaned request");
+    fs.writeFileSync(stale, JSON.stringify({ msgId: old.id, from: "claude", taskId: "task-999", startedAt: Date.now() }));
+    s1.zoo.startNewTask = async () => { throw new Error("boom"); };
+    const req = s1.mb.sendMessage(s1.ws, "claude", "zoo", "will fail");
+    try {
+      await until(() => !fs.existsSync(stale), 10000);
+      // The failed request itself is answered with an ERROR reply.
+      await until(() => s1.mb.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id && /^ERROR:/.test(m.body)));
+    } finally { s1.ext.deactivate(); }
   });
 });

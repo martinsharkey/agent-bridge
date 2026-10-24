@@ -158,6 +158,30 @@ async function activate(context) {
   const seatInfo = () => mb.listAgents(ws).find((a) => a.name === AGENT) || { name: AGENT, ...identity };
   const youAre = () => `${mb.describeSeat(seatInfo())} ${mb.seatRule(AGENT)}`;
 
+  // --- In-flight persistence (survives a window reload) ---
+  // Whenever `current` gets a taskId, the request is written to
+  // <workspace>/.agent-bridge/inflight-zoo.json so a restarted extension can
+  // restore it and still reply when Zoo's task finishes. Deleted in finish()
+  // and when starting the task fails.
+  const inflightFile = path.join(ws, ".agent-bridge", "inflight-zoo.json");
+  function saveInflight() {
+    if (!current || !current.taskId) return;
+    try {
+      fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+      fs.writeFileSync(inflightFile, JSON.stringify({
+        msgId: current.msg.id,
+        from: current.msg.from,
+        taskId: current.taskId,
+        startedAt: current.lastAt ?? Date.now(),
+      }));
+    } catch (e) {
+      out.appendLine(`inflight save failed: ${e && e.message ? e.message : e}`);
+    }
+  }
+  function clearInflight() {
+    try { fs.unlinkSync(inflightFile); } catch {}
+  }
+
   // --- Zoo state tracking ---
   // Zoo state: "idle" only once observed idle; at activation an open task means wait (never evict).
   let state = "unknown";
@@ -202,6 +226,7 @@ async function activate(context) {
   function finish(text) {
     const done = current;
     current = null;
+    clearInflight();
     // Zoo may already have answered with the bridge's own `reply` tool; don't answer twice.
     try {
       const already = mb.transcript(ws, 500).some((m) => m.from === AGENT && m.replyTo === done.msg.id);
@@ -263,14 +288,86 @@ async function activate(context) {
       current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
       state = "busy";
       current.taskId = await zoo.startNewTask({ configuration: {}, text });
+      saveInflight();
       log(`started Zoo task ${current.taskId} for ${next.from} message ${next.id}`);
     } catch (e) {
       log(`tick error: ${e && e.message ? e.message : e}`);
       if (current && !current.taskId) {
+        clearInflight();
         try { mb.replyTo(ws, AGENT, current.msg.id, `ERROR: could not start a Zoo task: ${e.message}`); } catch {}
         current = null;
       }
     }
+  }
+
+  // --- Restore an in-flight request left behind by a window reload ---
+  // The extension host died mid-task; Zoo (same window) kept running. If the
+  // task is still open, the normal event listeners reply when it completes. If
+  // Zoo already finished it while the bridge was down, no further events will
+  // arrive: detect it from Zoo's task history and reply now.
+  async function restoreInflight() {
+    let saved;
+    try {
+      saved = JSON.parse(fs.readFileSync(inflightFile, "utf8"));
+    } catch {
+      return; // no in-flight request (or unreadable): nothing to restore
+    }
+    if (!saved || !saved.msgId || !saved.taskId) { clearInflight(); return; }
+    const msg = (() => { try { return mb.allMessages(ws).find((m) => m.id === saved.msgId); } catch { return undefined; } })();
+    if (!msg) {
+      log(`inflight restore: message ${saved.msgId} not found in mailbox; discarding`);
+      clearInflight();
+      return;
+    }
+    current = {
+      msg,
+      taskId: saved.taskId,
+      question: null,
+      lastAt: Date.now(),
+      pendingApproval: null,
+      approvalNotified: true, // never nag about approvals for a task that predates this life
+      waitingSince: null,
+    };
+    state = "busy";
+    log(`restored in-flight request ${msg.id} (Zoo task ${saved.taskId}) after reload`);
+
+    // The task still being open (in Zoo's current stack) is the common case
+    // after a reload: Zoo re-registers the surviving task. Read the stack
+    // before any await, so it reflects the moment of activation.
+    try {
+      if ((zoo.getCurrentTaskStack() ?? []).includes(saved.taskId)) return;
+    } catch {}
+
+    // Did Zoo finish the task while the bridge was down? Then no events fire.
+    const inHistory = async () => {
+      try {
+        if (typeof zoo.isTaskInHistory === "function") return await zoo.isTaskInHistory(saved.taskId);
+      } catch {}
+      try {
+        if (typeof zoo.getTaskHistoryItem === "function") return (await zoo.getTaskHistoryItem(saved.taskId)) !== undefined;
+      } catch {}
+      return undefined; // cannot tell from the API
+    };
+    const known = await inHistory();
+    // The API cannot tell whether Zoo knows the task: keep listening — the
+    // event listeners reply when events arrive.
+    if (known === undefined) return;
+    // Zoo does not know the task at all (it cannot be loaded): nothing will
+    // ever arrive for it either; answer rather than block the bridge forever.
+    // Otherwise Zoo knows the task and it is not open now: it finished while we
+    // were down.
+    // Try to read the result text from the task history record.
+    let result = null;
+    try {
+      if (typeof zoo.getTaskHistoryItem === "function") {
+        const item = await zoo.getTaskHistoryItem(saved.taskId);
+        const text = item && typeof item === "object"
+          ? (item.lastResult ?? item.result ?? item.completionResult ?? (typeof item.task === "string" ? null : undefined))
+          : undefined;
+        if (typeof text === "string" && text.trim()) result = text;
+      }
+    } catch {}
+    finish(result ?? `Zoo finished task ${saved.taskId} while the bridge was restarting; result is in the Zoo panel.`);
   }
 
   // --- Self-updater: follow release tags on the bridge's git remote ---
@@ -326,6 +423,9 @@ async function activate(context) {
 
   const repairedAtStart = ensureAlwaysAllow();
   if (repairedAtStart.length) out.appendLine(`restored alwaysAllow for agent-bridge tools: ${repairedAtStart.join(", ")}`);
+
+  // Restore any request orphaned by a reload before the tick loop starts.
+  restoreInflight().catch((e) => log(`inflight restore failed: ${e && e.message ? e.message : e}`));
 
   // Announce: the bridge (and Zoo) are back.
   mb.heartbeat(ws, AGENT, refreshIdentity());

@@ -24,3 +24,19 @@ The API re-emits task events registered per provider, including `taskCreated`, `
 - Project modes: `<workspace>/.roomodes`.
 - Project slash commands: `<workspace>/.roo/commands/*.md`.
 - URI handler supports only auth callbacks (`/openrouter`, `/requesty`, `/auth-callback`, `/auth/clerk/callback`) — cannot start tasks.
+
+## O6 — isTaskInHistory(taskId)
+`async isTaskInHistory(r){try{return await this.sidebarProvider.getTaskWithId(r),!0}catch{return!1}}` — resolves true when a task with that id exists (it is loaded through `getTaskWithId`), false otherwise. Verified 2026-10-24 by zoo: `grep -o ".\{150\}isTaskInHistory.\{250\}" <artefact>` (artefact below).
+
+## O7 — getTaskHistoryItem(taskId)
+`async getTaskHistoryItem(r){let a=this.sidebarProvider.taskHistoryStore.get(r);return a?structuredClone(a):void 0}` — returns a structuredClone of the task-history record (ts, task, tokensIn/Out, …), or undefined when the id is unknown. The record holds the task's metadata, not the conversation; it is not a reliable way to read a completion result. Verified 2026-10-24 by zoo: same grep on the same artefact.
+
+## O8 — hasTaskUiMessageText(taskId, text)
+`async hasTaskUiMessageText(r,a){...o=await j7({taskId:r,globalStoragePath:...}); ... return o.some(s=>s.text?.includes(a))}` — loads the task's UI messages from global storage and reports whether any contains `text`; returns false when the task cannot be loaded. Verified 2026-10-24 by zoo: same grep on the same artefact.
+
+## O9 — getCurrentTaskStack()
+Two implementations exist in the bundle: the task registry's `return this.taskRegistry.taskIds` and the sidebar provider's `return this.sidebarProvider.getCurrentTaskStack()` (exposed on the API wrapper). The exported API object returns the sidebar provider's current task stack (array of task ids). Verified 2026-10-24 by zoo: `grep -o "getCurrentTaskStack(){.\{0,200\}" <artefact>`.
+
+> Artefact for O6–O9: /Users/martinsharkey/.vscode-insiders/extensions/zoocodeorganization.zoo-code-3.91.100666/dist/extension.js
+> (version 3.91.100666; the 3.91.100662 folder recorded above no longer exists on this machine — the installed extension has since updated.)
+> Observed 2026-10-24 by zoo (agent-bridge v0.5.2 work).
