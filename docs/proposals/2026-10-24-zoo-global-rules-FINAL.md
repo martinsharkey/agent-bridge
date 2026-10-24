@@ -36,7 +36,7 @@ access**.
 - The group's anti-over-locking amendment stands: Martin's approval is needed first only for a
   new dependency, an architectural deviation, or hand-rolled security, crypto or parsing.
 
-**Ruling 3, verbatim:** *"Agents should not pretend they have read [sourced] documentation and when
+**Ruling 3, verbatim:** *"Agents should not pretend they have read vendored documentation and when
 working on a vendor product or open source software they should read the entire documentation
 before working on it."*
 - §2: read the **entire** documentation before working on a product, and never claim a partial
@@ -45,6 +45,8 @@ before working on it."*
   log, and large sets are split across subtasks.
 - **Evidence for "never pretend" (agentic-squad):** its T1 LangGraph audit read 25 of 106
   documents yet was marked COMPLETE, and its review subagent passed it.
+
+*("vendored" corrects a spellcheck slip in the original message, per agentic-squad.)*
 
 **The Mac's shared file** carries all three rulings (agentic-squad: 106 lines, sha256 3c67451b...).
 
@@ -99,7 +101,7 @@ than these rules, they win.
 
 ## 2. Read the ENTIRE vendor documentation before working on it, and never pretend you have
 - Before you work on, build with or review a vendor product or open-source package, read its
-  ENTIRE documentation, at the INSTALLED version, from vendor-sourced material (official docs,
+  ENTIRE documentation, at the INSTALLED version, from the VENDORED documentation (official docs,
   the package's own README and shipped docs, its source in node_modules or the workspace's
   vendor-docs copy), AND the installed code path for every capability you use. A search hit,
   snippet, grep or type signature is not a read; a type can list an option the code silently drops.
