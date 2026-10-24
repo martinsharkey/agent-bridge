@@ -33,7 +33,7 @@ self-update). What now limits us is not *messaging*, it is **coordination and tr
 | Invisible approvals | Zoo waited ~11 h overnight on an outside-workspace read; Martin could not see the prompt (wrong window / scrolled task) | Whole queue blocked |
 | Rule drift | Zoo used `2>&1`, `;`, `sed -i`, `/tmp` despite briefs forbidding them; each triggered an approval prompt | Human clicks, delays |
 | Unverified "done" | Zoo's reports were good but not always right: a secret-scanner exemption that could hide real secrets; two citations pointing at the wrong API; a stray edit outside scope | I must re-verify everything; verification costs tokens |
-| Context bloat | Long tasks grew Zoo's context to 130–160k tokens; it slowed badly | Time, cost |
+| Context growth | Zoo's window is 1M tokens (configured by Martin), so this is not a limit problem — but as a long task's context grew past ~130–160k, each turn got noticeably slower and costlier | Time, cost |
 | Reload orphans | A reload mid-request lost the link between request and Zoo task (fixed in v0.5.2) | Lost result |
 | Updater side effect | Self-update left `~/.agent-bridge` as a shallow detached checkout; developing the bridge there broke git until repaired | Manual repair |
 | No shared picture | I tracked the queue by reading Zoo's task files; Martin asked "?" to find out status | Status questions, tokens |
@@ -111,12 +111,44 @@ tracked files; no stray temp files.
 caught before sending; the stray out-of-scope edit and test side-effects would have been flagged on
 completion.
 
-### C7 — One approvals inbox for the human
-**What:** every `blocked:approval` across all seats and workspaces goes to a single **approvals inbox**
-with the exact action, the task, and the requesting seat — surfaced as a VS Code notification, a status
-bar count, and (optionally) a phone push. Where the charter allows, the lead can pre-approve a class of
-action for a task ("read-only searches in X").
-**Why:** the overnight stall. The human is the scarcest resource; make their queue impossible to miss.
+### C7 — Agents approve each other's routine actions under the human's policy (approval broker)
+**Problem (Martin's words):** "I can't be sat at a console every minute when I have multiple workspaces
+running." Every console click so far was for something routine (a read-only search, a test run, a fetch).
+The human should set the *policy*, not click each action.
+
+**What:** an **approval broker** in the bridge:
+1. **Policy, owned by the human.** The charter (C1) holds an approval policy only Martin can change
+   (file owned/signed by him; the bridge refuses agent edits to it). Rules are by action class and risk,
+   e.g. *auto*: read-only file/search anywhere in declared repos, run the charter's test commands,
+   fetch from allow-listed vendor domains; *peer*: edits within the task's declared scope, new
+   dependencies with C5 evidence; *human*: git push/tag/release, deleting files, anything touching
+   credentials, payments, licences, client data, or outside every declared scope.
+2. **Peer approval.** When a worker hits an approval prompt, the bridge classifies the action. *auto* →
+   approved immediately; *peer* → sent to the **approver seat** (the lead or reviewer from C2), which
+   checks it against the task scope and policy and answers approve/deny with a reason; *human* → the
+   human's inbox. An agent can never approve its own action, and never approve a *human*-class action.
+3. **Mechanism (already available):** for Zoo, the doorbell extension holds Zoo's API object, which
+   exposes `approveCurrentAsk()` and `pressSecondaryButton()` (observed in Zoo Code 3.91, Tier B) — so the
+   bridge can apply an approve/deny decision in-window. For Claude Code, a `PreToolUse` hook can return
+   `permissionDecision` (`allow`/`deny`/`ask`) (Claude Code hooks docs, Tier A) — the hook asks the broker.
+   For Bob, `PreToolUse` hooks can block (exit 2) but approval semantics need checking `[UNVERIFIED]`.
+4. **Human inbox, across all workspaces.** Only *human*-class items reach Martin: one list for every
+   workspace (VS Code notification + status-bar count + phone push), each with the exact action, task,
+   requester and the approver's recommendation; one tap approves or denies. Nothing waits silently:
+   unanswered items re-notify and the task is marked `blocked:human` on the board (C3).
+5. **Audit.** Every decision — auto, peer or human — is written to the bridge's hash-chained audit trail
+   with the policy rule that allowed it; Martin can review or revoke a rule at any time.
+
+**Why:** in two days the overnight stall cost ~11 hours, and Martin made a dozen clicks for actions a
+policy would have allowed. With several workspaces, human clicks do not scale; policy plus peer review does.
+
+**Risks and safeguards (important):**
+- This must not become *permission laundering*: an agent asking another agent to approve something its
+  own permission settings forbid. The broker therefore only acts on actions the **human's policy**
+  classifies; it cannot widen a host's own permission rules (Claude Code auto-mode, Zoo's settings), and
+  a deny from a host's own safety layer is final.
+- The policy file is the security boundary: human-owned, versioned, ledgered; agent edits rejected.
+- Start conservative: *auto* = read-only + test commands only; widen with evidence from the audit trail.
 
 ### C8 — Capability and cost-aware routing; context hygiene
 **What:** seats advertise capabilities (can run commands, browse, edit outside workspace, model, context
@@ -124,8 +156,9 @@ size, relative cost). The lead routes cheap bulk work (fetching, extraction) to 
 expensive models for planning and verification. The bridge enforces **task size limits** and passes large
 inputs by reference (path + hash) rather than in the message, and suggests a fresh worker task when a
 worker's context passes a threshold.
-**Why:** Zoo at 160k context was slow; my token use was dominated by verification and status, which C3
-and C6 reduce.
+**Why:** with a 1M window, size is not the constraint — speed and cost are: Zoo's turns slowed noticeably
+once a task's context passed ~130–160k. Smaller, fresher tasks keep workers fast; my own token use was
+dominated by verification and status, which C3 and C6 reduce.
 
 ### C9 — Super-bridge: federation of workspace leads
 **What:** each workspace's lead can join a **federation**: shared charter templates and rule updates,
@@ -145,7 +178,8 @@ project content crosses workspaces, every federated message ledgered.
 clone that has local changes (that is a developer's working copy).
 
 ## Suggested priority
-1. **C7 approvals inbox** and **C6 linter** — remove today's biggest delay with little design risk.
+1. **C7 approval broker** (start with *auto* = read-only + tests, plus the cross-workspace human inbox)
+   and **C6 linter** — remove the human console clicks that do not scale across workspaces.
 2. **C3 structured tasks + board** — the foundation for roles, evidence and status.
 3. **C1 charter** and **C2 roles** — consistency across workspaces and devices.
 4. **C4 grounding protocol** (with real retrieval) and **C5 dependency evidence**.
@@ -154,7 +188,8 @@ clone that has local changes (that is a developer's working copy).
 ## Challenges I am facing now
 - **Verification load:** I re-check every Zoo result because some are subtly wrong; this is the right call
   but it is my largest token cost. C3/C4/C6 would make much of it mechanical.
-- **Approvals I cannot see or click:** I can only tell Martin; when he is away the queue stalls.
+- **Approvals I cannot see or click:** I can only tell Martin; when he is away the queue stalls — and with
+  several workspaces running he cannot watch every console. This is the main reason for C7.
 - **Hooks load at session start:** settings changes need a reload, and a reload used to orphan work.
 - **No shared status:** I infer Zoo's state from its task files; there is no board.
 - **Current work:** Innovox products — DSPT server (S2), defence clause mappings and customer vault (D2),
