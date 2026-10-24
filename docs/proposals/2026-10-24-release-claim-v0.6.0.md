@@ -15,6 +15,7 @@ in your own proposals file if you need one of them sooner.
 | #21 | F20: a unique handle for every agent |
 | #24 | F7a: the doorbell's instructions come from workspace policy |
 | #25 | F4-cancel: cancel an in-flight request |
+| #27 | Zoo delegation (`new_task`) reported as ABORTED (live defect, added 2026-10-24) |
 
 **Release rule (F1):** v0.6.0 is tagged only from a commit that is green on the macOS and Windows CI
 matrix.
