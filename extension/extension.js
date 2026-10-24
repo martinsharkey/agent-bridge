@@ -273,14 +273,23 @@ async function activate(context) {
       // A broadcast is information for every seat, never a task for Zoo.
       const broadcasts = mb.readInbox(ws, AGENT, { ack: true, filter: (m) => m.to !== AGENT });
       for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
-      const next = mb.readInbox(ws, AGENT, { filter: (m) => m.to === AGENT && !m.replyTo })[0];
+      const next = mb.readInbox(ws, AGENT, { filter: (m) => m.to === AGENT && !m.replyTo && !m.refusal })[0];
       if (!next) return;
       mb.readInbox(ws, AGENT, { ack: true, filter: (m) => m.id === next.id });
+      // F7a: the worker instructions come from the workspace policy when there
+      // is one (.agent-bridge/policy.json), and are exactly today's fixed text
+      // when there is not. An invalid policy falls back to the same text and
+      // is reported by `agent-bridge doctor`.
+      const policyResult = mb.loadPolicy(ws);
+      const policy = policyResult.error ? undefined : policyResult.policy;
+      if (policyResult.error) log(`policy.json invalid, using default instructions: ${policyResult.error}`);
+      const instructions = mb.workerInstructions(policy, AGENT);
+      const where = policy && policy.workspace ? `${ws} (workspace "${policy.workspace}")` : ws;
       const text =
         `${youAre()}\n\n` +
-        `This request was sent to you, ${AGENT}, by the seat ${next.from} via agent-bridge (message id ${next.id}). ` +
+        `This request was sent to you, ${AGENT}, by the seat ${next.from}${next.fromHandle ? ` (handle ${next.fromHandle})` : ""} via agent-bridge (message id ${next.id}). ` +
         `${next.from} is another agent, not you. ` +
-        `Work in ${ws}. Plain commands only: no pipes, no &&, no 2>&1. Do not run git. ` +
+        `Work in ${where}. ${instructions} ` +
         `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
         `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
       const repaired = ensureAlwaysAllow();

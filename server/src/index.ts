@@ -42,8 +42,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as path from "node:path";
+import { loadPolicy } from "./policy.js";
 import {
   assertName,
+  handleFor,
   heartbeat,
   listAgents,
   sendMessage,
@@ -209,7 +211,20 @@ server.registerTool(
   async () => {
     try {
       const identity = requireSeat();
-      return ok({ agent: identity, you: deliveryFor(workspace, identity, []).you, host: hostId, workspace, agents: listAgents(workspace) });
+      const pr = loadPolicy(workspace);
+      return ok({
+        agent: identity,
+        you: deliveryFor(workspace, identity, []).you,
+        host: hostId,
+        workspace,
+        ...(pr.policy?.workspace ? { workspaceName: pr.policy.workspace } : {}),
+        ...(handleFor(pr.policy, identity) ? { handle: handleFor(pr.policy, identity) } : {}),
+        ...(pr.policy?.workers || pr.policy?.lead
+          ? { policy: { workers: pr.policy.workers ?? {}, ...(pr.policy.lead ? { lead: pr.policy.lead } : {}) } }
+          : {}),
+        ...(pr.error ? { policyError: pr.error } : {}),
+        agents: listAgents(workspace),
+      });
     } catch (e) {
       return fail(e);
     }
@@ -226,12 +241,16 @@ server.registerTool(
       to: z.string().describe("Recipient agent name (e.g. 'claude', 'zoo', 'bob') or '*' for all agents"),
       body: z.string().describe("Message text"),
       subject: z.string().optional().describe("Optional short subject"),
+      needs: z
+        .array(z.enum(["git:commit", "git:push", "git:merge", "git:tag", "shell:any"]))
+        .optional()
+        .describe("Capabilities this request needs. If the recipient's workspace policy forbids one, the bridge does not deliver and replies to you with a 'refused' message naming the rule."),
     },
   },
-  async ({ to, body, subject }) => {
+  async ({ to, body, subject, needs }) => {
     try {
       const identity = requireSeat();
-      return ok(sendMessage(workspace, identity, to, body, { subject }));
+      return ok(sendMessage(workspace, identity, to, body, { subject, needs }));
     } catch (e) {
       return fail(e);
     }
@@ -285,13 +304,17 @@ server.registerTool(
       to: z.string().describe("Recipient agent name"),
       body: z.string().describe("Request text"),
       subject: z.string().optional().describe("Optional short subject"),
+      needs: z
+        .array(z.enum(["git:commit", "git:push", "git:merge", "git:tag", "shell:any"]))
+        .optional()
+        .describe("Capabilities this request needs. If the recipient's workspace policy forbids one, the bridge refuses it at once instead of delivering."),
       timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_S).optional().describe("Maximum seconds to wait for the reply (default 300)"),
     },
   },
-  async ({ to, body, subject, timeoutSeconds }) => {
+  async ({ to, body, subject, needs, timeoutSeconds }) => {
     try {
       const identity = requireSeat();
-      const result = await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject);
+      const result = await ask(workspace, identity, to, body, (timeoutSeconds ?? 300) * 1000, subject, needs);
       return ok({ ...result, reply: result.reply ? addressFor(identity, result.reply) : null });
     } catch (e) {
       return fail(e);

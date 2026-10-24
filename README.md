@@ -158,6 +158,77 @@ config works on any machine with the bridge at the same place.
 
 Then restart Claude Code in that workspace and approve the `agent-bridge` project MCP server.
 
+## Workspace policy, handles and doctor (v0.6.0)
+
+### policy.json — what workers may do, and who they are
+
+A workspace may declare a policy file, `<workspace>/.agent-bridge/policy.json`. It is **JSON, not
+YAML**: the consensus allowed "policy.yaml or a section of AGENTS.md", but JSON was chosen because
+the extension ships without node_modules, so nothing has to be parsed that `JSON.parse` and a few
+hand-written checks cannot do.
+
+```json
+{
+  "workspace": "agenticsquadtemplate",
+  "owner": "Martin Sharkey",
+  "handles": { "claude": "bob-briefcase", "zoo": "bob-briefcase/zoo" },
+  "workers": { "git": "commit-only", "shell": "plain-only" },
+  "lead": "claude"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `workspace` | the workspace's name, declared here and never guessed from the folder name |
+| `owner` | optional human owner; `doctor` warns when the repo's git identity is the owner's while a handle is set |
+| `handles` | seat → estate-unique handle (F20). Handles must be unique within the file |
+| `workers.git` | `none` \| `commit-only` \| `full` — what workers may do; push and merge are always lead-only |
+| `workers.shell` | `plain-only` \| `any` |
+| `lead` | the seat that may push and merge |
+
+**The doorbell builds its instruction from this file** (F7a). With no policy file, behaviour is
+exactly as before: every Zoo request is prefixed "Plain commands only: no pipes, no &&, no 2>&1. Do
+not run git." With a policy, the instruction states what the seat may do — the shell rule, the git
+rule, and the seat's handle with the exact `git -c user.name=<handle> -c user.email=<handle>@users.noreply.github.com commit ...` identity to commit under. An invalid file keeps today's behaviour,
+is logged, and `doctor` reports FAIL.
+
+**Policy beats brief** (F7a amendment): `ask` and `send` accept an optional `needs` array —
+`"git:commit" | "git:push" | "git:merge" | "git:tag" | "shell:any"`. If the recipient's policy
+forbids one, the bridge does not deliver the request; it replies to the sender at once with a
+`refused` message naming the policy rule, and the refusal is recorded in the audit trail.
+
+Write or update the policy with `init` (other keys are never overwritten; duplicate handles are
+refused):
+
+```bash
+node $B init /path/to/ws --workspace-name agenticsquadtemplate --handle claude=bob-briefcase --handle zoo=bob-briefcase/zoo
+```
+
+### Handles (F20)
+
+Every message stored carries `fromHandle` when policy gives the sender one; `whoami` reports the
+handle; `list_agents` and `discover` show the handle beside the seat and workspace; the audit trail
+records it. Agents sign commits and posts with their handle — never as the owner.
+
+### doctor
+
+```bash
+node ~/.agent-bridge/cli/agent-bridge.mjs doctor          # or --json
+```
+
+One command that checks the whole install and says exactly what to fix; exit 1 on any FAIL:
+
+- **environment** — `HOME` (and `USERPROFILE` on Windows) set, node version;
+- **versions** — extension, server and root package.json agree, and the installed VSIX matches;
+- **mcp-configs** — every MCP config naming agent-bridge (`.mcp.json`, `.roo/mcp.json`,
+  `.bob/mcp.json`, `.vscode/mcp.json`) resolves, including `${workspaceFolder}`, and its command path exists;
+- **alwaysAllow** — Zoo's `.roo/mcp.json` covers every bridge tool;
+- **seats** — liveness per seat, and a warning when two live sessions claim one seat;
+- **multi-root** — the workspace file lists the folders the bridge expects;
+- **policy** — `policy.json` valid, with the doorbell preamble it would produce;
+- **git-identity** — `git config user.name` equal to the policy `owner` while a handle is set →
+  WARN "agents commit as the owner; use -c user.name=<handle>".
+
 ## Use
 
 ```bash

@@ -17,6 +17,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
+import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, type Policy } from "./policy.js";
 
 export interface Message {
   id: string;
@@ -26,12 +28,22 @@ export interface Message {
   subject?: string;
   body: string;
   replyTo?: string;
+  /** F20: the sender's estate-unique handle, when policy.json gives it one. */
+  fromHandle?: string;
+  /** True on a refusal bounced back to the sender by policy (F7a); never a task. */
+  refusal?: boolean;
+  /** Needs the sender declared for this message (F7a: policy beats brief). */
+  needs?: string[];
 }
 
 export interface AgentInfo {
   name: string;
   lastSeen: string;
   pid: number;
+  /** F20: the estate-unique handle from policy.json, when set. */
+  handle?: string;
+  /** F20: the declared workspace name from policy.json, when set. */
+  workspace?: string;
   /** The extension/host this agent runs in, as reported over MCP initialize. */
   host?: string;
   hostVersion?: string;
@@ -356,6 +368,10 @@ export function retireSeat(ws: string, name: string, pid: number = process.pid):
  */
 export function listAgents(ws: string): AgentInfo[] {
   ensureDirs(ws);
+  // F20: the handle and declared workspace come from policy.json, not from a
+  // heartbeat, so they cannot drift from the file the owner maintains.
+  const pr = loadPolicy(ws);
+  const policy = pr.error ? undefined : pr.policy;
   return fs
     .readdirSync(agentsDir(ws))
     .filter((f) => f.endsWith(".json") && !f.endsWith(".acked.json"))
@@ -369,7 +385,12 @@ export function listAgents(ws: string): AgentInfo[] {
     // Only seat records count. Anything else in agents/ — a stray or
     // half-migrated file — must not break every agent's whoami.
     .filter((a): a is AgentInfo => a !== null && typeof a === "object" && !Array.isArray(a) && typeof a.name === "string")
-    .map((a) => ({ ...a, alive: isPidAlive(a.pid) }))
+    .map((a) => ({
+      ...a,
+      alive: isPidAlive(a.pid),
+      ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
+      ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
+    }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -380,13 +401,46 @@ export function sendMessage(
   from: string,
   to: string,
   body: string,
-  opts: { subject?: string; replyTo?: string } = {}
+  opts: { subject?: string; replyTo?: string; needs?: string[] } = {}
 ): Message {
   assertName(from, "sender");
   if (to !== "*") assertName(to, "recipient");
   if (to === from) throw new Error("cannot send a message to yourself");
   if (body.length === 0 || body.length > MAX_BODY) throw new Error(`body must be 1..${MAX_BODY} characters`);
   ensureDirs(ws);
+  // F7a amendment: policy beats brief. A request whose declared needs the
+  // recipient's policy forbids is never delivered; the sender is told at once
+  // with a refusal naming the rule, so a worker never stalls on it.
+  const pr = loadPolicy(ws);
+  const policy = pr.error ? undefined : pr.policy;
+  if (opts.needs && opts.needs.length > 0 && to !== "*") {
+    const refused = refusedNeed(policy, to, opts.needs);
+    if (refused) {
+      const refusal = publish(ws, {
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        from: "agent-bridge",
+        to: from,
+        subject: "refused",
+        refusal: true,
+        needs: opts.needs,
+        body:
+          `REFUSED by workspace policy: your request to ${to} needs "${refused.need}", but ${refused.rule}. ` +
+          `The request was not delivered. Split the work, or ask the lead${policy?.lead ? ` (${policy.lead})` : ""} to do this part.`,
+      });
+      appendAudit(ws, {
+        event: "message-refused",
+        seat: from,
+        pid: process.pid,
+        to,
+        needs: opts.needs,
+        rule: refused.rule,
+        refusalId: refusal.id,
+      });
+      return refusal;
+    }
+  }
+  const fromHandle = handleFor(policy, from);
   const msg: Message = {
     id: crypto.randomUUID(),
     ts: new Date().toISOString(),
@@ -395,15 +449,22 @@ export function sendMessage(
     body,
     ...(opts.subject ? { subject: opts.subject } : {}),
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+    ...(fromHandle ? { fromHandle } : {}),
+    ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
   };
-  // Filename sorts chronologically; id suffix keeps it unique. Two sends in one
-  // millisecond would otherwise sort by their random ids, so this process's
-  // stamps never repeat or go backwards.
+  const sent = publish(ws, msg);
+  heartbeat(ws, from);
+  appendAudit(ws, { event: "message-sent", seat: from, pid: process.pid, message: sent });
+  return sent;
+}
+
+/** Write a message file: filename sorts chronologically; id suffix keeps it unique. */
+function publish(ws: string, msg: Message): Message {
+  // Two sends in one millisecond would otherwise sort by their random ids, so
+  // this process's stamps never repeat or go backwards.
   lastStamp = Math.max(Date.now(), lastStamp + 1);
   const file = path.join(messagesDir(ws), `${lastStamp.toString().padStart(15, "0")}-${msg.id}.json`);
   writeAtomic(file, JSON.stringify(msg));
-  heartbeat(ws, from);
-  appendAudit(ws, { event: "message-sent", seat: from, pid: process.pid, message: msg });
   return msg;
 }
 
@@ -493,9 +554,18 @@ export function waitForMessages(
 }
 
 /** Send to `to` and wait for its reply (a message with replyTo === sent id). */
-export async function ask(ws: string, from: string, to: string, body: string, timeoutMs: number, subject?: string) {
+export async function ask(
+  ws: string,
+  from: string,
+  to: string,
+  body: string,
+  timeoutMs: number,
+  subject?: string,
+  needs?: string[]
+) {
   if (to === "*") throw new Error("ask needs a single recipient, not a broadcast");
-  const sent = sendMessage(ws, from, to, body, { subject });
+  const sent = sendMessage(ws, from, to, body, { subject, needs });
+  if (sent.refusal) return { sent, reply: sent, refused: true as const };
   const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && m.from === to);
   return { sent, reply: replies[0] ?? null };
 }

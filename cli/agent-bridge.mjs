@@ -3,6 +3,7 @@
 // and set a workspace up for the bridge.
 //
 //   agent-bridge init [workspace]                 write Claude Code + Zoo config into a workspace
+//     --workspace-name <name> --handle <seat>=<handle> ...   also write/update .agent-bridge/policy.json
 //   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout)
 //   agent-bridge send <to> <text|file|->
 //   agent-bridge inbox                            unread messages for me (marks them read)
@@ -63,7 +64,7 @@ function mergeJson(file, mutate) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
 }
 
-function init(ws) {
+function init(ws, opts = {}) {
   const tools = ["whoami", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
   // Claude Code project MCP config (.mcp.json); workspace comes from CLAUDE_PROJECT_DIR.
   mergeJson(path.join(ws, ".mcp.json"), (d) => {
@@ -96,6 +97,24 @@ function init(ws) {
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
   if (!/^\/?\.agent-bridge\/?$/m.test(cur)) fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+  // F20: init writes/updates the workspace policy file, never overwriting
+  // other keys. Handles must be unique within the file.
+  const writesPolicy = opts.workspaceName || (opts.handles && opts.handles.length > 0);
+  if (writesPolicy) {
+    mergeJson(path.join(ws, ".agent-bridge", "policy.json"), (d) => {
+      if (opts.workspaceName) d.workspace = opts.workspaceName;
+      d.handles ??= {};
+      // Handles already in the file, minus seats being rewritten now.
+      const seen = new Map(Object.entries(d.handles).filter(([seat]) => !opts.handles.some((h) => h.seat === seat)).map(([seat, handle]) => [handle, seat]));
+      for (const { seat, handle } of opts.handles) {
+        if (seen.has(handle)) {
+          throw new Error(`duplicate handle "${handle}" in policy.json (already used by seat "${seen.get(handle)}"): handles must be unique`);
+        }
+        seen.set(handle, seat);
+        d.handles[seat] = handle;
+      }
+    });
+  }
   console.log(`agent-bridge initialised in ${ws}
   .mcp.json            Claude Code -> agent-bridge (agent "claude")
   .roo/mcp.json        Zoo -> agent-bridge (agent "zoo")
@@ -107,7 +126,24 @@ Next: restart Claude Code in this workspace (approve the project MCP server), an
 }
 
 if (cmd === "init") {
-  init(path.resolve(a1 ?? workspace()));
+  // agent-bridge init [ws] [--workspace-name <name>] [--handle <seat>=<handle>]...
+  const opts = { handles: [] };
+  let positional;
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--workspace-name") opts.workspaceName = argv[++i];
+    else if (a === "--handle") {
+      const pair = argv[++i];
+      const eq = pair ? pair.indexOf("=") : -1;
+      if (eq <= 0) {
+        console.error("agent-bridge: --handle takes <seat>=<handle>, e.g. --handle zoo=bob-briefcase/zoo");
+        process.exit(64);
+      }
+      opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
+    } else if (a === "--json") { /* not for init */ }
+    else positional ??= a;
+  }
+  init(path.resolve(positional ?? workspace()), opts);
   process.exit(0);
 }
 
@@ -202,7 +238,29 @@ else if (cmd === "watch") {
   let lines = [];
   try { lines = fs.readFileSync(mb.auditFile(ws), "utf8").trim().split("\n"); } catch { /* no trail yet */ }
   out(lines.slice(-Number(a2 || 20)).filter(Boolean).map((l) => JSON.parse(l)));
+} else if (cmd === "doctor") {
+  // F3: one command that checks the whole install and says exactly what to fix.
+  // The checks are pure functions in server/src/doctor.ts; this only formats.
+  const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
+  const installedVsix = doctor.findInstalledVsix();
+  const report = doctor.runDoctor(ws, {
+    repo: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
+    workspaceFolders: [ws],
+    installedVsix,
+    env: process.env,
+  });
+  if (argv.includes("--json")) {
+    out({ workspace: ws, ...report });
+  } else {
+    for (const c of report.checks) {
+      const mark = c.status === "OK" ? "OK  " : c.status === "WARN" ? "WARN" : "FAIL";
+      console.log(`${mark}  ${c.name}: ${c.detail}`);
+      if (c.fix) console.log(`      fix: ${c.fix}`);
+    }
+    console.log(report.anyFail ? "doctor: FAIL — fix the items above" : "doctor: no failures");
+  }
+  process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n]");
+  console.error("usage: init [ws] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
   process.exit(64);
 }

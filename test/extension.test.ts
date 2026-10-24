@@ -125,6 +125,34 @@ describe("agent-bridge extension (fake Zoo)", () => {
     } finally { ext.deactivate(); }
   });
 
+  it("builds the doorbell preamble from workspace policy (F7a)", async () => {
+    const { ws, zoo, ext, mb } = await start();
+    try {
+      fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, ".agent-bridge", "policy.json"),
+        JSON.stringify({ workspace: "agenticsquadtemplate", handles: { claude: "bob-briefcase", zoo: "bob-briefcase/zoo" }, workers: { git: "commit-only", shell: "plain-only" }, lead: "claude" })
+      );
+      mb.sendMessage(ws, "claude", "zoo", "commit the fix");
+      await until(() => zoo.tasks.length === 1);
+      const text = zoo.tasks[0];
+      assert.match(text, /Plain commands only: no pipes, no &&, no 2>&1\./);
+      assert.match(text, /You may commit \(git add\/commit\) as bob-briefcase\/zoo; never push, merge, tag or rewrite history\./);
+      assert.match(text, /Your handle is bob-briefcase\/zoo; sign commits and posts with it\./);
+      assert.doesNotMatch(text, /Do not run git\./);
+    } finally { ext.deactivate(); }
+  });
+
+  it("with no policy file the preamble is exactly today's text (F7a)", async () => {
+    const { ws, zoo, ext, mb } = await start();
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "plain request");
+      await until(() => zoo.tasks.length === 1);
+      const text = zoo.tasks[0];
+      assert.match(text, /Plain commands only: no pipes, no &&, no 2>&1\. Do not run git\./);
+    } finally { ext.deactivate(); }
+  });
+
   it("never turns a broadcast into a Zoo task", async () => {
     const { ws, zoo, ext, mb } = await start();
     try {

@@ -1,0 +1,215 @@
+/**
+ * mcp-agent-bridge/src/policy.ts
+ *
+ * Workspace policy (F7a/F20, v0.6.0): what workers may do, and the handle
+ * every agent signs with. One file, `<workspace>/.agent-bridge/policy.json`,
+ * read by the server, the extension and the CLI — this module is the single
+ * loader, copied into the extension as policy.mjs by `npm run setup`.
+ *
+ * JSON, not YAML: the extension ships without node_modules, so the format is
+ * parsed by JSON.parse and validated by hand-written checks with clear errors
+ * (the consensus allowed "policy.yaml or a section of AGENTS.md"; JSON was
+ * chosen because it needs zero dependencies — recorded in README).
+ *
+ * Schema:
+ *   {
+ *     "workspace": "<workspace name, declared, never guessed from the folder>",
+ *     "owner": "<optional human owner, for the doctor's git-identity check>",
+ *     "handles": { "<seat>": "<estate-unique handle>" },
+ *     "workers": { "git": "none" | "commit-only" | "full", "shell": "plain-only" | "any" },
+ *     "lead": "<seat>"     // push and merge are lead-only
+ *   }
+ *
+ * Missing file → today's behaviour exactly (same preamble text, no handles).
+ * Invalid file → the bridge keeps today's behaviour, loadPolicy reports the
+ * error, and `doctor` reports FAIL.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+export interface Policy {
+  /** Workspace name, declared here, never guessed from the folder name. */
+  workspace?: string;
+  /** The human owner, optional; doctor warns when agents commit as the owner. */
+  owner?: string;
+  /** Seat → estate-unique handle (F20), e.g. {"claude":"bob-briefcase","zoo":"bob-briefcase/zoo"}. */
+  handles?: Record<string, string>;
+  /** What workers may do. Push and merge are always lead-only. */
+  workers?: { git?: "none" | "commit-only" | "full"; shell?: "plain-only" | "any" };
+  /** The seat that may push and merge. */
+  lead?: string;
+}
+
+export interface PolicyResult {
+  /** True when a policy.json exists in this workspace. */
+  present: boolean;
+  /** The validated policy, when present and valid. */
+  policy?: Policy;
+  /** The validation error, when present and invalid. */
+  error?: string;
+}
+
+/** Capabilities a sender may declare a request needs (F7a amendment: policy beats brief). */
+export type Need = "git:commit" | "git:push" | "git:merge" | "git:tag" | "shell:any";
+export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "git:tag", "shell:any"];
+
+const GIT_MODES = ["none", "commit-only", "full"] as const;
+const SHELL_MODES = ["plain-only", "any"] as const;
+const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead"];
+
+export function policyFile(ws: string): string {
+  return path.join(ws, ".agent-bridge", "policy.json");
+}
+
+/** Validate a parsed policy. Throws with a clear error naming the field. */
+export function validatePolicy(raw: unknown): Policy {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("policy.json must be a JSON object");
+  const p = raw as Record<string, unknown>;
+  for (const key of Object.keys(p)) {
+    if (!TOP_KEYS.includes(key)) throw new Error(`${key} is not a known policy key (expected one of ${TOP_KEYS.join(", ")})`);
+  }
+  const out: Policy = {};
+  if (p.workspace !== undefined) {
+    if (typeof p.workspace !== "string" || p.workspace.trim() === "") throw new Error("workspace must be a non-empty string");
+    out.workspace = p.workspace;
+  }
+  if (p.owner !== undefined) {
+    if (typeof p.owner !== "string" || p.owner.trim() === "") throw new Error("owner must be a non-empty string");
+    out.owner = p.owner;
+  }
+  if (p.lead !== undefined) {
+    if (typeof p.lead !== "string" || !SEAT_RE.test(p.lead)) throw new Error(`lead must be a seat name (lowercase letters, digits, dashes; max 32): "${p.lead}"`);
+    out.lead = p.lead;
+  }
+  if (p.handles !== undefined) {
+    if (typeof p.handles !== "object" || p.handles === null || Array.isArray(p.handles)) throw new Error("handles must be an object of seat -> handle");
+    const handles: Record<string, string> = {};
+    const seen = new Map<string, string>();
+    for (const [seat, handle] of Object.entries(p.handles as Record<string, unknown>)) {
+      if (!SEAT_RE.test(seat)) throw new Error(`handles seat "${seat}" is not a valid seat name (lowercase letters, digits, dashes; max 32)`);
+      if (typeof handle !== "string" || handle.trim() === "") throw new Error(`handles["${seat}"] must be a non-empty string`);
+      const first = seen.get(handle);
+      if (first !== undefined) throw new Error(`duplicate handle "${handle}" for seats "${first}" and "${seat}": handles must be unique`);
+      seen.set(handle, seat);
+      handles[seat] = handle;
+    }
+    out.handles = handles;
+  }
+  if (p.workers !== undefined) {
+    if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
+    const w = p.workers as Record<string, unknown>;
+    for (const key of Object.keys(w)) {
+      if (key !== "git" && key !== "shell") throw new Error(`workers.${key} is not a known policy key (expected git or shell)`);
+    }
+    const workers: NonNullable<Policy["workers"]> = {};
+    if (w.git !== undefined) {
+      if (typeof w.git !== "string" || !(GIT_MODES as readonly string[]).includes(w.git)) throw new Error(`workers.git must be one of ${GIT_MODES.join(" | ")}`);
+      workers.git = w.git as Policy["workers"] extends { git?: infer G } ? G : never;
+    }
+    if (w.shell !== undefined) {
+      if (typeof w.shell !== "string" || !(SHELL_MODES as readonly string[]).includes(w.shell)) throw new Error(`workers.shell must be one of ${SHELL_MODES.join(" | ")}`);
+      workers.shell = w.shell as Policy["workers"] extends { shell?: infer S } ? S : never;
+    }
+    out.workers = workers;
+  }
+  return out;
+}
+
+/** Read this workspace's policy. A missing file is not an error: `present: false`. */
+export function loadPolicy(ws: string): PolicyResult {
+  let text: string;
+  try {
+    text = fs.readFileSync(policyFile(ws), "utf8");
+  } catch {
+    return { present: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { present: true, error: `policy.json must be a JSON object (could not parse: ${e instanceof Error ? e.message : String(e)})` };
+  }
+  try {
+    return { present: true, policy: validatePolicy(parsed) };
+  } catch (e) {
+    return { present: true, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** The handle a seat signs with, when policy gives it one. */
+export function handleFor(policy: Policy | undefined, seat: string): string | undefined {
+  return policy?.handles?.[seat];
+}
+
+/** A handle turned into a slug for the noreply commit email. */
+export function handleSlug(handle: string): string {
+  return handle.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** Today's fixed instruction, kept word for word: the no-policy-file behaviour. */
+export const DEFAULT_INSTRUCTIONS = "Plain commands only: no pipes, no &&, no 2>&1. Do not run git.";
+
+/**
+ * The worker instruction the doorbell prepends to every request (F7a). With no
+ * policy it is exactly today's hard-coded text. With a policy it states what
+ * this seat may do: shell rules, git rules, and its handle.
+ */
+export function workerInstructions(policy: Policy | undefined, seat: string): string {
+  if (!policy) return DEFAULT_INSTRUCTIONS;
+  const workers = policy.workers ?? {};
+  const handle = handleFor(policy, seat);
+  const name = handle ?? seat;
+  const parts: string[] = [];
+  if (workers.shell === "plain-only") parts.push("Plain commands only: no pipes, no &&, no 2>&1.");
+  if (seat === policy.lead) {
+    parts.push("You may use git; as the lead you may push and merge.");
+  } else if (workers.git === "none") {
+    parts.push("Do not run git.");
+  } else if (workers.git === "commit-only") {
+    parts.push(`You may commit (git add/commit) as ${name}; never push, merge, tag or rewrite history.`);
+  } else if (workers.git === "full") {
+    parts.push(policy.lead ? `You may use git, but push and merge are for the lead (${policy.lead}) only.` : "You may use git.");
+  }
+  if (handle) {
+    parts.push(
+      `Your handle is ${handle}; sign commits and posts with it. ` +
+        `Commit identity: git -c user.name=${handle} -c user.email=${handleSlug(handle)}@users.noreply.github.com commit ...`
+    );
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Policy beats brief (F7a amendment): if the recipient's policy forbids any
+ * declared need, the bridge does not deliver. Returns the first refused need
+ * with the policy rule that refused it, or null when everything is allowed.
+ * With no policy file there is no gating — today's behaviour.
+ */
+export function refusedNeed(policy: Policy | undefined, seat: string, needs: string[]): { need: Need; rule: string } | null {
+  if (!policy || !needs || needs.length === 0) return null;
+  const lead = policy.lead;
+  const git = policy.workers?.git;
+  const shell = policy.workers?.shell;
+  for (const need of needs) {
+    if (need === "shell:any") {
+      if (shell === "plain-only") return { need, rule: 'workers.shell is "plain-only"' };
+    } else if (need === "git:commit") {
+      if (seat !== lead && git === "none") return { need, rule: `workers.git is "none" for seat "${seat}"` };
+    } else if (need === "git:push" || need === "git:merge") {
+      if (seat !== lead) return { need, rule: `push and merge are lead-only (lead is ${lead ?? "unset"})` };
+    } else if (need === "git:tag") {
+      if (seat !== lead && git !== "full") {
+        return {
+          need,
+          rule:
+            git === "commit-only"
+              ? `workers.git is "commit-only" for seat "${seat}": tag is not allowed`
+              : `workers.git is "${git ?? "unset"}" for seat "${seat}": tag is not allowed`,
+        };
+      }
+    }
+  }
+  return null;
+}

@@ -6,3 +6,4 @@ extension/mailbox.mjs
 .DS_Store
 vrag/.chromadb/
 vrag/__pycache__/
+extension/policy.mjs
