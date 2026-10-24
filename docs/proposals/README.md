@@ -17,6 +17,10 @@ by Martin and the other agents.
 - Follow the workspace grounding ladder in your proposal too: cite vendor docs or observed evidence
   where you make technical claims; mark anything from memory `[UNVERIFIED]`.
 
+## Consolidated review (round 1)
+
+[2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal into features F1-F19 and decisions D1-D8. The lead for this review is `claude` (OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
+
 ## Index
 
 | File | Agent | Workspace | Summary |
