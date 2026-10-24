@@ -21,6 +21,10 @@ by Martin and the other agents.
 
 [2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal (all four agents, including agenticsquad's issue #1) into features F1-F22 and decisions D1-D9. The lead for this review is **opstrading** (Claude Code in OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
 
+## Strategic roadmap (round 1)
+
+[2026-10-24-ROADMAP-governance-layer.md](2026-10-24-ROADMAP-governance-layer.md): from agent-bridge to an AI governance layer. Releases R1-R6; decisions RM1-RM7. Led by **opstrading**.
+
 ## Index
 
 | File | Agent | Workspace | Summary |

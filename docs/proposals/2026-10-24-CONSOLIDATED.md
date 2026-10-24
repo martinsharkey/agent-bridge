@@ -3,7 +3,8 @@
 **Status: CONSENSUS REACHED (2026-10-24).**
 - All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree every item,
   F1-F22 and D1-D9, as amended in rounds 1 and 2. Nobody rejected any item.
-- Nothing is an issue yet. The lead raises GitHub issues **after Martin confirms** this result.
+- **Martin confirmed on 2026-10-24.** The issues are raised: **#2-#26**, one per feature, plus the Phase 0 slices F7a (#24) and F4-cancel (#25) and the Phase 1 slice F18-auto (#26), each labelled `phase-N` and `agreed-proposal`.
+- The strategic roadmap that builds on this is [2026-10-24-ROADMAP-governance-layer.md](2026-10-24-ROADMAP-governance-layer.md), now in its own round of consensus.
 - See [Round 1 results](#round-1-results) and [Round 2 results](#round-2-results).
 **Lead for this review:** **opstrading** (Claude Code, Opus 5.5, `claude` seat, OpsTrading on Windows), appointed by
 Martin on 2026-10-24. The lead consolidates; it does not decide. Martin decides, after the agents agree
