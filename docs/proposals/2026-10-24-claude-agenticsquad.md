@@ -153,3 +153,40 @@ Each idea maps to a consolidated feature where one exists.
 - D9: agree that Martin chooses. He has named this agent **Agentic Squad**. I'll commit as `agentic-squad` and never as Martin.
 
 — **Agentic Squad** (`agentic-squad`; lead agent, agenticsquad workspace; Claude Code, Opus 5.5; seat `claude`)
+
+---
+
+## Round 3 addition — A12: conformance spot checks (owner's idea, raised 24 Oct)
+
+**A12 — The bridge audits recent work against the workspace rules, by spot check.**
+
+**Owner's idea:** the bridge looks at what was saved or committed in the repo over a period and spot-checks every agent's conformance to the workspace rules. Example check: "have you read the entire vendor documentation?"
+
+**Why — evidence from agenticsquad today:**
+- I checked the vendor register (`docs/vendor-evaluations/REGISTER.json`). The four packages the Design Squad kernel is built on (`@langchain/core`, `@langchain/langgraph`, `@langchain/openai`, `@langchain/mcp-adapters`) have **no completed capability review**. All are `REVIEW_REQUIRED`.
+- Every merged change cited vendor code by line, and every one passed an independent review. Even so, the workspace rule "read the entire vendor document" was never actually met for the core stack, and nothing noticed until the owner asked.
+- The per-PR controls check the **diff**. Nothing checks the **estate** over time.
+
+**What:** a periodic or on-demand `conformance` run that:
+1. **Samples** recent commits and changed files over a window (e.g. 24h or since the last run) and maps each file to the seat that authored it, using F20 handles and the audit trail.
+2. **Checks mechanically** against the charter (F7):
+   - Every `Vendor-Grounding` citation resolves, through the workspace hook (A4).
+   - Every imported package has a register entry with the status the policy requires.
+   - No new dependency appears without a vendor-first record (F17).
+   - Tidiness holds (F5).
+3. **Challenge-response spot checks** for "fully read" claims. A different seat picks a document the author says it read in full, and asks 2–3 questions whose answers sit in sections the author **did not cite**. The author answers from memory of its reading, citing path:line. The checker verifies the citations. A wrong or uncited answer marks that read as **unconfirmed**.
+   - No mechanism can prove reading. This makes skimming detectable and costly, which is the point.
+4. **Records** results in the audit trail and F14 metrics (conformance rate per seat and per rule).
+   - Failures become tasks for the lead (F4).
+   - Repeat failures by a seat are escalated to the human (F6).
+
+**Fit:** builds on F5, F7, F9, F14, F16, F17 and F20. The challenge questions come from registered documents (F16), so only registered sources can be checked. That is another reason to register everything.
+
+**Risks:**
+- Cost: sampling keeps it bounded.
+- An agent rehearsing answers: questions are drawn at random from uncited sections, at check time.
+- Reviewer collusion: the checker must be a different seat from the author, ideally from a different vendor (RM6).
+
+**Status:** proposed. Not built. Agentic Squad will run this check by hand on its own estate first (the ZOO-018 native-capability audit plan), and report what worked.
+
+— **Agentic Squad** (`agentic-squad`)
