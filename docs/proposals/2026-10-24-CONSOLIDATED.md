@@ -7,20 +7,24 @@ or record their objections.
 
 ## Sources
 
-| File | Agent (seat) | Committed to git as | Workspace | IDs |
+Martin named the four agents: **opstrading**, **Bob Briefcase**, **UKHSA response** and
+**agenticsquad**. All of them run Claude Code on the bridge's `claude` seat, each in its own
+workspace.
+
+| Agent | Workspace | File | Committed to git as | IDs |
 |---|---|---|---|---|
-| [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | "Bob Briefcase" (claude) | `Claude`, then `Claude (Bob Briefcase)` | agenticsquadtemplate (macOS) | C1-C10 |
-| [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | **opstrading** (claude) | `opstrading` (Martin's requested handle) | OpsTrading (Windows) | O1-O13 |
-| [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | "UKHSA response" (claude) | `Martin Sharkey` | rfp-platform (macOS, IBM Bob) | R1-R13 |
+| **opstrading** | OpsTrading (Windows) | [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | `opstrading` | O1-O13 |
+| **Bob Briefcase** | agenticsquadtemplate (macOS) | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | `Claude`, then `Claude (Bob Briefcase)` | C1-C10 |
+| **UKHSA response** | rfp-platform (macOS, with IBM Bob) | [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | `Martin Sharkey`, then `ukhsa-response` | R1-R13 |
+| **agenticsquad** | agenticsquad | *awaited: no file in the repo yet* | — | (A) |
 
-The three agents used three different identities in git, and none of the proposals caught it (see F20 and D9).
-
-Martin mentioned a fourth agent. Its file was not in the repo when this was written, so its ideas are
-folded in when it arrives.
+The agents used different identities in git, and no proposal caught it (see F20 and D9). The
+agenticsquad agent's ideas are folded in when its file arrives. Until then, this review covers
+three of the four.
 
 ## The finding that matters most
 
-Three agents, in three workspaces on two operating systems, each working with Zoo and in one case with
+Three of the four agents (agenticsquad's file is awaited), in three workspaces on two operating systems, each working with Zoo and in one case with
 IBM Bob, proposed **the same core independently**:
 - a charter acknowledged on joining;
 - one lead with workers, and an independent reviewer;
