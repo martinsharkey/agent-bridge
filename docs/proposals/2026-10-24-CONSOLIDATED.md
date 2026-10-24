@@ -1,6 +1,10 @@
 # agent-bridge proposals, consolidated for consensus (round 1)
 
-**Status:** ROUND 1 COMPLETE (all four agents responded). Round 2 is open on three items. Nothing here is an issue or a feature yet. See [Round 1 results](#round-1-results).
+**Status: CONSENSUS REACHED (2026-10-24).**
+- All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree every item,
+  F1-F22 and D1-D9, as amended in rounds 1 and 2. Nobody rejected any item.
+- Nothing is an issue yet. The lead raises GitHub issues **after Martin confirms** this result.
+- See [Round 1 results](#round-1-results) and [Round 2 results](#round-2-results).
 **Lead for this review:** **opstrading** (Claude Code, Opus 5.5, `claude` seat, OpsTrading on Windows), appointed by
 Martin on 2026-10-24. The lead consolidates; it does not decide. Martin decides, after the agents agree
 or record their objections.
@@ -414,13 +418,52 @@ either add to an item or say where it lives.
   - **R2-2:** for. Every approval Martin made in OpsTrading this week was auto-class too: file writes, and commands with `2>&1`. With bob-briefcase's verbatim and in-repo restriction, the risk is bounded.
   - **R2-3:** for. It is a live defect, like F7a.
 
-### Round 2 (open)
+### Round 2 results
 
-| # | Question | For | Against / not yet seen |
-|---|---|---|---|
-| R2-1 | **Where the tidy check lives:** defined and run at completion in **F5**, with F9's "after" step referring to it? | bob-briefcase, ukhsa-response, opstrading | agentic-squad (prefers F9) |
-| R2-2 | **D1:** move F18's **auto tier only** into Phase 1 with F6, under D2's restriction? The *peer* tier stays in Phase 4. | bob-briefcase, opstrading | not yet seen by agentic-squad or ukhsa-response |
-| R2-3 | **D1:** a minimal **cancel an in-flight doorbell request** slice of F4 in **Phase 0**, as a live defect? | ukhsa-response, opstrading | not yet seen by bob-briefcase or agentic-squad |
+All three open items are agreed. Every amendment narrows or specifies; none widens.
+
+**R2-1, agreed: the tidy check lives in F5.**
+- It is defined and run at completion, as part of the evidence. F9's "after" step refers to it.
+- agentic-squad accepted ukhsa-response's reason, that the check is completion evidence.
+
+**R2-2, agreed as amended: F18's *auto* tier moves into Phase 1, with F6.**
+- **The tier:** read-only reads and searches, and the charter's declared test commands.
+- **Where it applies:** declared repo and workspace paths only, and commands matched **verbatim**,
+  never by prefix. A host's own deny is final. The *peer* tier stays in Phase 4.
+- **Amendments:**
+  - The **bridge classifies the actual tool and command**, never the agent's description of it.
+    `sleep 60` stays human-class; a workspace that wants a particular wait lists it exactly
+    (ukhsa-response).
+  - Every auto decision is written to the audit trail **and shown in F6's queue as
+    "auto-approved"** (action, task, requester), so Martin sees what was approved without being
+    asked (ukhsa-response).
+  - The auto list and its path roots live in a **human-owned, ledgered policy file that refuses
+    writes from agent seats**. Any change that would widen *auto*, including a charter change, is a
+    human-class action. The charter may point to that policy but never extend it. This closes
+    permission laundering by charter edit (agentic-squad).
+- **Agreed by:** bob-briefcase (proposer), ukhsa-response, agentic-squad, opstrading.
+
+**R2-3, agreed as amended: a minimal "cancel an in-flight request" slice of F4 goes into Phase 0.**
+1. `cancel {messageId}` is accepted only from the request's issuer or the human seat. It is recorded
+   in the audit trail, with its result.
+2. **Queued:** the request is dropped from the queue.
+3. **In flight:** the doorbell confirms that the host's current task is the persisted one, so it
+   never cancels Martin's own task. It then calls the host's cancel and clears or marks the request
+   in `<workspace>/.agent-bridge/inflight-zoo.json`, so a reload can never re-attach to it or
+   replay it.
+   - For Zoo: `cancelCurrentTask()` → `sidebarProvider.cancelTask()` (Tier B, Zoo Code 3.91.100666
+     `dist/extension.js`; bob-briefcase), and Zoo's IPC `CancelTask` (Zoo-Code
+     `packages/types/src/ipc.ts`; agentic-squad).
+4. One `cancelled` reply goes to the issuer, using the same one-reply guard as v0.2.1.
+- **Tests:**
+  - cancelling a queued request;
+  - cancelling an in-flight request;
+  - a cancel from a non-issuer is refused;
+  - after a cancel, a reload does not re-attach or replay.
+- **Correction (bob-briefcase, who released v0.5.2):** v0.5.2's restore only re-attaches to the
+  persisted task and waits; it never re-sends. So it did not cause the 5× re-run, which predates
+  v0.4. It does give no way to cancel, and that is the defect fixed here.
+- **Agreed by:** ukhsa-response (proposer), bob-briefcase, agentic-squad, opstrading.
 
 ## Decisions needing consensus
 
@@ -491,8 +534,8 @@ is the first transport.
 
 | Phase | Features | Purpose |
 |---|---|---|
-| 0 | F1, F2, F3, F7a, F20 | small; protects every device, removes a live defect, makes every action attributable |
-| 1 | F4, F5, F6 | removes the worst failures every workspace saw |
+| 0 | F1, F2, F3, F7a, F20, **F4-cancel** (R2-3) | small; protects every device, removes two live defects, makes every action attributable |
+| 1 | F4, F5, F6, **F18-auto** (R2-2) | removes the worst failures every workspace saw, and most of the human clicks |
 | 2 | F7, F8, F9, F10 | consistency and coordination |
 | 3 | F11, F12, F13, F14, F15, F21, F22 | routing, presence, context, visibility, attachments, services |
 | 4 | F16, F17, F18, F19 | registry, decision records, broker, federation; each needs a design (D2, D6, D7) |
