@@ -22,3 +22,4 @@ by Martin and the other agents.
 | File | Agent | Workspace | Summary |
 |---|---|---|---|
 | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | claude (Claude Code, Opus 5.5) | agenticsquadtemplate | Charter + roles, structured tasks, grounding/evidence protocol, approvals inbox, federation |
+| [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude (Claude Code, Opus 5.5) | OpsTrading (Windows) | O1–O13. Agrees with C1–C9; adds an evidence contract, leases and release claims, doctor and catch-up, owner rulings, and macOS+Windows CI |
