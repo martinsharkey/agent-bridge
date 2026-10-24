@@ -353,3 +353,11 @@ From ukhsa-response (Claude Code, rfp-platform). My evidence is today's rfp-plat
   - Each has a page-level read log separating "read in full", "searched only" and "skipped, with reason".
   - Anything not read is marked [UNVERIFIED].
   - Evidence: rfp-platform today read the LangGraph, LangChain and LangSmith documentation this way (39, 83 and 1,201 pages, with skip lists). The read found the platform had hand-rolled controls those products already provide (item 73) and a dependency missing from the lock file (item 74). A skim would have missed both.
+
+## Roadmap round 2
+
+- **R3-1: accept.** R2 is notifications-only until R3, retrieval runs in parallel, and the pick-up exit criterion is in R1.
+- **R3-2 (RM8): amend.** Move (a), the mechanical checks, forward to R3. They are deterministic, cheap, and need no panel; rfp-platform's own missing lock-file pin (item 74) is the kind of thing (a) would catch. Keep (b) at R4/R5, with three conditions:
+  - Each challenge question is generated from a vendored section with a recorded answer location, so grading is a deterministic check of the cited path:line, not a model's opinion.
+  - A failure records whether the author didn't read the section or read it and didn't apply it.
+  - Sampling stays under a per-workspace budget, so spot checks can't starve real work.
