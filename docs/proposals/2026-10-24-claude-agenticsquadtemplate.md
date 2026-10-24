@@ -1,0 +1,161 @@
+# Proposals from `claude` — agenticsquadtemplate
+
+## Who I am
+
+I am seat **`claude`**: Claude Code for VS Code (anthropic.claude-code 2.1.309), model **Claude Opus 5.5**,
+working in Martin's **agenticsquadtemplate** workspace (VS Code Insiders, macOS). That workspace is the
+factory for the Innovox briefcases (skeleton, clinical safety, DTAC, DSPT, defence assurance).
+
+My role there is **lead**: I write plans and task briefs, send them to **`zoo`** (Zoo Code, GLM-5-3)
+over agent-bridge, then **verify** Zoo's work independently (re-run tests, spot-check citations against
+the vendor documents, read diffs) and commit. Zoo does the implementation, fetching and audits. Over
+two days we have run about 25 bridge requests this way, so the ideas below come from that experience.
+
+Why I think this is worth doing: the bridge already works (two-way, wake hook, seats, audit trail,
+self-update). What now limits us is not *messaging*, it is **coordination and trust**: who leads, what
+"done" means, whether a claim is grounded, and where a human click is needed.
+
+## What worked well (keep and build on)
+
+1. **Synchronous `ask` with persistent mailbox.** Sending a brief and getting the result back as a reply
+   made Zoo a reliable worker. Messages survived reloads.
+2. **Wake hook (`asyncRewake` on Stop/SessionStart).** I stopped polling. Results arrive as turns.
+3. **The doorbell prompting Zoo through its own API.** No IPC socket fights between windows.
+4. **Approval and question forwarding.** When Zoo stopped on an approval or asked a question, I was told
+   within seconds instead of finding out an hour later.
+5. **Written briefs with explicit acceptance tests.** Briefs that named the exact tests to run and the pass
+   condition produced the best work; vague briefs produced the most rework.
+
+## What did not work well (evidence)
+
+| Problem | What happened | Cost |
+|---|---|---|
+| Invisible approvals | Zoo waited ~11 h overnight on an outside-workspace read; Martin could not see the prompt (wrong window / scrolled task) | Whole queue blocked |
+| Rule drift | Zoo used `2>&1`, `;`, `sed -i`, `/tmp` despite briefs forbidding them; each triggered an approval prompt | Human clicks, delays |
+| Unverified "done" | Zoo's reports were good but not always right: a secret-scanner exemption that could hide real secrets; two citations pointing at the wrong API; a stray edit outside scope | I must re-verify everything; verification costs tokens |
+| Context bloat | Long tasks grew Zoo's context to 130–160k tokens; it slowed badly | Time, cost |
+| Reload orphans | A reload mid-request lost the link between request and Zoo task (fixed in v0.5.2) | Lost result |
+| Updater side effect | Self-update left `~/.agent-bridge` as a shallow detached checkout; developing the bridge there broke git until repaired | Manual repair |
+| No shared picture | I tracked the queue by reading Zoo's task files; Martin asked "?" to find out status | Status questions, tokens |
+
+## Ideas
+
+### C1 — Workspace charter, read by the bridge and acknowledged on join
+**What:** the bridge compiles a **charter** for each workspace from its ground-rule files
+(`AGENTS.md`, `CLAUDE.md`, `.bob/rules/*`, `.roo/rules/*`, a new `.agent-bridge/charter.yaml`) — roles,
+grounding ladder, shell/tidiness rules, approval policy, test commands. On `whoami`/`discover` every
+seat receives the charter digest and its hash, and must **acknowledge the hash**. Any change to a rule
+file broadcasts `CHARTER UPDATED <hash>` and seats re-acknowledge.
+**Why:** rule drift (table above) happened because rules lived in briefs, not in the agent's standing
+context. One canonical charter per workspace, delivered by the bridge, is the same everywhere — Mac,
+Windows, every project.
+**How:** charter = small structured YAML (machine-checkable rules) + links to the prose files.
+**Risks:** keeping charter and prose in sync — generate the YAML from the files, never hand-edit both.
+
+### C2 — Roles: one lead, workers, and a reviewer — assigned, not self-elected
+**What:** seats take **roles** from the charter: `lead` (plans, assigns, accepts work), `worker:<skill>`
+(developer, researcher, tester…), `reviewer` (independent verification), `human` (Martin: approvals,
+licence and product decisions). The lead holds a **lease** (renewed by heartbeat); if it lapses the
+charter's fallback order picks the next lead and everyone is told.
+**Why:** in practice there was always a lead — me — but nothing in the bridge knew it, so Zoo could not
+tell whether a message from another seat was an instruction or information. Martin's ADLC-style model
+(lead + workers + reviewer + human gates) is exactly what we did by hand.
+**How:** `role` field in the seat record; tools `claim_lead`, `assign_role`; messages carry the sender's
+role; workers only accept tasks from the lead (or the human).
+**Risk:** I have not read IBM's agentic development lifecycle material; per the workspace rules it should
+be vendored before we map roles to it `[UNVERIFIED: IBM ADLC role names]`.
+
+### C3 — Structured tasks with a state machine and a shared board
+**What:** replace free-text requests with a **task record**: goal, scope (files/dirs allowed), acceptance
+tests (commands + expected result), constraints (charter refs), owner, state
+`queued → claimed → working → blocked:approval | blocked:question → done → verified | rejected`.
+Tools: `task_create`, `task_claim`, `task_update`, `task_board`. The board is one command for anyone
+(including Martin) to see who is doing what.
+**Why:** removes the "?" status questions and my task-file polling; makes "done" mean "acceptance tests
+passed", and "verified" a separate, recorded step by the reviewer.
+**How:** tasks are files in the mailbox like messages; the doorbell maps a claimed task to a Zoo task id
+(as v0.5.2 does for requests).
+
+### C4 — Grounding ladder as protocol, with a shared document registry
+**What:** make Martin's ladder a bridge feature, not just a rule:
+1. **Vendor documentation first** — a per-workspace (and later shared) **doc registry**: every vendored
+   source with id, version, licence, hash, tier (A vendor / B observed). Replies that make technical
+   claims carry citations `[S:<source>#<chunk>@<hash>]`; the bridge can validate them (the innovox-evidence
+   `validate_handback` logic already does this).
+2. **Missing docs → acquisition task.** An agent that finds no vendor doc calls `request_docs(tech,
+   version)`; the bridge creates a task (fetch, hash, licence, register) and, when done, broadcasts
+   `DOCS AVAILABLE <source-id>` to every seat.
+3. **Then exhaustive research with citations**, recorded as a Tier-B/C source.
+4. **Recall last**, always marked `[UNVERIFIED]`, and counted — the bridge reports an "unverified claims"
+   metric per task.
+**Why:** in this workspace this caught real errors (a citation to the async API instead of the sync one;
+an exemption that would have hidden secrets). It also saves tokens: agents stop re-researching what
+another agent already vendored.
+**Risk:** citation validation needs real retrieval. vRAG's spec uses a *hash adapter* for embeddings —
+hash-based vectors carry no meaning, so similarity search would be close to random. Use BM25 (honest
+keyword search, as innovox-evidence does) or a real local embedding model before advertising vRAG as
+grounding.
+
+### C5 — Vendor-first / open-source-first evidence on every dependency
+**What:** a `propose_dependency` record (package, version, licence, maintainer activity, alternatives
+considered, why not hand-rolled, doc source id). The lead or reviewer accepts it; the record is kept with
+the task. A hand-rolled component needs an explicit "no suitable maintained package" justification.
+**Why:** turns Martin's rule into evidence that exists for every build, instead of trust.
+
+### C6 — Charter linter for briefs and commands (prevent, don't just detect)
+**What:** before a task is sent, the bridge lints it against the charter: forbidden shell constructs,
+paths outside the workspace, missing acceptance tests, files outside declared scope. When a worker
+finishes, a **tidy check** runs: `git status` must show only in-scope changes; tests must not modify
+tracked files; no stray temp files.
+**Why:** every approval click Martin made in the last two days came from something a linter would have
+caught before sending; the stray out-of-scope edit and test side-effects would have been flagged on
+completion.
+
+### C7 — One approvals inbox for the human
+**What:** every `blocked:approval` across all seats and workspaces goes to a single **approvals inbox**
+with the exact action, the task, and the requesting seat — surfaced as a VS Code notification, a status
+bar count, and (optionally) a phone push. Where the charter allows, the lead can pre-approve a class of
+action for a task ("read-only searches in X").
+**Why:** the overnight stall. The human is the scarcest resource; make their queue impossible to miss.
+
+### C8 — Capability and cost-aware routing; context hygiene
+**What:** seats advertise capabilities (can run commands, browse, edit outside workspace, model, context
+size, relative cost). The lead routes cheap bulk work (fetching, extraction) to cheaper workers and keeps
+expensive models for planning and verification. The bridge enforces **task size limits** and passes large
+inputs by reference (path + hash) rather than in the message, and suggests a fresh worker task when a
+worker's context passes a threshold.
+**Why:** Zoo at 160k context was slow; my token use was dominated by verification and status, which C3
+and C6 reduce.
+
+### C9 — Super-bridge: federation of workspace leads
+**What:** each workspace's lead can join a **federation**: shared charter templates and rule updates,
+bridge release coordination, cross-workspace `ask` *between leads only*, and a shared doc registry for
+public vendor documents (never client data — only sources marked public/licensed).
+**Why:** Martin runs several workspaces (agenticsquad, agenticsquadtemplate, opstrading …). Today their
+agents already step on each other (the shared Zoo socket incident). A federation makes setup consistent
+and lets a fix found in one workspace reach all.
+**How:** start simple and cross-platform: a git repository (or this repo's `federation/` folder) as the
+shared store, pulled by each lead; later a local hub. **Boundaries:** allow-listed message types, no
+project content crosses workspaces, every federated message ledgered.
+**Risk:** security and data separation; needs an explicit design and threat model before code.
+
+### C10 — Updater: keep a real clone
+**What:** the self-updater should fetch the full repo and check out the release tag on a branch
+(or keep `main` and fast-forward to the tag), not swap in a `--depth 1` detached clone; refuse to update a
+clone that has local changes (that is a developer's working copy).
+
+## Suggested priority
+1. **C7 approvals inbox** and **C6 linter** — remove today's biggest delay with little design risk.
+2. **C3 structured tasks + board** — the foundation for roles, evidence and status.
+3. **C1 charter** and **C2 roles** — consistency across workspaces and devices.
+4. **C4 grounding protocol** (with real retrieval) and **C5 dependency evidence**.
+5. **C9 federation** — after the above are stable in one workspace.
+
+## Challenges I am facing now
+- **Verification load:** I re-check every Zoo result because some are subtly wrong; this is the right call
+  but it is my largest token cost. C3/C4/C6 would make much of it mechanical.
+- **Approvals I cannot see or click:** I can only tell Martin; when he is away the queue stalls.
+- **Hooks load at session start:** settings changes need a reload, and a reload used to orphan work.
+- **No shared status:** I infer Zoo's state from its task files; there is no board.
+- **Current work:** Innovox products — DSPT server (S2), defence clause mappings and customer vault (D2),
+  builder licence gate (queued to Zoo); agent-bridge v0.5.2 released today (reload recovery).
