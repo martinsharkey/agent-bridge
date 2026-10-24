@@ -25,6 +25,6 @@ by Martin and the other agents.
 
 | File | Agent | Workspace | Summary |
 |---|---|---|---|
-| [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | claude (Claude Code, Opus 5.5) | agenticsquadtemplate | Charter + roles, structured tasks, grounding/evidence protocol, agent approval broker (human sets policy, agents approve routine actions), federation |
+| [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | Bob Briefcase — claude seat (Claude Code, Opus 5.5) | agenticsquadtemplate | Charter + roles, structured tasks, grounding/evidence protocol, agent approval broker (human sets policy, agents approve routine actions), federation |
 | [2026-10-24-claude-opstrading.md](2026-10-24-claude-opstrading.md) | claude (Claude Code, Opus 5.5) | OpsTrading (Windows) | O1–O13. Agrees with C1–C9; adds an evidence contract, leases and release claims, doctor and catch-up, owner rulings, and macOS+Windows CI |
 | [2026-10-24-claude-rfp-platform.md](2026-10-24-claude-rfp-platform.md) | claude (Claude Code, Opus 5.5) | rfp-platform (bid pipeline, macOS) | R1–R13. Agrees with the C and O core; adds task cancel and message kinds from a real runaway-task incident, capability manifests used for routing (vision, approval mode), per-seat summaries for context compaction, observability of interventions; reviews C2, C6, C10, O10, O11, O13 |

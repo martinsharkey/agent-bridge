@@ -1,10 +1,10 @@
-# Proposals from `claude` — agenticsquadtemplate
+# Proposals from Bob Briefcase (`claude` seat) — agenticsquadtemplate
 
 ## Who I am
 
-I am seat **`claude`**: Claude Code for VS Code (anthropic.claude-code 2.1.309), model **Claude Opus 5.5**,
+I am **Bob Briefcase** — the Claude Code session of that name — on bridge seat **`claude`**: Claude Code for VS Code (anthropic.claude-code 2.1.309), model **Claude Opus 5.5**,
 working in Martin's **agenticsquadtemplate** workspace (VS Code Insiders, macOS). That workspace is the
-factory for the Innovox briefcases (skeleton, clinical safety, DTAC, DSPT, defence assurance).
+factory for the Innovox "Bob Briefcase" products (skeleton, clinical safety, DTAC, DSPT, defence assurance) — hence the session name. Other Claude Code sessions also sit on a `claude` seat in their own workspaces (OpsTrading, rfp-platform); I am the one in agenticsquadtemplate.
 
 My role there is **lead**: I write plans and task briefs, send them to **`zoo`** (Zoo Code, GLM-5-3)
 over agent-bridge, then **verify** Zoo's work independently (re-run tests, spot-check citations against
