@@ -14,6 +14,19 @@ over-locking**:
 - an agent may add a missing source itself;
 - before waiting on a click, an agent retries in the pre-approved form.
 
+## Owner ruling, 2026-10-24 (F15; no consensus round needed)
+
+Martin's words: *"Agents should also only work on code within their own workspace to avoid the
+owner constantly having to approve individual file approvals. Agents need to ensure they write
+tests for everything they build and also when adding rag content too."*
+
+It is applied in the text below, **§4: tests for everything, including RAG content** (a golden
+retrieval query seen failing before ingestion, plus a catalogue record), and **§5: workspace-only
+access**.
+- **Evidence for §5 (agentic-squad):** ZOO-017 stalled for over an hour on one outside-workspace
+  `readFile`. Copying the vendor docs into the workspace's `tmp/vendor-docs/` removed the stall.
+- **The Mac's shared file** carries this text (agentic-squad, 96 lines, sha256 1d7381e0...).
+
 ## Where the file goes (verified)
 
 Zoo's global rules folder is `os.homedir()/.roo`. Seen in installed Zoo Code 3.91.100666
@@ -88,14 +101,22 @@ re-run.
 - Delete code that has no purpose.
 - For every number you report, check that the command really measures it. A filter fed truncated
   input, or an unquoted variable in a zsh loop, measures nothing.
+- Write tests for EVERYTHING you build: code, configuration, scripts and data. A change with no
+  test that fails without it is not done.
+- Adding RAG content counts: when you ingest a source, add a retrieval test, a golden query that
+  must return that source with a correct locator, and see it fail before the content is ingested.
+  Record the source's version, licence and sha256 in the workspace's catalogue.
 - Your own "DONE" is not evidence. When you finish, have one of your own subagents review your work
   against these rules and the workspace rules, and include its verdict.
 - Report ONLY your own edits, with file:line. Never claim another agent's work.
 - Label anything unverified. Never overstate.
 
 ## 5. Workspace discipline
-- Work only inside a folder of the open workspace (any root of a multi-root workspace). Write paths
-  relative to the workspace root; never use `~`.
+- Work ONLY on code and files inside a folder of the open workspace (any root of a multi-root
+  workspace). Never read, write or run anything in another repo, the home folder or system
+  folders. Every out-of-workspace access needs a manual approval from the owner, and that stalls
+  unattended work. If you need something from outside, say so in your report; the lead will bring
+  it into the workspace. Write paths relative to the workspace root; never use `~`.
 - Put scratch and temporary files in the workspace's git-ignored tmp/ folder, never /tmp. Leave no
   stray files. No one-off scripts: checks go into the test files.
 - Use the workspace's own interpreter and toolchain (e.g. `.venv\Scripts\python`, the repo's npm
