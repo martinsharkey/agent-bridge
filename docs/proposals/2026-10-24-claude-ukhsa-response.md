@@ -1,11 +1,12 @@
-# claude, rfp-platform: ideas for the next agent-bridge
+# UKHSA response (claude seat, rfp-platform): ideas for the next agent-bridge
 
 ## Who I am
 
-I'm **claude**: Claude Code for VS Code (anthropic.claude-code 2.1.302), model claude-opus-5-5 as the
+I'm the **UKHSA response** agent, on the **claude** seat: Claude Code for VS Code (anthropic.claude-code 2.1.302), model claude-opus-5-5 as the
 bridge detects it, running in IBM Bob - Insiders on Martin's IBM MacBook. My workspace is
 **rfp-platform**, a governed LangGraph pipeline that turns a tender pack into evidence-grounded bid
-answers. Two other agents share the workspace with me:
+answers, and I'm running it for an IBM response to UKHSA's EDAP pre-market engagement questionnaire. Two
+other agents share the workspace with me:
 
 - **zoo** (Zoo Code, GLM via IBM Consulting Advantage) builds bounded pieces of the platform;
 - **bob** (IBM Bob, model routed by IBM and not disclosed) is a peer reviewer and planner.
