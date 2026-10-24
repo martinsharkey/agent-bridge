@@ -24,6 +24,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { isPidAlive, listAgents } from "./mailbox.js";
 import { loadPolicy, workerInstructions, policyFile, type Policy } from "./policy.js";
+import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -37,17 +38,8 @@ export interface CheckResult {
   fix?: string;
 }
 
-export const BRIDGE_TOOLS = [
-  "whoami",
-  "discover",
-  "send",
-  "read_inbox",
-  "wait_for_messages",
-  "ask",
-  "reply",
-  "list_agents",
-  "transcript",
-];
+export { BRIDGE_TOOLS } from "./hosts.js";
+import { BRIDGE_TOOLS } from "./hosts.js";
 
 const ok = (name: string, detail: string): CheckResult => ({ name, status: "OK", detail });
 const warn = (name: string, detail: string, fix: string): CheckResult => ({ name, status: "WARN", detail, fix });
@@ -128,14 +120,24 @@ interface McpEntry {
   args: string[];
 }
 
-/** Every server entry named agent-bridge in the workspace's MCP config files. */
-export function findMcpEntries(ws: string): McpEntry[] {
-  const files = [
-    path.join(ws, ".mcp.json"),
-    path.join(ws, ".roo", "mcp.json"),
-    path.join(ws, ".bob", "mcp.json"),
-    path.join(ws, ".vscode", "mcp.json"),
-  ];
+/**
+ * The registry for this workspace: shipped entries plus policy `hosts`
+ * overrides. A `root` with no registry (a test fixture) yields an empty
+ * registry rather than an error, so doctor still runs every other check.
+ */
+export function workspaceRegistry(ws: string, root?: string): Registry {
+  const pr = loadPolicy(ws);
+  const policyHosts = pr.error ? undefined : pr.policy?.hosts;
+  try {
+    return mergeHosts(loadRegistry(root), policyHosts);
+  } catch {
+    return mergeHosts({ hosts: [] }, policyHosts);
+  }
+}
+
+/** Every server entry named agent-bridge in the workspace's MCP config files (registry-driven). */
+export function findMcpEntries(ws: string, root?: string): McpEntry[] {
+  const files = workspaceRegistry(ws, root).hosts.map((h) => path.join(ws, ...h.mcpConfig.path.split("/")));
   const out: McpEntry[] = [];
   for (const file of files) {
     let cfg: any;
@@ -154,10 +156,10 @@ export function findMcpEntries(ws: string): McpEntry[] {
   return out;
 }
 
-export function checkMcpConfigs(ws: string): CheckResult {
+export function checkMcpConfigs(ws: string, root?: string): CheckResult {
   const entries = findMcpEntries(ws);
   if (entries.length === 0) {
-    return warn("mcp-configs", "no MCP config in this workspace names agent-bridge", `run agent-bridge init ${ws} to configure Claude Code and Zoo`);
+    return warn("mcp-configs", "no MCP config in this workspace names agent-bridge", `run agent-bridge init ${ws} to configure the hosts you use`);
   }
   const problems: string[] = [];
   for (const e of entries) {
@@ -182,28 +184,49 @@ export function checkMcpConfigs(ws: string): CheckResult {
   if (problems.length > 0) {
     return fail("mcp-configs", `${entries.length} agent-bridge config(s); ${problems.length} problem(s)`, `fix or regenerate: ${problems.join("; ")} (agent-bridge init rewrites them)`);
   }
-  return ok("mcp-configs", `${entries.length} agent-bridge config(s) resolve: ${entries.map((e) => path.relative(ws, e.file)).join(", ")}`);
+  return ok("mcp-configs", `${entries.length} agent-bridge config(s) resolve: ${[...new Set(entries.map((e) => path.relative(ws, e.file)))].join(", ")}`);
 }
 
-// --- Zoo alwaysAllow -------------------------------------------------------
+// --- alwaysAllow, per configured host (registry-driven) --------------------
 
-export function checkAlwaysAllow(ws: string): CheckResult {
-  let cfg: any;
-  try {
-    cfg = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8"));
-  } catch {
-    return warn("alwaysAllow", "no .roo/mcp.json in this workspace", `run agent-bridge init ${ws}, or ignore this if Zoo is not used here`);
+/**
+ * For every registry host whose config file exists in this workspace and whose
+ * format carries an alwaysAllow key, check that all bridge tools are listed.
+ * Hosts not configured here are not a failure.
+ */
+export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
+  const reg = workspaceRegistry(ws, root);
+  let checked = 0;
+  let incomplete = 0;
+  const problems: string[] = [];
+  for (const host of reg.hosts) {
+    const key = host.mcpConfig.alwaysAllowKey;
+    if (!key) continue;
+    const file = path.join(ws, ...host.mcpConfig.path.split("/"));
+    let cfg: any;
+    try {
+      cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue; // host not used in this workspace
+    }
+    const section = cfg?.servers ?? cfg?.mcpServers ?? {};
+    const entry = section?.["agent-bridge"];
+    if (!entry) continue;
+    checked++;
+    const allow: string[] = Array.isArray(entry[key]) ? entry[key] : [];
+    const gone = BRIDGE_TOOLS.filter((t) => !allow.includes(t));
+    if (gone.length > 0) {
+      incomplete++;
+      problems.push(`${host.mcpConfig.path}: ${key} missing ${gone.join(", ")}`);
+    }
   }
-  const entry = cfg?.mcpServers?.["agent-bridge"];
-  if (!entry) {
-    return warn("alwaysAllow", ".roo/mcp.json has no agent-bridge server", `run agent-bridge init ${ws} to configure Zoo`);
+  if (checked === 0) {
+    return warn("alwaysAllow", "no host config with an alwaysAllow key in this workspace", `run agent-bridge init ${ws}, or ignore this if no such host is used here`);
   }
-  const allow: string[] = Array.isArray(entry.alwaysAllow) ? entry.alwaysAllow : [];
-  const missing = BRIDGE_TOOLS.filter((t) => !allow.includes(t));
-  if (missing.length > 0) {
-    return fail("alwaysAllow", `alwaysAllow is missing ${missing.join(", ")}`, `add ${missing.join(", ")} to .roo/mcp.json mcpServers["agent-bridge"].alwaysAllow (the extension also restores them automatically)`);
+  if (incomplete > 0) {
+    return fail("alwaysAllow", `${incomplete} of ${checked} host config(s) incomplete: ${problems.join("; ")}`, `add the missing tools (the extension also restores them automatically): ${problems.join("; ")}`);
   }
-  return ok("alwaysAllow", `alwaysAllow covers all ${BRIDGE_TOOLS.length} bridge tools`);
+  return ok("alwaysAllow", `alwaysAllow covers all ${BRIDGE_TOOLS.length} bridge tools in ${checked} host config(s)`);
 }
 
 // --- seats -----------------------------------------------------------------
@@ -243,8 +266,36 @@ export function checkSeats(ws: string): CheckResult {
 
 // --- multi-root ------------------------------------------------------------
 
+/**
+ * Every *.code-workspace file in `ws` that lists it as a folder. A folder can
+ * be opened through a workspace file even when VS Code does not report one
+ * (e.g. "My Project.code-workspace" at the repo root, with ../.. folders).
+ */
+export function findWorkspaceFiles(ws: string): string[] {
+  try {
+    return fs
+      .readdirSync(ws)
+      .filter((f) => f.endsWith(".code-workspace"))
+      .map((f) => path.join(ws, f));
+  } catch {
+    return [];
+  }
+}
+
 export function checkMultiRoot(ws: string, workspaceFolders: string[], workspaceFile?: string): CheckResult {
-  if (!workspaceFile) return ok("multi-root", "single-folder workspace");
+  // A workspace file the caller knows about beats any found on disk.
+  const candidates = workspaceFile ? [workspaceFile, ...findWorkspaceFiles(ws).filter((f) => f !== workspaceFile)] : findWorkspaceFiles(ws);
+  if (candidates.length === 0) return ok("multi-root", "single-folder workspace");
+  const bits: string[] = [];
+  for (const file of candidates) {
+    const r = checkMultiRootFile(ws, workspaceFolders, file);
+    if (r.status !== "OK") bits.push(`${path.basename(file)}: ${r.detail}`);
+  }
+  if (bits.length > 0) return warn("multi-root", bits.join("; "), `open every folder listed in the workspace file(s); ${bits.join("; ")}`);
+  return ok("multi-root", `${candidates.length} workspace file(s) list all ${workspaceFolders.length} open folder(s): ${candidates.map((f) => path.basename(f)).join(", ")}`);
+}
+
+function checkMultiRootFile(ws: string, workspaceFolders: string[], workspaceFile: string): CheckResult {
   let cfg: any;
   try {
     cfg = JSON.parse(fs.readFileSync(workspaceFile, "utf8"));
@@ -280,8 +331,23 @@ export function checkPolicy(ws: string): CheckResult {
   if (p.lead) bits.push(`lead ${p.lead}`);
   if (p.workers) bits.push(`git ${p.workers.git ?? "unset"}, shell ${p.workers.shell ?? "unset"}`);
   if (p.handles) bits.push(`handles ${Object.keys(p.handles).length}`);
-  const preamble = workerInstructions(p, p.lead ?? "zoo");
+  const preamble = workerInstructions(p, defaultWorkerSeat(ws, p));
   return ok("policy", `${bits.join("; ")}; doorbell preamble it would produce: "${preamble}"`);
+}
+
+/** The seat the doorbell preamble is built for: the policy lead if set, else the default worker seat from the registry. */
+function defaultWorkerSeat(ws: string, p: Policy): string {
+  if (p.lead) return p.lead;
+  try {
+    const reg = workspaceRegistry(ws);
+    // The first roo-family entry's defaultSeat is today's default worker.
+    const roo = reg.hosts.find((h) => h.api === "roo-family");
+    if (roo) return roo.defaultSeat;
+  } catch {
+    /* no registry readable: fall through to the first seat on record */
+  }
+  const any = listAgents(ws)[0];
+  return any ? any.name : "worker";
 }
 
 // --- git identity ----------------------------------------------------------
@@ -363,8 +429,8 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
     checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
-    checkMcpConfigs(ws),
-    checkAlwaysAllow(ws),
+    checkMcpConfigs(ws, input.repo),
+    checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkPolicy(ws),

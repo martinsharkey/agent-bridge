@@ -17,9 +17,10 @@ run("npm", ["run", "build"], "server");
 if (!win) chmodSync("server/build/index.js", 0o755); // executable bit; Windows has none
 copyFileSync("server/build/mailbox.js", "extension/mailbox.mjs");
 copyFileSync("server/build/policy.js", "extension/policy.mjs");
-// mailbox.mjs is ESM; its compiled import of ./policy.js must name the .mjs copy.
-writeFileSync(
-  "extension/mailbox.mjs",
-  readFileSync("extension/mailbox.mjs", "utf8").replace(/from "\.\/policy\.js"/g, 'from "./policy.mjs"')
-);
+copyFileSync("server/build/hosts.js", "extension/hosts.mjs");
+copyFileSync("hosts/registry.json", "extension/registry.json");
+// The copied modules are ESM; their compiled imports of ./policy.js must name the .mjs copy.
+for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs"]) {
+  writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/policy\.js"/g, 'from "./policy.mjs"'));
+}
 run("npx", ["--yes", "@vscode/vsce@3", "package", "--no-dependencies", "--skip-license", "-o", "agent-bridge.vsix"], "extension");

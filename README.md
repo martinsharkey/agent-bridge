@@ -37,6 +37,49 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 - **Restarts:** messages persist on disk. The extension re-announces **BRIDGE UP** when VS Code starts;
   the wake hook re-arms itself on every SessionStart, so a reload does not leave messages unanswered.
 
+## Adding a compatible agent
+
+No agent is hard-coded in the bridge. Every host it knows — and any new one — is an entry in
+[`hosts/registry.json`](hosts/registry.json) (shipped, each entry citing its vendor evidence in
+`source`) or in the workspace's `.agent-bridge/policy.json` under `hosts: [...]` (overrides the
+registry by `id`). Adding an agent is a data change, never a code change: `agent-bridge init
+--hosts <id>` then writes its MCP config from the entry, and the VS Code extension drives every
+installed extension the entry matches. "Compatible" means one of three `api` types:
+
+| `api` | What the agent needs | How the bridge reaches it |
+|---|---|---|
+| `roo-family` | a VS Code extension exporting the task API (`startNewTask`, `sendMessage`, `getCurrentTaskStack`, task events — observed in Zoo Code 3.91, shared by Roo-family forks) | the doorbell extension starts a task in the agent's own window, one doorbell per installed host, seat = the entry's `defaultSeat` (or the policy handle for that seat) |
+| `claude-code-hooks` | hooks in a settings file (`SessionStart`/`Stop`) | `agent-bridge wake` blocks in a hook until a message for that seat arrives, exits 2 to wake the session |
+| `mcp-only` | an MCP client that can run a stdio server | can send/receive through the mailbox tools, but nothing can wake it; it must listen (`wait_for_messages`) or poll |
+
+The entry to add (in `hosts/registry.json` for a permanent addition, or
+`.agent-bridge/policy.json` `hosts` to try one in a single workspace):
+
+```json
+{
+  "id": "myfork",
+  "displayName": "My Fork",
+  "match": { "extensionIds": ["publisher.my-fork"] },   // or { "clientNames": ["My Fork"] }
+  "defaultSeat": "myfork",
+  "api": "roo-family",                                   // or "claude-code-hooks" | "mcp-only"
+  "hooksPath": ".myfork/settings.json",                  // only for claude-code-hooks
+  "mcpConfig": {
+    "path": ".myfork/mcp.json",                          // where init writes the server entry
+    "format": "roo",                                     // "roo" | "claude" | "vscode" | "bob"
+    "workspaceVar": "${workspaceFolder}",                // the host's workspace variable, or null
+    "homeVar": "${env:HOME}",                            // the host's home variable, or null
+    "alwaysAllowKey": "alwaysAllow"                      // or null when the host has none
+  }
+}
+```
+
+Formats are grounded in vendor docs: Claude Code `.mcp.json` (mcpServers), Zoo/Roo `.roo/mcp.json`
+(mcpServers, alwaysAllow, `${workspaceFolder}`/`${env:VAR}`), IBM Bob `.bob/mcp.json`
+(mcpServers, alwaysAllow), VS Code `.vscode/mcp.json` (`servers`). The registry ships entries only
+where vendor or observed evidence exists (each `source` field names it); Cline, Kilo and others are
+deliberately absent until evidence is added. `agent-bridge init` with no `--hosts` configures the
+hosts already present in the workspace, else Claude Code + Zoo — today's behaviour unchanged.
+
 ## Seats
 
 A seat is an agent's name on the bridge. It is named after the **extension** that runs it, never the

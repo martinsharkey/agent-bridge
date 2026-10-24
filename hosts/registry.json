@@ -1,0 +1,101 @@
+{
+  "hosts": [
+    {
+      "id": "claude-code",
+      "displayName": "Claude Code",
+      "match": {
+        "clientNames": [
+          "Claude Code",
+          "claude-code"
+        ]
+      },
+      "defaultSeat": "claude",
+      "api": "claude-code-hooks",
+      "hooksPath": ".claude/settings.json",
+      "mcpConfig": {
+        "path": ".mcp.json",
+        "format": "claude",
+        "workspaceVar": null,
+        "homeVar": "${HOME}",
+        "alwaysAllowKey": null
+      },
+      "source": "agenticsquadtemplate repo corpora/vendor/claude-code/mcp.md — project-scope servers live in .mcp.json at the project root under mcpServers; workspace from $CLAUDE_PROJECT_DIR"
+    },
+    {
+      "id": "zoo",
+      "displayName": "Zoo Code",
+      "match": {
+        "extensionIds": [
+          "zoocodeorganization.zoo-code"
+        ]
+      },
+      "defaultSeat": "zoo",
+      "api": "roo-family",
+      "mcpConfig": {
+        "path": ".roo/mcp.json",
+        "format": "roo",
+        "workspaceVar": "${workspaceFolder}",
+        "homeVar": "${env:HOME}",
+        "alwaysAllowKey": "alwaysAllow"
+      },
+      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md — project MCP at <workspace>/.roo/mcp.json (getProjectMcpPath), alwaysAllow, per-server timeout 1-3600 s, ${workspaceFolder}/${env:VAR} substitution; task API startNewTask/sendMessage/events"
+    },
+    {
+      "id": "roo",
+      "displayName": "Roo Code",
+      "match": {
+        "extensionIds": [
+          "rooveterinaryinc.roo-cline"
+        ]
+      },
+      "defaultSeat": "zoo",
+      "api": "roo-family",
+      "mcpConfig": {
+        "path": ".roo/mcp.json",
+        "format": "roo",
+        "workspaceVar": "${workspaceFolder}",
+        "homeVar": "${env:HOME}",
+        "alwaysAllowKey": "alwaysAllow"
+      },
+      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md — same family: Zoo Code 3.91 declares MCP client name \"Roo Code\"; .roo/mcp.json layout shared"
+    },
+    {
+      "id": "ibm-bob",
+      "displayName": "IBM Bob",
+      "match": {
+        "extensionIds": [
+          "ibm.bob-code"
+        ]
+      },
+      "defaultSeat": "bob",
+      "api": "mcp-only",
+      "mcpConfig": {
+        "path": ".bob/mcp.json",
+        "format": "bob",
+        "workspaceVar": "${workspaceFolder}",
+        "homeVar": "${HOME}",
+        "alwaysAllowKey": "alwaysAllow"
+      },
+      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json"
+    },
+    {
+      "id": "vscode",
+      "displayName": "VS Code (native MCP)",
+      "match": {
+        "clientNames": [
+          "Visual Studio Code"
+        ]
+      },
+      "defaultSeat": "vscode",
+      "api": "mcp-only",
+      "mcpConfig": {
+        "path": ".vscode/mcp.json",
+        "format": "vscode",
+        "workspaceVar": "${workspaceFolder}",
+        "homeVar": "${env:HOME}",
+        "alwaysAllowKey": null
+      },
+      "source": "docs/vendor/vscode/mcp-configuration.md:26 (.vscode/mcp.json, top-level \"servers\"), :40 (${env:NAME}), :104 (${workspaceFolder})"
+    }
+  ]
+}

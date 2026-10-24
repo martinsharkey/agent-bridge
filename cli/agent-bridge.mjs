@@ -2,7 +2,7 @@
 // agent-bridge CLI — talk to the workspace mailbox from a shell (e.g. Claude Code's Bash tool),
 // and set a workspace up for the bridge.
 //
-//   agent-bridge init [workspace]                 write Claude Code + Zoo config into a workspace
+//   agent-bridge init [workspace] [--hosts id,id] write host config into a workspace
 //     --workspace-name <name> --handle <seat>=<handle> ...   also write/update .agent-bridge/policy.json
 //   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout)
 //   agent-bridge send <to> <text|file|->
@@ -19,7 +19,7 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const HOME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const HOME_DIR = path.resolve(process.env.AGENT_BRIDGE_HOME || path.dirname(fileURLToPath(import.meta.url)) + "/..");
 const argv = process.argv.slice(2);
 const wsFlag = argv.indexOf("--workspace");
 const explicitWs = wsFlag >= 0 ? argv.splice(wsFlag, 2)[1] : undefined;
@@ -39,7 +39,7 @@ function workspace() {
 const me = process.env.AGENT_BRIDGE_NAME || "";
 const requireMe = () => {
   if (!me) {
-    console.error("agent-bridge: set AGENT_BRIDGE_NAME to your seat (e.g. AGENT_BRIDGE_NAME=claude) — refusing to guess.");
+    console.error("agent-bridge: set AGENT_BRIDGE_NAME to your seat (e.g. AGENT_BRIDGE_NAME=<your-seat>) — refusing to guess.");
     process.exit(2);
   }
   return me;
@@ -52,8 +52,14 @@ const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(
 // Always '/', whatever the platform: the config is committed and read on macOS and Windows alike,
 // and Node accepts '/' on Windows (a '\' written on Windows cannot be resolved on a Mac).
 const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length).split(path.sep).join("/") : null;
-const serverFor = (style) =>
-  homeRel ? (style === "zoo" ? `\${env:HOME}${homeRel}/server/build/index.js` : `\${HOME}${homeRel}/server/build/index.js`) : path.join(HOME_DIR, "server/build/index.js");
+// The server path written for a host, using that host's own home variable
+// (${env:HOME} for roo-family, ${HOME} for claude-code, per hosts/registry.json).
+const serverFor = (homeVar) => {
+  const abs = path.join(HOME_DIR, "server/build/index.js").split(path.sep).join("/");
+  if (!homeRel) return abs;
+  const rel = `${homeVar}${homeRel}/server/build/index.js`;
+  return rel;
+};
 const cliFor = () => (homeRel ? `"$HOME${homeRel}/cli/agent-bridge.mjs"` : JSON.stringify(path.join(HOME_DIR, "cli/agent-bridge.mjs")));
 
 function mergeJson(file, mutate) {
@@ -64,34 +70,71 @@ function mergeJson(file, mutate) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
 }
 
+/** The workspace's registry: shipped entries plus policy `hosts` overrides. */
+async function registryFor(ws) {
+  const hosts = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+  const policy = await import(pathToFileURL(path.join(HOME_DIR, "server/build/policy.js")).href);
+  const pr = policy.loadPolicy(ws);
+  return hosts.mergeHosts(hosts.loadRegistry(HOME_DIR), pr.error ? undefined : pr.policy?.hosts);
+}
+
+/** The agent-bridge server entry for one host, in that host's own config shape. */
+function configFor(host) {
+  const tools = ["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+  const wsVar = host.mcpConfig.workspaceVar ?? null;
+  const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}")] };
+  if (wsVar) entry.args.push("--workspace", wsVar);
+  if (host.mcpConfig.format === "roo") entry.timeout = 3600;
+  if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = tools;
+  const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+  return { file: host.mcpConfig.path, mutate: { [section]: { "agent-bridge": entry } } };
+}
+
+// Legacy default when --hosts is not given and nothing is detected: today's hosts.
+const DEFAULT_INIT_HOSTS = ["claude-code", "zoo"];
+
+/** Synchronous registry read for session-start's example seat. */
+function registryForSync(ws) {
+  // createRequire is unavailable in ESM top-level scope of this file? It is: use it.
+  const reg = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "hosts", "registry.json"), "utf8"));
+  let extra = [];
+  try {
+    const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"));
+    if (Array.isArray(pol.hosts)) extra = pol.hosts;
+  } catch { /* no policy */ }
+  const byId = new Map(reg.hosts.map((h) => [h.id, h]));
+  for (const h of extra) if (h && typeof h.id === "string") byId.set(h.id, h);
+  return { hosts: [...byId.values()] };
+}
+
 function init(ws, opts = {}) {
-  const tools = ["whoami", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
-  // Claude Code project MCP config (.mcp.json); workspace comes from CLAUDE_PROJECT_DIR.
-  mergeJson(path.join(ws, ".mcp.json"), (d) => {
-    d.mcpServers ??= {};
-    d.mcpServers["agent-bridge"] = { command: "node", args: [serverFor("claude")] }; // seat comes from the MCP handshake
-  });
-  // Zoo project MCP config (.roo/mcp.json); Zoo substitutes ${workspaceFolder} and ${env:VAR}.
-  mergeJson(path.join(ws, ".roo", "mcp.json"), (d) => {
-    d.mcpServers ??= {};
-    d.mcpServers["agent-bridge"] = {
-      command: "node",
-      args: [serverFor("zoo"), "--workspace", "${workspaceFolder}"], // seat comes from the MCP handshake
-      timeout: 3600,
-      alwaysAllow: tools,
-    };
-  });
-  // Claude Code SessionStart hook: report bridge state and re-arm the watcher after any restart.
-  mergeJson(path.join(ws, ".claude", "settings.json"), (d) => {
+  const tools = ["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+  const hosts = opts.hosts; // resolved HostEntry[]
+  for (const host of hosts) {
+    const { file, mutate } = configFor(host);
+    mergeJson(path.join(ws, ...file.split("/")), (d) => {
+      for (const [section, servers] of Object.entries(mutate)) {
+        d[section] ??= {};
+        for (const [name, entry] of Object.entries(servers)) d[section][name] = entry; // seat comes from the MCP handshake
+      }
+    });
+  }
+  // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
+  // the watcher after any restart. Written for each selected host that has one.
+  const hookHosts = hosts.filter((h) => h.hooksPath);
+  for (const host of hookHosts) mergeJson(path.join(ws, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
     d.hooks.SessionStart ??= [];
     const command = `node ${cliFor()} session-start`;
     const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
     if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
   });
-  // Zoo fallback listener (only needed if the VS Code extension is not installed).
-  fs.mkdirSync(path.join(ws, ".roo", "commands"), { recursive: true });
-  fs.copyFileSync(path.join(HOME_DIR, "templates/zoo/listen.md"), path.join(ws, ".roo", "commands", "listen.md"));
+  // roo-family fallback listener (only needed if the VS Code extension is not installed).
+  for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
+    const dir = path.dirname(path.join(ws, ...host.mcpConfig.path.split("/")));
+    fs.mkdirSync(path.join(dir, "commands"), { recursive: true });
+    fs.copyFileSync(path.join(HOME_DIR, "templates/listen.md"), path.join(dir, "commands", "listen.md"));
+  }
   // Mailbox stays out of git.
   const gi = path.join(ws, ".gitignore");
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
@@ -116,34 +159,54 @@ function init(ws, opts = {}) {
     });
   }
   console.log(`agent-bridge initialised in ${ws}
-  .mcp.json            Claude Code -> agent-bridge (agent "claude")
-  .roo/mcp.json        Zoo -> agent-bridge (agent "zoo")
-  .claude/settings.json SessionStart hook
-  .roo/commands/listen.md (fallback: type /listen in Zoo if the extension is not installed)
-  .gitignore           .agent-bridge/
-Next: restart Claude Code in this workspace (approve the project MCP server), and install the extension once per VS Code:
+${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
+${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
+${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
+Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
   code --install-extension ${path.join(HOME_DIR, "extension/agent-bridge.vsix")}`);
 }
 
 if (cmd === "init") {
-  // agent-bridge init [ws] [--workspace-name <name>] [--handle <seat>=<handle>]...
+  // agent-bridge init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]...
   const opts = { handles: [] };
   let positional;
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--workspace-name") opts.workspaceName = argv[++i];
+    else if (a === "--hosts") opts.hostsFlag = argv[++i];
     else if (a === "--handle") {
       const pair = argv[++i];
       const eq = pair ? pair.indexOf("=") : -1;
       if (eq <= 0) {
-        console.error("agent-bridge: --handle takes <seat>=<handle>, e.g. --handle zoo=bob-briefcase/zoo");
+        console.error("agent-bridge: --handle takes <seat>=<handle>, e.g. --handle lead=bob-briefcase/lead");
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
     } else if (a === "--json") { /* not for init */ }
     else positional ??= a;
   }
-  init(path.resolve(positional ?? workspace()), opts);
+  const wsDir = path.resolve(positional ?? workspace());
+  const reg = await registryFor(wsDir);
+  const byId = (id) => {
+    const h = reg.hosts.find((x) => x.id === id);
+    if (!h) {
+      console.error(`agent-bridge: unknown host "${id}". Known hosts: ${reg.hosts.map((x) => x.id).join(", ")}. Add one in .agent-bridge/policy.json "hosts" (see README "Adding a compatible agent").`);
+      process.exit(64);
+    }
+    return h;
+  };
+  let selected;
+  if (opts.hostsFlag) {
+    selected = opts.hostsFlag.split(",").map((s) => s.trim()).filter(Boolean).map(byId);
+  } else {
+    // Default: hosts already configured in this workspace, else today's default set.
+    const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+    const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);
+    const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;
+    selected = ids.map(byId);
+  }
+  opts.hosts = selected;
+  init(wsDir, opts);
   process.exit(0);
 }
 
@@ -169,7 +232,7 @@ else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, r
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
-  const fresh = (m) => !m.replyTo || m.subject === "zoo-question" || m.subject === "zoo-approval";
+  const fresh = (m) => !m.replyTo || m.subject === "bridge-question" || m.subject === "bridge-approval";
   for (;;) {
     const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
     if (waiting.length > 0) {
@@ -225,10 +288,20 @@ else if (cmd === "watch") {
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
   const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.alive ? "live" : "offline"}`).join("; ") || "none yet";
+  // The example seat comes from the registry's first roo-family host, not a name.
+  const exampleSeat = (() => {
+    try {
+      const reg = registryForSync(ws);
+      const roo = reg.hosts.find((h) => h.api === "roo-family");
+      return roo ? roo.defaultSeat : "<seat>";
+    } catch {
+      return "<seat>";
+    }
+  })();
   console.log(
     `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
-      `Prompt Zoo with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask zoo "<request>" [seconds].`
+      `Prompt another seat with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask ${exampleSeat} "<request>" [seconds].`
   );
 } else if (cmd === "audit" && a1 === "verify") {
   const r = mb.verifyAudit(ws);
@@ -261,6 +334,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
   process.exit(64);
 }

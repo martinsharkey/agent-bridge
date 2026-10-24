@@ -1,0 +1,181 @@
+/**
+ * mcp-agent-bridge/src/hosts.ts
+ *
+ * Host adapters (part R, v0.6.0): which agents can use the bridge, decided by
+ * data, not code. One registry file shipped with the bridge
+ * (hosts/registry.json) plus optional workspace overrides in
+ * `.agent-bridge/policy.json` under `hosts: [...]`. Adding a compatible agent
+ * needs only a registry or policy entry — never a change here.
+ *
+ * An entry says how to recognise the host (`match`, by extension id or MCP
+ * client name), which seat it takes by default (`defaultSeat`), how it talks
+ * to the bridge (`api`):
+ *   - "roo-family": an editor extension exporting the Zoo/Roo task API
+ *     (startNewTask/sendMessage/events) — the doorbell can wake it;
+ *   - "claude-code-hooks": woken through its hooks (SessionStart/Stop);
+ *   - "mcp-only": an MCP client that can run the stdio server; it can send
+ *     and receive, but nothing can wake it from outside.
+ * and how its MCP config is written (`mcpConfig`: path, format, variable
+ * syntax, alwaysAllow key). Formats are grounded in vendored vendor docs
+ * (see each entry's `source`).
+ *
+ * The tool list lives here too, once: the server registers exactly these
+ * tools, the extension repairs exactly these in alwaysAllow, and init writes
+ * them into every host config.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+/** The bridge's tools, defined once and read by server, extension and CLI. */
+export const BRIDGE_TOOLS: readonly string[] = [
+  "whoami",
+  "discover",
+  "send",
+  "read_inbox",
+  "wait_for_messages",
+  "ask",
+  "reply",
+  "list_agents",
+  "transcript",
+];
+
+/** The tool list as a mutable array (callers must not mutate the shared one). */
+export function toolsList(): string[] {
+  return [...BRIDGE_TOOLS];
+}
+
+export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only";
+
+export interface McpConfigSpec {
+  /** Workspace-relative config path, e.g. ".roo/mcp.json". */
+  path: string;
+  /** "roo" | "claude" | "vscode" | "bob": which JSON shape to write. */
+  format: "roo" | "claude" | "vscode" | "bob";
+  /** The variable the host substitutes for the workspace folder, or null. */
+  workspaceVar?: string | null;
+  /** The variable the host substitutes for the home folder, or null. */
+  homeVar?: string | null;
+  /** Key inside a server entry that lists always-approved tools, or null. */
+  alwaysAllowKey?: string | null;
+}
+
+export interface HostEntry {
+  id: string;
+  displayName: string;
+  match: { extensionIds?: string[]; clientNames?: string[] };
+  defaultSeat: string;
+  api: HostApi;
+  /** Settings file holding the host's hooks (claude-code-hooks api), workspace-relative. */
+  hooksPath?: string;
+  mcpConfig: McpConfigSpec;
+  /** Where the entry's facts came from (vendored docs / observation). */
+  source?: string;
+}
+
+export interface Registry {
+  hosts: HostEntry[];
+}
+
+import { fileURLToPath } from "node:url";
+
+/** The bridge install root that ships this module's compiled copy. */
+function bridgeRootFromHere(): string {
+  // build/hosts.js -> ../../ (repo root); src/hosts.ts -> ../../ too.
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+}
+
+function registryFile(root: string): string {
+  return path.join(root, "hosts", "registry.json");
+}
+
+/**
+ * The shipped registry. `root` is either the bridge install root (holding
+ * hosts/registry.json) or the extension directory (holding registry.json, the
+ * copy `npm run setup` makes). Throws with a clear error if it is missing or
+ * broken.
+ */
+export function loadRegistry(root: string = bridgeRootFromHere()): Registry {
+  const file = fs.existsSync(registryFile(root))
+    ? registryFile(root)
+    : path.join(root, "registry.json");
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Registry;
+  if (!raw || !Array.isArray(raw.hosts)) throw new Error(`${file} must hold { "hosts": [...] }`);
+  return raw;
+}
+
+/** Registry entries plus workspace policy entries (policy wins on id clash). */
+export function mergeHosts(registry: Registry, policyHosts?: unknown): Registry {
+  const extra = Array.isArray(policyHosts) ? (policyHosts as HostEntry[]) : [];
+  const byId = new Map<string, HostEntry>();
+  for (const h of registry.hosts) byId.set(h.id, h);
+  for (const h of extra) {
+    if (!h || typeof h !== "object" || typeof h.id !== "string") continue;
+    byId.set(h.id, h);
+  }
+  return { hosts: [...byId.values()] };
+}
+
+export function hostById(reg: Registry, id: string): HostEntry | undefined {
+  return reg.hosts.find((h) => h.id === id);
+}
+
+/** The registry entry for an installed extension id or an MCP client name. */
+export function matchHost(reg: Registry, what: { extensionId?: string; clientName?: string }): HostEntry | undefined {
+  for (const h of reg.hosts) {
+    if (what.extensionId && (h.match.extensionIds ?? []).includes(what.extensionId)) return h;
+    if (what.clientName && (h.match.clientNames ?? []).includes(what.clientName)) return h;
+  }
+  return undefined;
+}
+
+export interface McpConfigResult {
+  /** Path to write, workspace-relative. */
+  file: string;
+  /** The mutation to merge into that file's JSON: { mcpServers | servers: { "agent-bridge": entry } }. */
+  mutate: Record<string, any>;
+}
+
+/**
+ * The agent-bridge server entry for a host, in that host's own config shape.
+ * `server` is the already-substituted server script path (absolute or
+ * $HOME-relative). The workspace variable each host understands is taken from
+ * the entry, so the config travels between machines when committed.
+ */
+export function mcpConfigFor(
+  host: HostEntry,
+  opts: { server: string; tools: string[]; serverName?: string }
+): McpConfigResult {
+  const name = opts.serverName ?? "agent-bridge";
+  const wsVar = host.mcpConfig.workspaceVar ?? null;
+  const entry: Record<string, any> = { command: "node", args: [opts.server] };
+  if (wsVar) entry.args.push("--workspace", wsVar);
+  if (host.mcpConfig.format === "roo") entry.timeout = 3600; // observed: per-server timeout 1-3600 s
+  if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = [...opts.tools];
+  const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+  return { file: host.mcpConfig.path, mutate: { [section]: { [name]: entry } } };
+}
+
+/**
+ * Hosts already configured in the workspace folders: any registered mcpConfig
+ * file whose agent-bridge entry exists, plus any folder holding `.agent-bridge/`.
+ */
+export function detectInstalledHosts(reg: Registry, workspaceFolders: string[]): HostEntry[] {
+  const found: HostEntry[] = [];
+  for (const host of reg.hosts) {
+    for (const ws of workspaceFolders) {
+      let cfg: any;
+      try {
+        cfg = JSON.parse(fs.readFileSync(path.join(ws, host.mcpConfig.path), "utf8"));
+      } catch {
+        continue;
+      }
+      const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
+      if (servers?.["agent-bridge"]) {
+        found.push(host);
+        break;
+      }
+    }
+  }
+  return found;
+}

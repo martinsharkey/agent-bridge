@@ -17,7 +17,8 @@
  *     "owner": "<optional human owner, for the doctor's git-identity check>",
  *     "handles": { "<seat>": "<estate-unique handle>" },
  *     "workers": { "git": "none" | "commit-only" | "full", "shell": "plain-only" | "any" },
- *     "lead": "<seat>"     // push and merge are lead-only
+ *     "lead": "<seat>",    // push and merge are lead-only
+ *     "hosts": [ { ...host adapter entry... } ]  // part R: registry overrides
  *   }
  *
  * Missing file → today's behaviour exactly (same preamble text, no handles).
@@ -39,6 +40,8 @@ export interface Policy {
   workers?: { git?: "none" | "commit-only" | "full"; shell?: "plain-only" | "any" };
   /** The seat that may push and merge. */
   lead?: string;
+  /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
+  hosts?: unknown[];
 }
 
 export interface PolicyResult {
@@ -57,7 +60,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "hosts"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -113,6 +116,19 @@ export function validatePolicy(raw: unknown): Policy {
       workers.shell = w.shell as Policy["workers"] extends { shell?: infer S } ? S : never;
     }
     out.workers = workers;
+  }
+  if (p.hosts !== undefined) {
+    if (!Array.isArray(p.hosts)) throw new Error("hosts must be an array of host adapter entries (see hosts/registry.json)");
+    for (const h of p.hosts) {
+      if (!h || typeof h !== "object" || Array.isArray(h)) throw new Error("each hosts entry must be an object");
+      const e = h as Record<string, unknown>;
+      if (typeof e.id !== "string" || e.id.trim() === "") throw new Error("each hosts entry needs a non-empty string id");
+      if (typeof e.defaultSeat !== "string" || e.defaultSeat.trim() === "") throw new Error(`hosts entry "${e.id}" needs a defaultSeat`);
+      if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only`);
+      if (!e.match || typeof e.match !== "object" || Array.isArray(e.match)) throw new Error(`hosts entry "${e.id}" needs a match object`);
+      if (!e.mcpConfig || typeof e.mcpConfig !== "object" || typeof (e.mcpConfig as any).path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig with a path`);
+    }
+    out.hosts = p.hosts;
   }
   return out;
 }

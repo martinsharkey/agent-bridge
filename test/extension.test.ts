@@ -283,7 +283,8 @@ describe("agent-bridge extension (fake Zoo)", () => {
       await sleep(300);
       const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id);
       assert.strictEqual(replies.length, 1, `expected exactly 1 reply, got ${replies.length}`);
-      assert.strictEqual(replies[0].body, "Zoo finished task task-1 while the bridge was restarting; result is in the Zoo panel.");
+      // Part R: the fallback text uses the product's own name, never a hard-coded one.
+      assert.strictEqual(replies[0].body, "Zoo Code finished task task-1 while the bridge was restarting; result is in the Zoo Code panel.");
       assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
     } finally { ext2.deactivate(); }
   });
