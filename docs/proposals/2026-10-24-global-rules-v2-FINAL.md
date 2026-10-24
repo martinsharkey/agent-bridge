@@ -44,3 +44,10 @@ each verified at `deaf6a4a...a168`.
 
 **ADLC:** mapped from IBM's Think article, read in full
 ([read log](../sources/ibm-adlc/READ-LOG.md)). IBM's full guide is behind a form and not yet read.
+
+## v2.1, 2026-10-24: no hard-coding and no customer details (§3)
+
+- **Ruling, first-hand to ukhsa-response:** *"Our code should have no customer references whatsoever. The project content was always written to separate project folders."* and *"This needs to we a workspace rule communicated to all agents. We cannot as Harding coding or customer details to code"*.
+- **Approved as a global rule by Martin to opstrading** (question tool): "Approve and install".
+- **New text:** rules/owner-rules.md, 73 lines, sha256 `2d31684ae18c26c58f85876d84ef5ac92eddaee0ca9a1b10663ad70b5acf5188`. It supersedes deaf6a4a.
+- **Enforcement:** each workspace adds a scan test that fails on customer tokens in tracked files. The tokens are read at run time from the git-ignored project folders, never written into code.

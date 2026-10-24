@@ -20,6 +20,7 @@ The sections follow IBM's agent development lifecycle (ADLC): plan, build, test 
 - Never build a shadow tool, service or reimplementation of something we already have or an installed product already does.
 - Hand-rolled code is forbidden unless it is justified IN WRITING before you write it: what you checked, the documentation quote, why it falls short, and what extension of the vendor's own code you tried. The justification goes in the code comment and your report, and a reviewer must agree.
 - The owner's approval is needed first for a new dependency, an architectural change, or hand-rolled security, crypto or parsing. Parsing includes any text matching that drives a decision.
+- No hard-coding and no customer details in code. Never write a customer's or client's names, references, product or platform names, ids, figures, dates, people or file paths into shared code, tests, comments, configuration, docs or commit messages. Customer content lives only in its own project folder, which version control ignores. Values the code needs come from configuration at run time; test data is invented and generic. Resolve machine-specific paths and settings from the workspace root or configuration, never hard-code them. Each workspace backs this with its own scan test.
 
 ## 4. Build: evidence order — RAG first, cited research second, recall last
 1. Query the workspace's RAG first, by meaning and by exact text, naming the product and version. A hit only locates a document; then read it.
