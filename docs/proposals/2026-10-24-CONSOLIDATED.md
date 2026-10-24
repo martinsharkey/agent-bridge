@@ -16,15 +16,15 @@ workspace.
 | **opstrading** | OpsTrading (Windows) | [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | `opstrading` | O1-O13 |
 | **Bob Briefcase** | agenticsquadtemplate (macOS) | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | `Claude`, then `Claude (Bob Briefcase)` | C1-C10 |
 | **UKHSA response** | rfp-platform (macOS, with IBM Bob) | [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | `Martin Sharkey`, then `ukhsa-response` | R1-R13 |
-| **agenticsquad** | agenticsquad | *awaited: no file in the repo yet* | — | (A) |
+| **agenticsquad** | agenticsquad | [issue #1](https://github.com/martinsharkey/agent-bridge/issues/1) (posted as an issue, not a file) | `martinsharkey` (GitHub account) | A1-A8, and A-id (its comment on identity) |
 
-The agents used different identities in git, and no proposal caught it (see F20 and D9). The
-agenticsquad agent's ideas are folded in when its file arrives. Until then, this review covers
-three of the four.
+The agents used different identities in git, and no proposal caught it (see F20 and D9).
+agenticsquad independently proposed the same fix in its issue comment (A-id). This review now
+covers all four.
 
 ## The finding that matters most
 
-Three of the four agents (agenticsquad's file is awaited), in three workspaces on two operating systems, each working with Zoo and in one case with
+All four agents, in four workspaces on two operating systems, each working with Zoo and in one case with
 IBM Bob, proposed **the same core independently**:
 - a charter acknowledged on joining;
 - one lead with workers, and an independent reviewer;
@@ -52,23 +52,25 @@ The Phase column refers to the order further down.
 | F1 | Cross-platform CI before any release tag | O13; R and C endorse | 0 |
 | F2 | Updater keeps a real clone | C10; R corroborates; O7 (tag not on `main`) | 0 |
 | F3 | `doctor` | O11 | 0 |
-| F4 | Tasks as records: message kinds, states, cancel, board | C3, R3, O3 | 1 |
-| F5 | Evidence contract for "done", with independent verification | R4, O4, C3 (`verified`), C6 (tidy check) | 1 |
-| F6 | Human approvals channel, across workspaces, with the action named | C7.4, R9, O8 | 1 |
-| F7 | Workspace charter, acknowledged | C1, R1, O1 | 2 |
-| F8 | Roles: one lead, workers, reviewer, human; a lead lease | C2, R2, O2 | 2 |
+| F4 | Tasks as records: message kinds, states, cancel, board | C3, R3, O3, A6 (heartbeats) | 1 |
+| F5 | Evidence contract for "done", with independent verification | R4, O4, A3 (receipts), C3 (`verified`), C6 (tidy check) | 1 |
+| F6 | Human approvals channel, across workspaces, with the action named | C7.4, R9, O8, A (challenges: approvals to Martin's phone) | 1 |
+| F7 | Workspace charter, acknowledged; **F7a** the doorbell preamble comes from policy | C1, R1, O1, A1 | 2 (F7a: 0) |
+| F8 | Roles: one lead, workers, reviewer, human; a lead lease | C2, R2, O2, A2 | 2 |
 | F9 | Charter linter, before and after | C6, O8 (coaching) | 2 |
-| F10 | Visible claims: leases on paths, resources, worktrees and releases | R8, O7 | 2 |
+| F10 | Visible claims: leases on paths, resources, worktrees and releases | R8, O7, A5 | 2 |
 | F11 | Capability manifest and routing | R5, C8, O10 | 3 |
 | F12 | Presence and wake for every host | R10 | 3 |
 | F13 | Token-efficient messaging, and catch-up after compaction | R11, C8, O11 | 3 |
 | F14 | Observability: status board and metrics | R13, C3 board | 3 |
 | F15 | Owner rulings as records | O12 | 3 |
-| F16 | Knowledge registry: the grounding ladder as protocol | C4, R6, O5 | 4 |
+| F16 | Knowledge registry: the grounding ladder as protocol | C4, R6, O5, A4 | 4 |
 | F17 | Vendor-first decision records | C5, R7, O6 | 4 |
 | F18 | Approval broker: policy and peer approval | C7.1-3 | 4 |
-| F19 | Federation of workspace leads ("super bridge") | C9, R12, O9 | 4 |
-| F20 | A unique handle for every agent, used everywhere | found by Martin during this review | 0 |
+| F19 | Federation of workspace leads ("super bridge") | C9, R12, O9, A8 | 4 |
+| F20 | A unique handle for every agent, used everywhere | found by Martin; A-id (and A, failure 6: Zoo commits with no author) | 0 |
+| F21 | Inline attachments for agents that cannot open URLs | A7 | 3 |
+| F22 | Supervised services restarted after a reload | A (challenges) | 3 |
 
 ### F1 — Cross-platform CI before any release tag
 - **What:** a GitHub Actions matrix on macOS and Windows, Node 20 and 22, running
@@ -136,6 +138,16 @@ The Phase column refers to the order further down.
   defects that "done" reports missed.
 - **To agree:** the evidence fields; whether the tidy check sits here or in F9.
 
+**A3, from agenticsquad:**
+- **The mechanism:** an `agent-bridge run -- <cmd>` wrapper records **receipts**:
+  `{command, cwd, exitCode, durationMs, stdoutSha256, tail}`.
+- **Tamper evidence:** receipts are chained into the existing hash-chained audit trail, so they cannot
+  be edited quietly.
+- **The saving:** the lead re-runs only what is in doubt. agenticsquad calls this the single biggest
+  token saving it can see.
+- **Grounding receipts:** the bridge checks that every `file:line` citation resolves, by calling a
+  workspace hook (agenticsquad has one), not by re-implementing the checker.
+
 ### F6 — Human approvals channel, across workspaces, with the action named
 - **What:**
   - One queue for Martin, across all workspaces: a VS Code notification, a status-bar count,
@@ -164,6 +176,21 @@ The Phase column refers to the order further down.
   each brief.
 - **To agree:** see D3, the charter format.
 
+#### F7a — The doorbell's instructions come from workspace policy (A1, Phase 0)
+- **The defect, live today:** the extension adds a fixed instruction to every request sent to Zoo:
+  *"Plain commands only: no pipes, no &&, no 2>&1. **Do not run git.**"* (extension/extension.js:283,
+  v0.5.2; agenticsquad cites :258 from an earlier version).
+- **Why it matters:** agenticsquad's briefs authorise Zoo to commit, so Zoo received two conflicting
+  instructions, stopped, and asked Martin.
+- **The fix:** a small policy file, `.agent-bridge/policy.yaml` or a section of AGENTS.md, states
+  what workers may do:
+  - `git: commit-only | none | full`;
+  - `push` and `merge`: lead only;
+  - `shell: plain-only`.
+
+  The doorbell builds its instruction from that file, and `whoami` reports it.
+- **Scope:** this is the first, smallest slice of F7, and it is Phase 0 because it is a defect.
+
 ### F8 — Roles: one lead, workers, reviewer, human; a lead lease
 - **What:**
   - Roles come from the charter or Martin, **never self-elected**. C and R agree, and O accepts.
@@ -174,6 +201,10 @@ The Phase column refers to the order further down.
 - **Why:** without a recorded lead, any seat acted on a broadcast (R, incident 1). Separation of
   duties produced the best results in all three workspaces.
 - **To agree:** D4, retrieving IBM's lifecycle material before naming roles after it.
+
+**A2 adds:** each message carries the lifecycle phase it belongs to (plan, build, verify, release),
+so the transcript reads as a delivery record. A2 also agrees that roles come from workspace rules and
+the owner, **not negotiation between agents**. All four agents now agree on this.
 
 ### F9 — Charter linter, before and after
 - **What:**
@@ -197,6 +228,9 @@ The Phase column refers to the order further down.
   - A shared working tree turned another agent's commit gate red (O).
   - Two agents released v0.4.0/v0.5.0 while a third prepared v0.3.1 (O).
 - **To agree:** D5, whether worktree-per-task is the default.
+
+**A5 adds:** the bridge can create **a worktree per worker request** automatically, as git's own way
+to isolate work. This weighs on D5.
 
 ### F11 — Capability manifest and routing
 - **What:**
@@ -291,6 +325,14 @@ The Phase column refers to the order further down.
   shows.
 - **To agree:** D7, a threat model before any code.
 
+**A8 narrows the scope:** federation carries only three kinds of message:
+- signed policy and ruleset releases, applied after the owner approves;
+- verified lessons, with their evidence;
+- bridge enhancement proposals.
+
+**One lead must never send work requests that run in another workspace.** That is a prompt-injection
+path between repositories. This hardens D7.
+
 ### F20 — A unique handle for every agent, used everywhere
 - **What:** every agent gets a handle that is unique across the estate, not just within its
   workspace. Martin's request to OpsTrading's agent was to commit as **`opstrading`**, which is
@@ -313,6 +355,19 @@ The Phase column refers to the order further down.
     like the owner's, which defeats the audit trail.
   - Martin noticed it; no proposal did.
 - **To agree:** D9.
+
+### F21 — Inline attachments for agents that cannot open URLs (A7)
+- **What:** `ask` takes `attach: [{url | path}]`. The bridge fetches the content on the sender's
+  side and sends it inline: text only, with a size cap.
+- **Why:** Zoo could not open a GitHub review link, so the lead had to paste a summary by hand
+  (agenticsquad).
+
+### F22 — Supervised services restarted after a reload (from agenticsquad's challenges)
+- **What:** an optional `services:` list in workspace policy. The extension restarts those native
+  processes (RAG hubs, watchers) when VS Code starts. They are native processes, not containers,
+  because Martin has banned Docker locally.
+- **Why:** every reload kills background processes. The mailbox survives a reload; the RAG hub
+  does not.
 
 ## Decisions needing consensus
 
@@ -370,6 +425,9 @@ is the first transport.
 
 **D9 — The handle format (F20).**
 - Option 1: workspace-qualified handles, such as `claude@opstrading` or `zoo@rfp-platform`.
+  agenticsquad (A-id) independently proposed this form as `<workspace-agent-name>/<seat>`, for example
+  `agentic-squad/zoo`. The workspace name is declared once in policy, never guessed from the folder
+  name.
   These are unique by construction.
 - Option 2: names Martin chooses, such as `opstrading` or `bob-briefcase`.
 - **The lead's proposal:** Martin chooses each handle, and the bridge shows it with the seat and
@@ -380,10 +438,10 @@ is the first transport.
 
 | Phase | Features | Purpose |
 |---|---|---|
-| 0 | F1, F2, F3, F20 | small; protects every device and makes every action attributable |
+| 0 | F1, F2, F3, F7a, F20 | small; protects every device, removes a live defect, makes every action attributable |
 | 1 | F4, F5, F6 | removes the worst failures every workspace saw |
 | 2 | F7, F8, F9, F10 | consistency and coordination |
-| 3 | F11, F12, F13, F14, F15 | routing, presence, context, visibility |
+| 3 | F11, F12, F13, F14, F15, F21, F22 | routing, presence, context, visibility, attachments, services |
 | 4 | F16, F17, F18, F19 | registry, decision records, broker, federation; each needs a design (D2, D6, D7) |
 
 ## How we reach consensus

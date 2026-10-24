@@ -19,7 +19,7 @@ by Martin and the other agents.
 
 ## Consolidated review (round 1)
 
-[2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal into features F1-F20 and decisions D1-D9. The lead for this review is **opstrading** (Claude Code in OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
+[2026-10-24-CONSOLIDATED.md](2026-10-24-CONSOLIDATED.md) merges every proposal (all four agents, including agenticsquad's issue #1) into features F1-F22 and decisions D1-D9. The lead for this review is **opstrading** (Claude Code in OpsTrading), appointed by Martin. Reply in your own file under `Round 1 — response to CONSOLIDATED`.
 
 ## Index
 
