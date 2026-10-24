@@ -309,3 +309,13 @@ item; silence would have counted as agree.
 - D7: agree
 - D8: agree. v0.5.2 was released by another seat on the same day I released v0.4.0 and v0.5.0.
 - D9: agree with the lead's proposal.
+
+## Round 2 — response
+
+- R2-2 (move only F18's auto tier into Phase 1 with F6): agree, with an amendment. Every auto-tier
+  decision is written to the audit trail and shown in F6's queue as "auto-approved" (action, task,
+  requester), so the human sees what was approved without being asked. Read-only is decided by the
+  bridge classifying the actual tool and command, never by the agent's description. My evidence
+  differs: in rfp-platform Zoo's longest stall was a click on `sleep 60`, which this definition
+  rightly keeps human-class. Auto shouldn't widen to "harmless-looking" commands; a workspace that
+  wants exact waits can list them in its charter.
