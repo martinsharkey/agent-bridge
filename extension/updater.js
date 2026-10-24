@@ -13,6 +13,8 @@
 // - workbench.action.reloadWindow ("Developer: Reload Window") — not in the published command
 //   list; observed in use by Zoo Code 3.91 (Tier B).
 // - git fetch/tag/clone, npm run — executed with child_process.execFile (no shell).
+// - F2 (v0.6.0): git status --porcelain, git rev-list origin/main..HEAD,
+//   git merge-base --is-ancestor, full clone on branch main — executed the same way.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -107,6 +109,17 @@ class Updater {
     if (!release) return { status: "another-window-updating" };
     this.busy = true;
     try {
+      // Older installs may have a narrow fetch refspec (tags only), which leaves
+      // refs/remotes/origin/main stale or missing. Repair it to the standard one and
+      // fetch origin/main explicitly alongside the tags.
+      const stdRefspec = "+refs/heads/*:refs/remotes/origin/*";
+      let refspec = "";
+      try { refspec = (await run("git", ["-C", this.home, "config", "--get", "remote.origin.fetch"])).trim(); } catch {}
+      if (refspec !== stdRefspec) {
+        this.log(`repairing remote.origin.fetch: ${refspec || "(none)"} -> ${stdRefspec}`);
+        await run("git", ["-C", this.home, "config", "remote.origin.fetch", stdRefspec]);
+      }
+      await run("git", ["-C", this.home, "fetch", "--quiet", "--force", "origin", "+refs/heads/main:refs/remotes/origin/main"], { timeout: 120000 });
       await run("git", ["-C", this.home, "fetch", "--tags", "--force", "--quiet", "origin"], { timeout: 120000 });
       const tags = (await run("git", ["-C", this.home, "tag", "--list", "v*"])).split("\n").filter(Boolean);
       const latest = latestReleaseTag(tags);
@@ -125,9 +138,33 @@ class Updater {
 
   async apply(tag, current) {
     const origin = (await run("git", ["-C", this.home, "remote", "get-url", "origin"])).trim();
+    // F2: the live clone is someone's working copy. Refuse to touch it when it has
+    // uncommitted changes, or local commits that origin/main does not have.
+    const dirty = (await run("git", ["-C", this.home, "status", "--porcelain"])).trim();
+    if (dirty) {
+      this.log(`refusing to update ${this.home}: uncommitted changes:\n${dirty}`);
+      return { status: "local-changes", current, latest: tag };
+    }
+    const unpushed = (await run("git", ["-C", this.home, "rev-list", "origin/main..HEAD"])).trim();
+    if (unpushed) {
+      this.log(`refusing to update ${this.home}: local commits not on origin/main:\n${unpushed}`);
+      return { status: "local-changes", current, latest: tag };
+    }
+    // F2: refuse a tag whose commit is not on origin/main (e.g. an orphan tag).
+    try {
+      await run("git", ["-C", this.home, "merge-base", "--is-ancestor", tag, "origin/main"]);
+    } catch {
+      this.log(`refusing to update to ${tag}: its commit is not on origin/main`);
+      return { status: "tag-not-on-main", current, latest: tag };
+    }
+    // F2: stage a full clone (no --depth) on branch main, not a shallow detached clone.
     fs.rmSync(this.staging, { recursive: true, force: true });
     this.log(`staging ${tag} (installed ${current})`);
-    await run("git", ["clone", "--quiet", "--depth", "1", "--branch", tag, origin, this.staging], { timeout: 300000 });
+    await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
+    await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    await run("git", ["-C", this.staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
+    await run("git", ["-C", this.staging, "reset", "--hard", tag]);
+    await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
     const staged = installedVersion(this.staging);
     if (`v${staged}` !== tag) {
       fs.rmSync(this.staging, { recursive: true, force: true });

@@ -214,3 +214,9 @@ previous version** swaps `~/.agent-bridge-previous` back in.
 npm run setup && npm test
 git tag vX.Y.Z && git push origin main --tags
 ```
+
+## Releases
+
+A release tag (`vX.Y.Z`) is cut only from a commit whose CI run is green. CI
+(`.github/workflows/ci.yml`) runs `npm run setup` and `npm test` on macOS and
+Windows, on Node 22 and 24, for every push, pull request, and `v*` tag.
