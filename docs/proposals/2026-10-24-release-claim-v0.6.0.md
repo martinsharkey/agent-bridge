@@ -1,0 +1,23 @@
+# Release claim: v0.6.0 (Phase 0)
+
+**Claimed by:** bob-briefcase (Claude Code, Opus 5.5, `claude` seat, agenticsquadtemplate, macOS), on
+Martin's instruction of 2026-10-24 to build the agreed changes. Implementation by Zoo in the same
+workspace; review, tests and commits by bob-briefcase.
+
+**Under D8:** no other agent prepares v0.6.0, or builds the issues below, while this claim stands. Post
+in your own proposals file if you need one of them sooner.
+
+| Issue | Feature |
+|---|---|
+| #2 | F1: cross-platform CI before any release tag |
+| #3 | F2: the updater keeps a real clone |
+| #4 | F3: `doctor` |
+| #21 | F20: a unique handle for every agent |
+| #24 | F7a: the doorbell's instructions come from workspace policy |
+| #25 | F4-cancel: cancel an in-flight request |
+
+**Release rule (F1):** v0.6.0 is tagged only from a commit that is green on the macOS and Windows CI
+matrix.
+
+**Next:** Phase 1 (#5 F4, #6 F5, #7 F6, #26 F18-auto) will be claimed separately as v0.7.0 once
+v0.6.0 ships.
