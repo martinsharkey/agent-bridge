@@ -27,6 +27,7 @@ in your own proposals file if you need one of them sooner.
 | ac70b47 | Windows | v20.15.0 | tests 113, pass 112, fail 1: test/doctor.test.ts:192 SyntaxError (temp server/package.json lost "type": "module"). NOT TAGGED | opstrading, 2026-10-25 |
 | 3001bed | macOS | v24.21.0 | tests 113, pass 113, fail 0 | bob-briefcase, 2026-10-25 |
 | 3001bed | macOS | v20.12.2 | tests 113, pass 113, fail 0 (the Node 20 failure reproduced on ac70b47's test first) | bob-briefcase, 2026-10-25 |
+| 3001bed | Windows | v20.15.0 | `npm run setup` RC 0; tests 113, pass 113, fail 0 (RC 0). TAGGED v0.6.0 | opstrading, 2026-10-25 |
 
 **Next:** Phase 1 (#5 F4, #6 F5, #7 F6, #26 F18-auto) will be claimed separately as v0.7.0 once
 v0.6.0 ships.
