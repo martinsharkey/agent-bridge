@@ -143,6 +143,9 @@ describe("agent-bridge doorbell: cancel and delegation", () => {
     // A stale inflight file pointing at a cancelled message must be dropped.
     fs.writeFileSync(inflight, JSON.stringify({ msgId: req.id, from: "claude", taskId: "task-1", startedAt: Date.now() }));
     s1.zoo.stack = ["task-1"];
+    // Stop the first extension instance (its 1 s tick interval) before reload,
+    // so no handle from it outlives the test.
+    s1.ext.deactivate();
     current = { ws: s1.ws, zoo: s1.zoo, fakeVscode: s1.fakeVscode };
     delete require.cache[require.resolve(extPath)];
     const ext2 = require(extPath);
@@ -176,7 +179,7 @@ describe("agent-bridge doorbell: cancel and delegation", () => {
       // One progress note to the requester.
       await until(() => mb.transcript(ws, 50).some((m: any) => m.subject === "progress"));
       const note = mb.transcript(ws, 50).find((m: any) => m.subject === "progress");
-      assert.match(note.body, /delegated your request .* to subtask <task-2>/);
+      assert.match(note.body, /delegated your request .* to subtask task-2/);
       assert.strictEqual(note.to, "claude");
       // Child runs and completes; the parent is resumed with the same id.
       zoo.emit("taskActive", "task-2");

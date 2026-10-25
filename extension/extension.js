@@ -39,6 +39,8 @@ let timer;
 let updateTimer;
 let firstCheck;
 let out;
+/** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
+const doorbellDisposers = [];
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
@@ -289,6 +291,8 @@ async function activate(context) {
     function clearAbortHold() {
       if (abortHold) { clearTimeout(abortHold.timer); abortHold = null; }
     }
+    // deactivate() must reach this closure so no timer outlives the extension.
+    doorbellDisposers.push(clearAbortHold);
     api.on("taskAborted", (taskId) => {
       if (!current) return;
       if (taskId === current.taskId && current.childTaskId) {
@@ -313,7 +317,7 @@ async function activate(context) {
       current.childTaskId = child;
       saveInflight();
       try {
-        mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask <${child}>; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
+        mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask ${child}; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
         log(`request ${current.msg.id} delegated to subtask ${child}`);
       } catch (e) {
         log(`progress note failed: ${e && e.message ? e.message : e}`);
@@ -638,6 +642,7 @@ function deactivate() {
   clearInterval(timer);
   clearInterval(updateTimer);
   clearTimeout(firstCheck);
+  for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
 }
 
 module.exports = { activate, deactivate };
