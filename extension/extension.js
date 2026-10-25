@@ -36,8 +36,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 let timer;
-let updateTimer;
-let firstCheck;
+let updaterRef; // the self-updater, stopped by deactivate()
 let out;
 /** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
 const doorbellDisposers = [];
@@ -545,11 +544,20 @@ async function activate(context) {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
       },
-      isIdle: () => !current,
+      // E2: idle only when no bridge request is in flight AND the host's own
+      // task stack is empty — a task the owner started himself in the panel is
+      // not a bridge request but must never be interrupted by an auto-reload.
+      // On any error reading the stack (stackEmpty() returns false), not idle.
+      isIdle: () => !current && stackEmpty(),
     };
   }
 
   // --- Self-updater: follow release tags on the bridge's git remote ---------
+  // E (v0.6.0, #30/#31 interim): the updater schedules itself with backoff after
+  // failures and the normal interval otherwise; it broadcasts UPDATE FAILED /
+  // DEFERRED / APPLIED through the mailbox; and after a successful swap it
+  // reloads the window without a prompt when every doorbell host is idle (the
+  // prompt stays behind the agentBridge.update.confirmReload setting).
   const { Updater, defaultHome } = require("./updater.js");
   const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
   const updater = new Updater({
@@ -557,8 +565,14 @@ async function activate(context) {
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => [ws],
+    confirmReload: typeof vscode.workspace.getConfiguration === "function"
+      ? vscode.workspace.getConfiguration("agentBridge").get("update.confirmReload", false)
+      : false,
     installVsix: async (vsix) => {
       await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsix));
+    },
+    reload: async (version) => {
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
     },
     promptReload: async (version) => {
       const pick = await vscode.window.showInformationMessage(
@@ -571,6 +585,11 @@ async function activate(context) {
         mb.sendMessage(ws, doorbells[0].seat, "*", `BRIDGE UPDATED: ${from} -> ${version}. Reconnect the agent-bridge MCP server to load the new server build.`, { subject: "bridge-updated" });
       } catch (e) { out.appendLine(`update announce failed: ${e.message}`); }
     },
+    broadcast: (text, subject) => {
+      try {
+        mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
+      } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
+    },
   });
   const checkForUpdates = async (manual) => {
     const r = await updater.check();
@@ -578,12 +597,13 @@ async function activate(context) {
     if (manual) {
       const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
         "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
-        "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
       if (msg) vscode.window.showInformationMessage(msg);
     }
+    return r;
   };
-  firstCheck = setTimeout(() => checkForUpdates(false), 60 * 1000);
-  updateTimer = setInterval(() => checkForUpdates(false), 6 * 60 * 60 * 1000);
+  updaterRef = updater;
+  updater.start({ firstDelayMs: 60 * 1000 });
 
   context.subscriptions.push(
     vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
@@ -592,7 +612,7 @@ async function activate(context) {
       out.appendLine(`[${new Date().toISOString()}] rollback: ${JSON.stringify(r)}`);
       if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
     }),
-    { dispose: () => { clearInterval(updateTimer); clearTimeout(firstCheck); } },
+    { dispose: () => { try { updaterRef?.stop(); } catch {} } },
     vscode.commands.registerCommand("agentBridge.status", () => {
       const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ");
       const busy = doorbells.filter((d) => !d.isIdle()).map((d) => d.seat);
@@ -640,8 +660,7 @@ function detectModel(api) {
 
 function deactivate() {
   clearInterval(timer);
-  clearInterval(updateTimer);
-  clearTimeout(firstCheck);
+  try { updaterRef?.stop(); } catch {}
   for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
 }
 

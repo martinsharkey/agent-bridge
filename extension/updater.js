@@ -3,8 +3,9 @@
 // Follows release tags (vX.Y.Z) on the bridge's git remote. A new release is staged in a
 // separate clone, built and tested there, and only then swapped in for the live clone
 // (~/.agent-bridge by default). The previous clone is kept for rollback. CLI, hooks and
-// server pick the new code up from the clone; the extension reinstalls its VSIX and asks
-// before reloading the window.
+// server pick the new code up from the clone; the extension reinstalls its VSIX and
+// reloads the window without a prompt when every doorbell host is idle (#31 interim),
+// or asks first when agentBridge.update.confirmReload is set.
 //
 // Grounding:
 // - workbench.extensions.installExtension(vsixUri) — VS Code built-in commands
@@ -15,6 +16,13 @@
 // - git fetch/tag/clone, npm run — executed with child_process.execFile (no shell).
 // - F2 (v0.6.0): git status --porcelain, git rev-list origin/main..HEAD,
 //   git merge-base --is-ancestor, full clone on branch main — executed the same way.
+// - E (v0.6.0, #30): fs.rmSync options maxRetries/retryDelay — Node docs
+//   (corpora/vendor/nodejs/fs.md, fs.rmSync/fsPromises.rm options): "If an EBUSY, EMFILE,
+//   ENFILE, ENOTEMPTY, or EPERM error is encountered, Node.js will retry the operation
+//   with a linear backoff wait of retryDelay milliseconds longer on each try" (lines
+//   2069-2078; the same wording for rmdir at 2037-2047). Windows locks (antivirus,
+//   indexer, a still-running child) surface as EPERM/EBUSY, so a stuck staging folder is
+//   retried, then renamed aside to <dir>-aside-<ISO timestamp> and swept on later checks.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -80,35 +88,152 @@ function acquireLock(lockFile) {
   return () => { try { if (Number(fs.readFileSync(lockFile, "utf8")) === process.pid) fs.unlinkSync(lockFile); } catch {} };
 }
 
+/** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
+const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating"]);
+
+const STATUS_REASON = {
+  "staging-failed": "the staged build or its tests failed",
+  "local-changes": "the live clone has uncommitted changes or local commits",
+  "tag-not-on-main": "the release tag's commit is not on origin/main",
+  "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
+  "another-window-updating": "another window is updating",
+};
+
+/** Default backoff after a failed or deferred check: 1, 2, 5, 15 minutes, then the normal interval. */
+const DEFAULT_BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
+const DEFAULT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
 class Updater {
   /**
    * @param {object} o
    * @param {string} o.home         live clone (e.g. ~/.agent-bridge)
    * @param {(s:string)=>void} o.log
-   * @param {()=>boolean} o.isIdle  true when no bridge request is in flight
+   * @param {()=>boolean} o.isIdle  true when no doorbell task is open (host task stacks empty)
    * @param {(vsix:string)=>Promise<void>} o.installVsix
-   * @param {(version:string)=>Promise<void>} o.promptReload
+   * @param {(version:string)=>Promise<void>} o.promptReload   used only when confirmReload is true
+   * @param {(version:string)=>Promise<void>} [o.reload]       reloads the window (defaults to promptReload)
+   * @param {boolean} [o.confirmReload]  true = ask before reloading (setting agentBridge.update.confirmReload)
    * @param {(version:string, from:string)=>void} o.announce
+   * @param {(text:string, subject?:string)=>void} [o.broadcast]  mailbox broadcast for UPDATE FAILED/DEFERRED/APPLIED
    * @param {()=>string[]} [o.workspaces]  workspaces to re-init (default none)
    * @param {Array<[string,string[]]>} [o.build]  build/test steps (default npm run setup; npm test)
+   * @param {number[]} [o.backoffMs]  retry delays after failures (injectable for tests)
+   * @param {number} [o.intervalMs]   normal check interval (default 6 h)
+   * @param {(dir:string, opts:object)=>void} [o.rm]  fs.rmSync stand-in (injectable for tests)
+   * @param {(ms:number)=>Promise<void>} [o.sleep]   timer stand-in (injectable for tests)
+   * @param {number} [o.pollMs]       idle-wait poll interval (default 1 s)
+   * @param {number} [o.deferLimit]   idle-wait iteration cap before deferring (default 3600)
    */
   constructor(o) {
     Object.assign(this, o);
     this.staging = `${o.home}-staging`;
     this.previous = `${o.home}-previous`;
     this.lockFile = path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
+    // The updater's own state (last result), next to the live clone — never in a workspace.
+    this.stateFile = o.stateFile ?? path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`);
     this.busy = false;
     // Build/verify steps run in the staged clone; injectable for tests.
     this.build = o.build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]];
+    this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
+    this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
+    this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
+    this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.pollMs = o.pollMs ?? 1000;
+    this.deferLimit = o.deferLimit ?? 3600;
+    this.reload = o.reload ?? o.promptReload;
+    this.confirmReload = !!o.confirmReload;
+    this.failCount = 0; // consecutive failed/deferred checks
+    this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
+    this.timer = null;
+    this.stopped = false;
+  }
+
+  // --- scheduling (#30 recovery): backoff after failure, normal interval otherwise ---
+
+  /** Delay before the next check, given the result of the last one. Pure; testable. */
+  delayAfter(result) {
+    if (result && RETRY_STATUS.has(result.status)) {
+      const i = Math.min(Math.max(this.failCount - 1, 0), this.backoffMs.length - 1);
+      return this.backoffMs[i];
+    }
+    return this.intervalMs;
+  }
+
+  /** Start the periodic check. First check after firstDelayMs (default 60 s). */
+  start({ firstDelayMs = 60 * 1000 } = {}) {
+    this.stop();
+    this.stopped = false;
+    const tick = async () => {
+      if (this.stopped) return;
+      const r = await this.check();
+      if (this.stopped) return;
+      this.timer = setTimeout(tick, this.delayAfter(r));
+      if (this.timer.unref) this.timer.unref();
+    };
+    this.timer = setTimeout(tick, firstDelayMs);
+    if (this.timer.unref) this.timer.unref();
+    return this;
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+  }
+
+  // --- state file (doctor reads it) ---
+
+  writeState(entry) {
+    try {
+      fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...entry }, null, 2) + "\n");
+    } catch (e) {
+      this.log(`update state write failed: ${e.message}`);
+    }
+  }
+
+  // --- alerts + bookkeeping around one check ---
+
+  recordResult(r) {
+    if (r.status === "updated") {
+      this.failCount = 0;
+      this.alerted.clear();
+      this.writeState({ result: "OK", status: r.status, version: r.to, reason: "" });
+      return;
+    }
+    if (RETRY_STATUS.has(r.status)) {
+      this.failCount++;
+      const version = r.latest ?? r.current ?? "unknown";
+      const reason = r.error ?? STATUS_REASON[r.status] ?? r.status;
+      const kind = r.status === "deferred-busy" ? "deferred" : "failed";
+      const key = `${kind}:${r.status}:${version}`;
+      if (!this.alerted.has(key)) {
+        this.alerted.add(key);
+        const text = kind === "deferred" ? `UPDATE DEFERRED ${version}: ${reason}` : `UPDATE FAILED ${version}: ${reason}`;
+        try { this.broadcast?.(text, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+      }
+      this.writeState({ result: "WARN", status: r.status, version, reason });
+      return;
+    }
+    if (r.status === "up-to-date" || r.status === "no-releases") this.failCount = 0;
   }
 
   async check({ force = false } = {}) {
+    const r = await this._check({ force });
+    this.recordResult(r);
+    return r;
+  }
+
+  async _check({ force = false } = {}) {
     if (this.busy) return { status: "busy" };
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
     const release = acquireLock(this.lockFile);
     if (!release) return { status: "another-window-updating" };
     this.busy = true;
     try {
+      // A half-built staging folder left from a deferred or failed run is removed
+      // (or renamed aside when locked) before anything else; older renamed-aside
+      // copies are swept here too, and never fail the check.
+      this.cleanDir(this.staging);
       // Older installs may have a narrow fetch refspec (tags only), which leaves
       // refs/remotes/origin/main stale or missing. Repair it to the standard one and
       // fetch origin/main explicitly alongside the tags.
@@ -129,11 +254,53 @@ class Updater {
       return await this.apply(latest, current);
     } catch (e) {
       this.log(`update check failed: ${e.message}`);
-      return { status: "error", error: e.message };
+      return { status: "error", error: e.message, current: installedVersion(this.home) };
     } finally {
       this.busy = false;
       release();
     }
+  }
+
+  // --- staging cleanup (#30): retry, then rename aside, sweep older copies ---
+
+  /**
+   * Delete `dir` with fs.rmSync's own retry (maxRetries/retryDelay: Node retries
+   * EBUSY/EMFILE/ENFILE/ENOTEMPTY/EPERM with a linear backoff — corpora/vendor/nodejs/
+   * fs.md fs.rmSync options). If it still fails (a Windows lock), rename the folder
+   * aside to `<dir>-aside-<ISO timestamp>` so the check can continue with a fresh one.
+   * Older aside copies are swept first; a failure to delete them never fails the check.
+   */
+  cleanDir(dir) {
+    const parent = path.dirname(dir);
+    const base = path.basename(dir);
+    // Sweep older renamed-aside copies; never fail because of them.
+    try {
+      for (const f of fs.readdirSync(parent)) {
+        if (f.startsWith(`${base}-aside-`)) {
+          try { this.rm(path.join(parent, f), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* still locked; try next check */ }
+        }
+      }
+    } catch { /* parent unreadable: nothing to sweep */ }
+    if (!fs.existsSync(dir)) return;
+    try {
+      this.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    } catch (e) {
+      const aside = path.join(parent, `${base}-aside-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+      fs.renameSync(dir, aside);
+      this.log(`could not delete ${dir} (${e.code || e.message}); renamed aside to ${aside} (swept on a later check)`);
+    }
+  }
+
+  /** Wait until isIdle(), polling every pollMs; false after `limit` iterations. */
+  waitIdle(limit = this.deferLimit) {
+    return new Promise((resolve) => {
+      const step = () => {
+        if (this.isIdle()) return resolve(true);
+        if (limit-- <= 0) return resolve(false);
+        this.sleep(this.pollMs).then(step);
+      };
+      step();
+    });
   }
 
   async apply(tag, current) {
@@ -157,8 +324,9 @@ class Updater {
       this.log(`refusing to update to ${tag}: its commit is not on origin/main`);
       return { status: "tag-not-on-main", current, latest: tag };
     }
-    // F2: stage a full clone (no --depth) on branch main, not a shallow detached clone.
-    fs.rmSync(this.staging, { recursive: true, force: true });
+    // F2: stage a full clone (no --depth) on branch main, not a shallow
+    // detached clone. _check() already cleaned the staging path (including
+    // renaming a locked folder aside), so clone straight into it.
     this.log(`staging ${tag} (installed ${current})`);
     await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
     await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
@@ -167,27 +335,27 @@ class Updater {
     await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
     const staged = installedVersion(this.staging);
     if (`v${staged}` !== tag) {
-      fs.rmSync(this.staging, { recursive: true, force: true });
+      this.cleanDir(this.staging);
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
     try {
       for (const [cmd, args] of this.build) await run(cmd, args, { cwd: this.staging });
     } catch (e) {
-      fs.rmSync(this.staging, { recursive: true, force: true });
+      this.cleanDir(this.staging);
       this.log(`${tag} failed build/tests in staging; staying on ${current}`);
       return { status: "staging-failed", current, latest: tag, error: e.message };
     }
-    // Never swap mid-request.
-    for (let i = 0; !this.isIdle(); i++) {
-      if (i > 3600) return { status: "deferred-busy", current, latest: tag };
-      await new Promise((r) => setTimeout(r, 1000));
+    // Never swap mid-task: wait until every doorbell host is idle.
+    if (!(await this.waitIdle())) {
+      this.log(`deferring ${tag}: a doorbell task is still open`);
+      return { status: "deferred-busy", current, latest: tag };
     }
     // Keep local untracked state (e.g. vrag data) by carrying over gitignored data dirs.
     for (const keep of ["vrag/data", "vrag/.chroma"]) {
       const src = path.join(this.home, keep);
       if (fs.existsSync(src)) fs.cpSync(src, path.join(this.staging, keep), { recursive: true });
     }
-    fs.rmSync(this.previous, { recursive: true, force: true });
+    this.cleanDir(this.previous);
     fs.renameSync(this.home, this.previous);
     fs.renameSync(this.staging, this.home);
     this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
@@ -199,7 +367,18 @@ class Updater {
     }
     await this.installVsix(path.join(this.home, "extension", "agent-bridge.vsix"));
     this.announce(tag, current);
-    await this.promptReload(tag);
+    // #31 interim: broadcast, then reload without a prompt when idle; wait for an
+    // open task to end first. The prompt stays behind confirmReload.
+    try { this.broadcast?.(`UPDATE APPLIED ${tag}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+    if (this.confirmReload) {
+      await this.promptReload(tag);
+    } else {
+      if (!(await this.waitIdle())) {
+        this.log(`${tag} applied, but a doorbell task is still open; window not reloaded yet (reloads on a later check)`);
+        return { status: "updated", from: current, to: tag, reload: "deferred-busy" };
+      }
+      await this.reload(tag);
+    }
     return { status: "updated", from: current, to: tag };
   }
 
@@ -210,7 +389,7 @@ class Updater {
     try {
       const from = installedVersion(this.home);
       const failed = `${this.home}-rolledback`;
-      fs.rmSync(failed, { recursive: true, force: true });
+      this.cleanDir(failed);
       fs.renameSync(this.home, failed);
       fs.renameSync(this.previous, this.home);
       const to = installedVersion(this.home);
@@ -222,4 +401,13 @@ class Updater {
   }
 }
 
-module.exports = { Updater, parseVersion, compareVersions, latestReleaseTag, installedVersion, acquireLock, defaultHome: () => path.join(os.homedir(), ".agent-bridge") };
+module.exports = {
+  Updater,
+  parseVersion,
+  compareVersions,
+  latestReleaseTag,
+  installedVersion,
+  acquireLock,
+  RETRY_STATUS,
+  defaultHome: () => path.join(os.homedir(), ".agent-bridge"),
+};

@@ -386,6 +386,8 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
 export interface DoctorInput {
   /** Bridge install root, for version checks. */
   repo: string;
+  /** Bridge home (live clone), for the updater's state file. Defaults to repo. */
+  home?: string;
   /** Folders open in this VS Code window. */
   workspaceFolders: string[];
   /** The .code-workspace file path, when a multi-root workspace is open. */
@@ -435,7 +437,54 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkPolicy(ws),
     checkGitIdentity(ws, gitUserName(ws)),
+    checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
+}
+
+// --- updater state (E, #30): the updater's own state file, read from the bridge's data ---
+
+/** The updater's state file path for a bridge home (next to the live clone, never in a workspace). */
+export function updaterStateFile(home: string): string {
+  return path.join(path.dirname(path.resolve(home)), `.${path.basename(path.resolve(home))}-update-state.json`);
+}
+
+export interface UpdaterState {
+  at?: string;
+  result?: string;
+  status?: string;
+  version?: string;
+  reason?: string;
+}
+
+/**
+ * The last self-update result, recorded by the updater under the bridge's own data.
+ * OK when the last check updated cleanly (or no state exists yet); WARN with the
+ * reason and what fixes it when the last check failed or was deferred.
+ */
+export function checkUpdaterState(file: string): CheckResult {
+  let st: UpdaterState | null = null;
+  try {
+    st = JSON.parse(fs.readFileSync(file, "utf8")) as UpdaterState;
+  } catch (e: unknown) {
+    // Absent: no check has written one yet. Present but unreadable: WARN.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      return ok("updater", "no update state recorded yet (no check has run or none wrote state)");
+    }
+    return warn("updater", `unreadable update state in ${path.basename(file)}`, `delete ${file}; the next update check rewrites it`);
+  }
+  if (!st || !st.result || !st.status) {
+    return warn("updater", `unreadable update state in ${path.basename(file)}`, `delete ${file}; the next update check rewrites it`);
+  }
+  const when = st.at ? ` at ${st.at}` : "";
+  if (st.result === "OK") {
+    return ok("updater", `last check: ${st.status}${st.version ? ` to ${st.version}` : ""}${when}`);
+  }
+  const reason = st.reason || st.status;
+  return warn(
+    "updater",
+    `last check: ${st.status}${st.version ? ` on ${st.version}` : ""}${when}: ${reason}`,
+    `the updater retries by itself (1, 2, 5, 15 min backoff, then every 6 h); if it keeps failing, run agent-bridge doctor after fixing: ${reason}`
+  );
 }

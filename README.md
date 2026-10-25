@@ -280,7 +280,30 @@ One command that checks the whole install and says exactly what to fix; exit 1 o
 - **multi-root** — the workspace file lists the folders the bridge expects;
 - **policy** — `policy.json` valid, with the doorbell preamble it would produce;
 - **git-identity** — `git config user.name` equal to the policy `owner` while a handle is set →
-  WARN "agents commit as the owner; use -c user.name=<handle>".
+  WARN "agents commit as the owner; use -c user.name=<handle>";
+- **updater** — the last self-update result, from the updater's own state file next to the
+  live clone: OK when the last check updated cleanly (or no state is recorded yet), WARN with
+  the reason and fix when it failed or was deferred.
+
+### Self-update: recovery and no-prompt reload (v0.6.0)
+
+The updater runs by itself and corrects itself — no human step anywhere in an update:
+
+- **Stale staging folders (#30).** A staging folder that cannot be deleted (Windows `EPERM`/`EBUSY`
+  from a lock) is retried by `fs.rmSync`'s own `maxRetries`/`retryDelay`, then renamed aside to
+  `<staging>-aside-<timestamp>` and the update continues on a fresh staging clone. Aside copies are
+  swept on later checks; a failure to sweep them never fails a check.
+- **Backoff.** A failed or deferred check retries after 1, 2, 5, 15 minutes, then at the normal
+  6-hour interval. A half-built staging folder left by a deferred run is removed on the next check.
+- **Alerts.** On a failure the bridge broadcasts `UPDATE FAILED <version>: <reason>` to the
+  workspace's seats (subject `update`), at most once per failure kind per version; on a deferral
+  `UPDATE DEFERRED <version>: <reason>` once; before a reload `UPDATE APPLIED <version>`. The last
+  result is recorded in the updater's state file under the bridge's own data (never in a workspace),
+  and `doctor` reports it.
+- **No prompt when idle (#31 interim).** When the swap succeeds and every doorbell host's task
+  stack is empty, the window reloads without asking. When a task is open, the reload waits for it
+  to end. Set `agentBridge.update.confirmReload` (default `false`) to keep the old
+  ask-first behaviour.
 
 ## Use
 
