@@ -203,7 +203,8 @@ describe("agent-bridge doctor CLI", () => {
     fs.cpSync(path.join(realRepo, "server", "package.json"), path.join(repo, "server", "package.json"));
     fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
     fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
-    fs.writeFileSync(path.join(repo, "server", "package.json"), JSON.stringify({ version: "0.6.0" }));
+    // Keep "type": "module" from the copied file; only the version is changed.
+    fs.writeFileSync(path.join(repo, "server", "package.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(realRepo, "server", "package.json"), "utf8")), version: "0.6.0" }));
     fs.writeFileSync(path.join(repo, "extension", "package.json"), JSON.stringify({ version: "0.0.1" }));
     const env = { ...process.env, AGENT_BRIDGE_REPO: repo };
     let code = 0;
