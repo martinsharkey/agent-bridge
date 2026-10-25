@@ -53,8 +53,10 @@ function setup() {
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
+  const commands: Record<string, () => any> = {};
+  const infos: string[] = [];
   const fakeVscode = {
-    window: { createOutputChannel: () => ({ appendLine: () => {} }), showInformationMessage: () => {} },
+    window: { createOutputChannel: () => ({ appendLine: () => {} }), showInformationMessage: (m: string) => { infos.push(m); } },
     workspace: { workspaceFolders: [{ uri: { fsPath: ws } }] },
     extensions: {
       getExtension: (id: string) =>
@@ -62,9 +64,9 @@ function setup() {
       all: [],
     },
     env: { appName: "IBM Bob - Insiders" },
-    commands: { registerCommand: () => ({ dispose() {} }) },
+    commands: { registerCommand: (id: string, fn: () => any) => { commands[id] = fn; return { dispose() {} }; } },
   };
-  return { ws, zoo, fakeVscode };
+  return { ws, zoo, fakeVscode, commands, infos };
 }
 
 describe("agent-bridge extension (fake Zoo)", () => {
@@ -287,6 +289,25 @@ describe("agent-bridge extension (fake Zoo)", () => {
       assert.strictEqual(replies[0].body, "Zoo Code finished task task-1 while the bridge was restarting; result is in the Zoo Code panel.");
       assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
     } finally { ext2.deactivate(); }
+  });
+
+  it("isIdle is false while the host task stack is open, even with no bridge request (E2)", { timeout: 20000 }, async () => {
+    const s1 = await start();
+    try {
+      // The owner started a Zoo task himself: the host stack is open, no
+      // bridge request in flight. The doorbell must not be idle.
+      s1.zoo.stack = ["task-owner"];
+      await until(() => s1.infos.some((m: string) => /working: zoo/.test(m)) || s1.commands["agentBridge.status"]);
+      s1.commands["agentBridge.status"]();
+      await until(() => s1.infos.some((m: string) => /working: zoo/.test(m)));
+      assert.ok(s1.infos.some((m: string) => /working: zoo/.test(m)), `status must report zoo busy while the host stack is open, got ${JSON.stringify(s1.infos)}`);
+      // The stack empties: the doorbell is idle again (updater may reload).
+      s1.infos.length = 0;
+      s1.zoo.stack = [];
+      await sleep(1200);
+      s1.commands["agentBridge.status"]();
+      await until(() => s1.infos.some((m: string) => /all doorbells idle/.test(m)));
+    } finally { s1.ext.deactivate(); }
   });
 
   it("deletes a stale inflight file when starting the Zoo task fails, and tells the requester", { timeout: 20000 }, async () => {

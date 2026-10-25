@@ -544,7 +544,11 @@ async function activate(context) {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
       },
-      isIdle: () => !current,
+      // E2: idle only when no bridge request is in flight AND the host's own
+      // task stack is empty — a task the owner started himself in the panel is
+      // not a bridge request but must never be interrupted by an auto-reload.
+      // On any error reading the stack (stackEmpty() returns false), not idle.
+      isIdle: () => !current && stackEmpty(),
     };
   }
 
