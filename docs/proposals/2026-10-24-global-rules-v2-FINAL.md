@@ -51,3 +51,10 @@ each verified at `deaf6a4a...a168`.
 - **Approved as a global rule by Martin to opstrading** (question tool): "Approve and install".
 - **New text:** rules/owner-rules.md, 73 lines, sha256 `2d31684ae18c26c58f85876d84ef5ac92eddaee0ca9a1b10663ad70b5acf5188`. It supersedes deaf6a4a.
 - **Enforcement:** each workspace adds a scan test that fails on customer tokens in tracked files. The tokens are read at run time from the git-ignored project folders, never written into code.
+
+## v2.2, 2026-10-25: small local models allowed (§4, §7)
+
+- **Ruling, first-hand to bob-briefcase:** *"The rules shouldn't say no local LLMs. It is just rag first research second and recap third. If an embedding model helps an agent retrieve content quicker and it's small then that's ok. If it has a small footprint"*.
+- **Approved by Martin to opstrading** (question tool): "Approve and install".
+- **The change:** §7 "No Docker, no local LLMs" now reads "No Docker". §4 gains a line allowing a small local model, such as an embedding model, where it makes retrieval faster or better and has a small footprint.
+- **New text:** rules/owner-rules.md, 74 lines, sha256 `0f41f7ca9fb91cb27ba1b5a91929b8600c08439b3fc954918478062a7648261a`. It supersedes 2d31684a.

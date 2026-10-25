@@ -28,6 +28,7 @@ The sections follow IBM's agent development lifecycle (ADLC): plan, build, test 
 3. Memory is a last resort and never evidence. Label it RECALL_UNVERIFIED.
 - A claim that something doesn't exist or isn't documented needs a search anyone can re-run, over the whole source.
 - If the workspace's RAG cannot search by meaning, record that as an open gap in its catalogue.
+- A small local model, such as an embedding model, may be used where it makes retrieval faster or better and has a small footprint.
 
 ## 5. Build: bring missing sources in, so everyone can find them
 - When a source is missing, say so, then fetch it from the official source into the workspace. Never send a worker outside the workspace to read it.
@@ -51,7 +52,7 @@ The sections follow IBM's agent development lifecycle (ADLC): plan, build, test 
   - nobody merges or commits to main except where the policy allows it, and through the workspace's review gate;
   - stage by explicit path.
 - Never bypass a check (`--no-verify`, `--force`, `git add -A`). When a check fails, fix the cause.
-- Measure before changing an agent's or tool's settings, and log each change so it can be reverted. Never expose secrets or .env contents. No Docker, no local LLMs.
+- Measure before changing an agent's or tool's settings, and log each change so it can be reverted. Never expose secrets or .env contents. No Docker.
 
 ## 8. Operate: check real state, and keep the record
 - A worker's or tool's report is a claim. Check its real state at the source (the task record, the log, whether the approval prompt is really there) before telling the owner.
