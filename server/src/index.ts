@@ -54,6 +54,7 @@ import {
   ask,
   replyTo,
   transcript,
+  cancelRequest,
   discoverWorkspace,
   readAgentName,
   writeAgentName,
@@ -335,6 +336,32 @@ server.registerTool(
     try {
       const identity = requireSeat();
       return ok(replyTo(workspace, identity, messageId, body));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// F4 (issue #25): cancel an in-flight or queued request. Only the request's
+// issuer or the human seat ("human", the CLI without AGENT_BRIDGE_NAME) may
+// cancel; every attempt is audited. A cancelled request is never picked up as
+// new work again, and the issuer receives exactly one CANCELLED reply.
+server.registerTool(
+  "cancel",
+  {
+    description:
+      "Cancel a request you issued (messageId from send/ask). The recipient stops and you receive one 'CANCELLED' reply. " +
+      "Only the request's issuer (or the human seat, for a person at the CLI) may cancel; anything else is refused and audited. " +
+      "Cancelling twice is safe: the second call reports cancelled: false and sends no second reply.",
+    inputSchema: {
+      messageId: z.string().describe("Id of the request message to cancel"),
+      reason: z.string().optional().describe("Why (goes into the CANCELLED reply; default 'cancelled by requester')"),
+    },
+  },
+  async ({ messageId, reason }) => {
+    try {
+      const identity = requireSeat();
+      return ok(cancelRequest(workspace, identity, messageId, reason));
     } catch (e) {
       return fail(e);
     }

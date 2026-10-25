@@ -36,6 +36,7 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "wait_for_messages",
   "ask",
   "reply",
+  "cancel",
   "list_agents",
   "transcript",
 ];

@@ -9,3 +9,4 @@ vrag/__pycache__/
 extension/policy.mjs
 extension/hosts.mjs
 extension/registry.json
+tmp/

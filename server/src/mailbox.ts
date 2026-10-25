@@ -28,6 +28,11 @@ export interface Message {
   subject?: string;
   body: string;
   replyTo?: string;
+  /** F4: true once the request was cancelled; never delivered as new work again. */
+  cancelled?: boolean;
+  cancelledBy?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
   /** F20: the sender's estate-unique handle, when policy.json gives it one. */
   fromHandle?: string;
   /** True on a refusal bounced back to the sender by policy (F7a); never a task. */
@@ -502,8 +507,9 @@ function saveAcked(ws: string, agent: string, acked: Set<string>): void {
 export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filter?: (m: Message) => boolean } = {}): Message[] {
   assertName(agent);
   const acked = loadAcked(ws, agent);
+  // F4: a cancelled request is never new work, whatever the filter says.
   const unread = allMessages(ws).filter(
-    (m) => (m.to === agent || m.to === "*") && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
+    (m) => !m.cancelled && (m.to === agent || m.to === "*") && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
   );
   if (opts.ack && unread.length > 0) {
     for (const m of unread) acked.add(m.id);
@@ -574,6 +580,71 @@ export function replyTo(ws: string, from: string, messageId: string, body: strin
   const original = allMessages(ws).find((m) => m.id === messageId);
   if (!original) throw new Error(`no message with id ${messageId}`);
   return sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
+}
+
+// --- F4: cancel an in-flight or queued request (issue #25) ------------------
+//
+// Only the request's issuer or the human seat may cancel. "human" is the seat
+// the CLI takes when a person runs it with no AGENT_BRIDGE_NAME: the owner at
+// the keyboard outranks every agent. A cancelled request is never again
+// delivered as new work, and the issuer gets exactly one CANCELLED reply,
+// linked to the request so a waiting `ask` resolves with it. Every attempt —
+// accepted or refused — is appended to the hash-chained audit trail.
+
+/** The seat a human takes when acting through the CLI. */
+export const HUMAN_SEAT = "human";
+
+export function isHumanSeat(name: string): boolean {
+  return name === HUMAN_SEAT;
+}
+
+export interface CancelResult {
+  cancelled: boolean;
+  message: Message;
+  /** The CANCELLED reply sent to the issuer, when this call cancelled. */
+  reply?: Message;
+  /** True when the request was already cancelled (no second reply is sent). */
+  already?: boolean;
+}
+
+function messageFile(ws: string, id: string): string | undefined {
+  return fs
+    .readdirSync(messagesDir(ws))
+    .find((f) => f.endsWith(".json") && f.slice(0, -".json".length).endsWith(`-${id}`));
+}
+
+export function cancelRequest(ws: string, by: string, messageId: string, reason = "cancelled by requester"): CancelResult {
+  assertName(by, "canceller");
+  ensureDirs(ws);
+  const msg = allMessages(ws).find((m) => m.id === messageId);
+  if (!msg) throw new Error(`no message with id ${messageId}`);
+  if (msg.cancelled) {
+    appendAudit(ws, { event: "message-cancel-duplicate", seat: by, pid: process.pid, messageId });
+    return { cancelled: false, already: true, message: msg };
+  }
+  if (by !== msg.from && !isHumanSeat(by)) {
+    appendAudit(ws, { event: "message-cancel-refused", seat: by, pid: process.pid, messageId, issuer: msg.from });
+    throw new Error(`only the request's issuer (${msg.from}) or the human seat can cancel message ${messageId}`);
+  }
+  const file = messageFile(ws, messageId);
+  if (!file) throw new Error(`no message with id ${messageId}`);
+  const now = new Date().toISOString();
+  const cancelled: Message = { ...msg, cancelled: true, cancelledBy: by, cancelledAt: now, cancelReason: reason };
+  writeAtomic(path.join(messagesDir(ws), file), JSON.stringify(cancelled));
+  // Exactly one reply to the issuer, linked so a waiting ask() resolves with it.
+  // From the request's addressee (so ask's from-filter matches), or the bridge
+  // itself for a broadcast, which has no addressee.
+  const reply = publish(ws, {
+    id: crypto.randomUUID(),
+    ts: now,
+    from: msg.to === "*" ? "agent-bridge" : msg.to,
+    to: msg.from,
+    subject: "cancelled",
+    replyTo: msg.id,
+    body: `CANCELLED: ${reason}`,
+  });
+  appendAudit(ws, { event: "message-cancelled", seat: by, pid: process.pid, messageId, reason, replyId: reply.id });
+  return { cancelled: true, message: cancelled, reply };
 }
 
 export function transcript(ws: string, limit: number): Message[] {
