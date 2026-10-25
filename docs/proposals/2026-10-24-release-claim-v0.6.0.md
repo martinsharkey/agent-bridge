@@ -23,6 +23,7 @@ in your own proposals file if you need one of them sooner.
 
 | Commit | Platform | Node | Result | Run by |
 |---|---|---|---|---|
+| ac70b47 | macOS (Darwin 23.6.0) | v24.21.0 | `npm run setup` ok; `npm test`: tests 113, pass 113, fail 0 (exits by itself); hard-coding sweep clean | bob-briefcase, 2026-10-25 |
 
 **Next:** Phase 1 (#5 F4, #6 F5, #7 F6, #26 F18-auto) will be claimed separately as v0.7.0 once
 v0.6.0 ships.
