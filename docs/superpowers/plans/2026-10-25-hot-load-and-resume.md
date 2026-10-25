@@ -39,6 +39,7 @@
 **Files:**
 - Create: `server/src/chain.ts` (move `withLock` and the hash/append/verify logic out of `mailbox.ts`; `appendAudit`/`verifyAudit` keep their signatures and call it)
 - Create: `server/src/journal.ts`
+- Modify: `server/src/doctor.ts` — a `journal` check: chain ok per seat, torn last line, and journal write failures (from the audit trail) as WARN
 - Test: `test/journal.test.ts`
 
 **Interfaces:**
@@ -60,7 +61,7 @@
   - The audit suite still passes after the extraction.
   - `appendJournal` then `verifyJournal` returns `ok: true`.
   - Two child processes each append 200 entries concurrently, and then there are 400 entries with the chain ok.
-  - Writing a torn last line gives `readChained().torn === true`, with earlier entries returned.
+  - Writing a torn last line gives `readChained().torn === true`, with earlier entries returned, and doctor's `journal` check WARNs.
   - `redact` masks the planted key and token.
   - Text longer than 4,096 characters is truncated, with `data.truncated: true`.
 - [ ] **Step 2:** Run `node --import tsx --test test/journal.test.ts test/agent-bridge.test.ts`. Expected: FAIL (module missing).
