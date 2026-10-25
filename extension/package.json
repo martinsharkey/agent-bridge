@@ -30,7 +30,17 @@
         "command": "agentBridge.rollback",
         "title": "Agent Bridge: Roll back to previous version"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Agent Bridge",
+      "properties": {
+        "agentBridge.update.confirmReload": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ask before reloading the window after a self-update. When false (default), the bridge reloads by itself once every doorbell host is idle."
+        }
+      }
+    }
   },
   "repository": {
     "type": "git",

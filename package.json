@@ -4,6 +4,7 @@
   "private": true,
   "description": "Workspace-scoped, two-way agent bridge for Claude Code and Zoo Code (MCP mailbox + VS Code doorbell extension)",
   "type": "module",
+  "engines": { "node": ">=20.12" },
   "bin": {
     "agent-bridge": "cli/agent-bridge.mjs"
   },

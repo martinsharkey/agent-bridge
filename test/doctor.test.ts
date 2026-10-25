@@ -16,6 +16,8 @@ import {
   checkMultiRoot,
   checkPolicy,
   checkGitIdentity,
+  checkUpdaterState,
+  updaterStateFile,
   runDoctor,
 } from "../server/src/doctor.js";
 import { toolsList } from "../server/src/hosts.js";
@@ -145,6 +147,30 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     assert.match(bad.fix, /policy\.json/);
   });
 
+  it("updater state: OK when updated or absent; WARN with reason and fix on a failure", () => {
+    const dir = tmp("ab-doc-upd-");
+    const state = path.join(dir, ".agent-bridge-update-state.json");
+    // Absent state: not a failure (no check has written one yet).
+    assert.strictEqual(checkUpdaterState(state).status, "OK");
+    // A clean update.
+    fs.writeFileSync(state, JSON.stringify({ at: "2026-10-25T10:00:00Z", result: "OK", status: "updated", version: "v0.6.0", reason: "" }));
+    const okRun = checkUpdaterState(state);
+    assert.strictEqual(okRun.status, "OK");
+    assert.match(okRun.detail, /updated to v0\.6\.0/);
+    // A failure: WARN with the reason and a fix that says it retries by itself.
+    fs.writeFileSync(state, JSON.stringify({ at: "2026-10-25T10:05:00Z", result: "WARN", status: "staging-failed", version: "v0.6.1", reason: "npm test failed in staging" }));
+    const warnRun = checkUpdaterState(state);
+    assert.strictEqual(warnRun.status, "WARN");
+    assert.match(warnRun.detail, /staging-failed/);
+    assert.match(warnRun.detail, /npm test failed in staging/);
+    assert.match(warnRun.fix, /retries by itself/);
+    // An unreadable state file.
+    fs.writeFileSync(state, "{ nope");
+    const bad = checkUpdaterState(state);
+    assert.strictEqual(bad.status, "WARN");
+    assert.match(bad.fix, /delete/);
+  });
+
   it("git identity: owner committing under a handle set WARNs", () => {
     const ws = tmp("ab-doc-git-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
@@ -171,6 +197,10 @@ describe("agent-bridge doctor CLI", () => {
     const repo = tmp("ab-doc-cli-repo-");
     const realRepo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     fs.cpSync(path.join(realRepo, "server", "build"), path.join(repo, "server", "build"), { recursive: true });
+    // server/package.json declares "type": "module"; without it Node 20 loads the
+    // copied server/build/doctor.js as CommonJS and the CLI dies on its first
+    // import statement (observed on the owner's Windows PC, Node v20.15.0).
+    fs.cpSync(path.join(realRepo, "server", "package.json"), path.join(repo, "server", "package.json"));
     fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
     fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
     fs.writeFileSync(path.join(repo, "server", "package.json"), JSON.stringify({ version: "0.6.0" }));

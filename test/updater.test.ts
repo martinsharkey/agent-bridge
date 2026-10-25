@@ -1,4 +1,4 @@
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -184,5 +184,178 @@ describe("updater against a real git origin", () => {
     const r = await f.mk(ok).check();
     assert.strictEqual(r.status, "updated");
     assert.strictEqual(git(f.home, "config", "--get", "remote.origin.fetch").trim(), "+refs/heads/*:refs/remotes/origin/*");
+  });
+});
+
+// --- E (v0.6.0): recovery, rename-aside, alerts, no-prompt reload -------------
+
+describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
+  it("a locked staging folder (rmSync throws EPERM) still updates via rename-aside, and older aside copies are swept", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    // An older renamed-aside copy, and a locked staging folder left by a failed run.
+    fs.mkdirSync(f.home + "-staging", { recursive: true });
+    fs.writeFileSync(path.join(f.home + "-staging", "half-built.txt"), "x");
+    const asideOld = f.home + "-staging-aside-2026-01-01T00-00-00-000Z";
+    fs.mkdirSync(asideOld, { recursive: true });
+    const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    let calls = 0;
+    const rm = (dir: string, opts: object) => {
+      // The locked staging folder can never be deleted; aside copies can.
+      if (String(dir) === f.home + "-staging" && !/aside-/.test(String(dir))) { calls++; throw eperm; }
+      fs.rmSync(dir, opts);
+    };
+    const events: string[] = [];
+    const broadcasts: string[] = [];
+    const u = new Updater({
+      home: f.home,
+      build: ok,
+      log: () => {},
+      isIdle: () => true,
+      rm,
+      installVsix: async (v: string) => { events.push(`install ${fs.readFileSync(v, "utf8")}`); },
+      promptReload: async (v: string) => { events.push(`prompt ${v}`); },
+      reload: async (v: string) => { events.push(`reload ${v}`); },
+      announce: () => {},
+      broadcast: (text: string, subject: string) => { broadcasts.push(`${subject}: ${text}`); },
+    } as any);
+    const r = await u.check();
+    assert.strictEqual(r.status, "updated", JSON.stringify(r));
+    assert.ok(calls > 0, "the injected rmSync threw EPERM and was exercised");
+    // The update completed with no intervention, on a fresh staging clone.
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0");
+    assert.ok(fs.existsSync(f.home + "-previous"), "previous kept for rollback");
+    // An aside copy exists for the locked folder (renamed aside at least once).
+    const asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
+    assert.ok(asides.length >= 1, `expected a renamed-aside folder, got ${asides.join(", ")}`);
+    // The older aside copy was swept.
+    assert.ok(!fs.existsSync(asideOld), "older aside copy removed on the check");
+    // UPDATE APPLIED was broadcast, and the window reloaded without a prompt.
+    assert.ok(broadcasts.some((b) => /update: UPDATE APPLIED v0\.2\.0/.test(b)), JSON.stringify(broadcasts));
+    assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
+    assert.ok(!events.some((e) => e.startsWith("prompt")), "no prompt when idle");
+  });
+
+  it("retries follow the injected backoff, then the normal interval", async () => {
+    const f = fixture();
+    const backoffMs = [10, 20, 40];
+    const u = new Updater({
+      home: f.home, build: ok, log: () => {}, isIdle: () => true,
+      installVsix: async () => {}, promptReload: async () => {}, announce: () => {},
+      backoffMs, intervalMs: 600000,
+    } as any);
+    // Failure states driven through recordResult, the same path check() uses.
+    u.recordResult({ status: "staging-failed", latest: "v9.9.9" });
+    assert.strictEqual(u.delayAfter({ status: "staging-failed" }), 10, "first failure -> first backoff delay");
+    u.recordResult({ status: "staging-failed", latest: "v9.9.9" });
+    assert.strictEqual(u.delayAfter({ status: "staging-failed" }), 20, "second failure -> second backoff delay");
+    u.recordResult({ status: "staging-failed", latest: "v9.9.9" });
+    assert.strictEqual(u.delayAfter({ status: "staging-failed" }), 40, "third failure -> third backoff delay");
+    u.recordResult({ status: "staging-failed", latest: "v9.9.9" });
+    assert.strictEqual(u.delayAfter({ status: "staging-failed" }), 40, "backoff capped at the last delay");
+    assert.strictEqual(u.delayAfter({ status: "up-to-date" }), 600000, "success -> normal interval");
+    u.recordResult({ status: "up-to-date" });
+    u.recordResult({ status: "staging-failed", latest: "v9.9.9" });
+    assert.strictEqual(u.delayAfter({ status: "staging-failed" }), 10, "a success resets the backoff");
+  });
+
+  it("broadcasts UPDATE FAILED once per failure kind per version, and records state the doctor reads", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    const broadcasts: string[] = [];
+    const stateFile = path.join(path.dirname(f.home), ".upd-state-test.json");
+    const u = new Updater({
+      home: f.home, build: failing, log: () => {}, isIdle: () => true,
+      stateFile,
+      installVsix: async () => {}, promptReload: async () => {}, announce: () => {},
+      broadcast: (text: string, subject: string) => { broadcasts.push(`${subject}: ${text}`); },
+    } as any);
+    const r1 = await u.check();
+    assert.strictEqual(r1.status, "staging-failed");
+    await u.check();
+    await u.check();
+    const failed = broadcasts.filter((b) => b.includes("UPDATE FAILED"));
+    assert.strictEqual(failed.length, 1, `one UPDATE FAILED broadcast, got ${JSON.stringify(broadcasts)}`);
+    assert.match(failed[0], /v0\.2\.0/);
+    // A different failure kind for the same version alerts again, once each.
+    u.alerted.clear();
+    u.recordResult({ status: "deferred-busy", latest: "v0.2.0" });
+    u.recordResult({ status: "deferred-busy", latest: "v0.2.0" });
+    const deferred = broadcasts.filter((b) => b.includes("UPDATE DEFERRED"));
+    assert.strictEqual(deferred.length, 1, `one UPDATE DEFERRED broadcast, got ${JSON.stringify(broadcasts)}`);
+    // The state file records the last failure and the doctor check reads it.
+    const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.strictEqual(st.result, "WARN");
+    assert.strictEqual(st.status, "deferred-busy");
+    assert.ok(st.reason.length > 0);
+    const doctorMod = await import(pathToFileURL(path.join(root, "server", "build", "doctor.js")).href);
+    const check = doctorMod.checkUpdaterState(stateFile);
+    assert.strictEqual(check.status, "WARN");
+    assert.match(check.detail, /deferred-busy/);
+  });
+
+  it("a half-built staging folder left from a deferred run is removed on the next check", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    fs.mkdirSync(f.home + "-staging", { recursive: true });
+    fs.writeFileSync(path.join(f.home + "-staging", "half-built.txt"), "x");
+    const r = await f.mk(ok).check();
+    assert.strictEqual(r.status, "updated");
+    assert.ok(!fs.existsSync(f.home + "-staging"), "half-built staging removed");
+  });
+
+  it("a busy host defers, then reloads after the task completes (no prompt)", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    let idle = false;
+    const events: string[] = [];
+    const broadcasts: string[] = [];
+    const u = new Updater({
+      home: f.home, build: ok, log: () => {},
+      isIdle: () => idle,
+      pollMs: 5, deferLimit: 50,
+      installVsix: async (v: string) => { events.push(`install ${fs.readFileSync(v, "utf8")}`); },
+      promptReload: async (v: string) => { events.push(`prompt ${v}`); },
+      reload: async (v: string) => { events.push(`reload ${v}`); },
+      announce: () => {},
+      broadcast: (text: string, subject: string) => { broadcasts.push(`${subject}: ${text}`); },
+    } as any);
+    // The task ends shortly after the swap: first waitIdle (before swap) is busy
+    // -> defer; the deferred broadcast fires once.
+    setTimeout(() => { idle = true; }, 30);
+    const r = await u.check();
+    // Either deferred (task still open at the pre-swap wait) or updated with a
+    // reload after the task completed; both must end with no prompt.
+    assert.ok(r.status === "updated" || r.status === "deferred-busy", JSON.stringify(r));
+    if (r.status === "deferred-busy") {
+      assert.ok(broadcasts.some((b) => /UPDATE DEFERRED v0\.2\.0/.test(b)), JSON.stringify(broadcasts));
+      // The next check, after the task completed, swaps in and reloads.
+      const r2 = await u.check();
+      assert.strictEqual(r2.status, "updated");
+      assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
+    } else {
+      assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
+    }
+    assert.ok(!events.some((e) => e.startsWith("prompt")), "no prompt");
+    assert.ok(broadcasts.some((b) => /UPDATE APPLIED v0\.2\.0/.test(b)), JSON.stringify(broadcasts));
+  });
+
+  it("with confirmReload true the prompt is used instead of a silent reload", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    const events: string[] = [];
+    const u = new Updater({
+      home: f.home, build: ok, log: () => {}, isIdle: () => true,
+      confirmReload: true,
+      installVsix: async (v: string) => { events.push(`install ${fs.readFileSync(v, "utf8")}`); },
+      promptReload: async (v: string) => { events.push(`prompt ${v}`); },
+      reload: async (v: string) => { events.push(`reload ${v}`); },
+      announce: () => {},
+      broadcast: () => {},
+    } as any);
+    const r = await u.check();
+    assert.strictEqual(r.status, "updated");
+    assert.ok(events.some((e) => e === "prompt v0.2.0"), JSON.stringify(events));
+    assert.ok(!events.some((e) => e.startsWith("reload ")), "no silent reload when confirmReload is set");
   });
 });

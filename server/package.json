@@ -3,6 +3,7 @@
   "version": "0.6.0",
   "description": "Workspace-scoped agent mailbox exposed as an MCP stdio server",
   "type": "module",
+  "engines": { "node": ">=20.12" },
   "main": "build/index.js",
   "scripts": { "build": "tsc" },
   "dependencies": { "@modelcontextprotocol/sdk": "^1.32.1", "zod": "^3.25.76" },

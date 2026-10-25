@@ -327,6 +327,7 @@ else if (cmd === "watch") {
   const installedVsix = doctor.findInstalledVsix();
   const report = doctor.runDoctor(ws, {
     repo: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
+    home: process.env.AGENT_BRIDGE_HOME || HOME_DIR,
     workspaceFolders: [ws],
     installedVsix,
     env: process.env,
