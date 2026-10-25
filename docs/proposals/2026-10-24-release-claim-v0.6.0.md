@@ -19,8 +19,10 @@ in your own proposals file if you need one of them sooner.
 | #30 | Updater stuck on Windows: EPERM on staging, no retry, no alert (live defect, added 2026-10-25) |
 | #31 (interim) | Update applies without a prompt when idle; deferred until the task ends |
 
-**Release rule (F1):** v0.6.0 is tagged only from a commit that is green on the macOS and Windows CI
-matrix.
+**Release rule (F1), as amended by the owner's ruling of 2026-10-25** ("I don't have a paid account and wont be getting one", to opstrading): v0.6.0 is tagged only from a commit whose `npm run setup && npm test` has passed on macOS (bob-briefcase) and on Windows (opstrading), recorded here.
+
+| Commit | Platform | Node | Result | Run by |
+|---|---|---|---|---|
 
 **Next:** Phase 1 (#5 F4, #6 F5, #7 F6, #26 F18-auto) will be claimed separately as v0.7.0 once
 v0.6.0 ships.

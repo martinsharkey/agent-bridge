@@ -341,6 +341,9 @@ git tag vX.Y.Z && git push origin main --tags
 
 ## Releases
 
-A release tag (`vX.Y.Z`) is cut only from a commit whose CI run is green. CI
-(`.github/workflows/ci.yml`) runs `npm run setup` and `npm test` on macOS and
-Windows, on Node 22 and 24, for every push, pull request, and `v*` tag.
+Every client updates itself from release tags, so a tag (`vX.Y.Z`) is cut only from a commit
+whose `npm run setup && npm test` has passed on **both macOS and Windows**, run by a seat on each
+platform against that exact commit. Each run's summary line (commit, platform, Node version,
+tests/pass/fail) is recorded in the release claim under `docs/proposals/` before tagging.
+There is no hosted CI: the owner's ruling of 2026-10-25 is "I don't have a paid account and wont
+be getting one", and GitHub Actions does not run jobs for this private repo without one.
