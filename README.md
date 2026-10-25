@@ -26,7 +26,7 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 |---|---|
 | `server/` | MCP stdio server: `send`, `ask` (send and wait for the reply), `reply`, `wait_for_messages`, `read_inbox`, `list_agents`, `transcript`, `whoami`, `discover`. Each process takes a **seat** discovered from the MCP handshake (see [Seats](#seats)). |
 | `extension/` | VS Code extension. Starts with each window (`onStartupFinished`), only in workspaces set up with `agent-bridge init`. Broadcasts **BRIDGE UP**, then for each message to `zoo` starts a Zoo task through Zoo's own extension API and writes Zoo's result back as the reply. Never interrupts an open Zoo task. Forwards Zoo's follow-up questions, and tells the sender if Zoo waits more than 20 s on an approval click. |
-| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `send`, `inbox`, `watch`, `wake`, `agents`, `transcript`, `session-start`, `init`. Needs `AGENT_BRIDGE_NAME`; it never guesses a seat. |
+| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `send`, `cancel`, `inbox`, `watch`, `wake`, `agents`, `transcript`, `session-start`, `init`, `audit`, `doctor`. Needs `AGENT_BRIDGE_NAME` (except `init`, `cancel` and `doctor`); it never guesses a seat. |
 | `templates/zoo/listen.md` | Fallback Zoo `/listen` command if the extension is not installed. |
 
 ### Both directions
@@ -247,6 +247,16 @@ refused):
 node $B init /path/to/ws --workspace-name agenticsquadtemplate --handle claude=bob-briefcase --handle zoo=bob-briefcase/zoo
 ```
 
+### Cancelling a request (F4)
+
+A sender that no longer wants a reply — the question was answered another way, the task changed — cancels it:
+
+```bash
+node ~/.agent-bridge/cli/agent-bridge.mjs cancel <messageId> [reason]
+```
+
+Cancellation is issuer-only: a seat can cancel its own request, never another seat's. With `AGENT_BRIDGE_NAME` unset the CLI acts as the human seat, so the person at the terminal can cancel any request. A request still queued is dropped and never picked up. A request already running in a doorbell host (Zoo, Roo) is cancelled through the host's own API only when the host's current task is that request's task; otherwise nothing is cancelled and the sender gets `CANCEL NOT APPLIED`, so a cancel can never stop the owner's own task. The sender gets exactly one `CANCELLED` reply, so a waiting `ask` returns instead of running to its timeout, and a reload never re-runs a cancelled request. Cancelling while the host has handed work to a subtask is not covered by the tests yet.
+
 ### Handles (F20)
 
 Every message stored carries `fromHandle` when policy gives the sender one; `whoami` reports the
@@ -324,7 +334,7 @@ previous version** swaps `~/.agent-bridge-previous` back in.
 ### Releasing
 
 ```bash
-# bump "version" in package.json (and extension/package.json) to X.Y.Z, commit, then:
+# bump "version" in package.json, server/package.json and extension/package.json to X.Y.Z, commit, then:
 npm run setup && npm test
 git tag vX.Y.Z && git push origin main --tags
 ```

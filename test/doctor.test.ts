@@ -54,6 +54,18 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     assert.match(noVsix.fix, /install-extension/);
   });
 
+  it("repo versions: root, server and extension package.json in this repo agree (release gate)", () => {
+    // Reuses the doctor's own checkVersions against the real repo root, so a
+    // version bump that misses one of the three package.json files fails here.
+    const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const read = (f: string) => (JSON.parse(fs.readFileSync(path.join(repo, f), "utf8")) as { version?: string }).version;
+    const rootVersion = read("package.json");
+    assert.ok(rootVersion, "root package.json has a version");
+    // installedVsix is set to the root version so only a three-way disagreement can FAIL.
+    const r = checkVersions({ repo, installedVsix: rootVersion });
+    assert.notStrictEqual(r.status, "FAIL", `version drift: ${r.detail} — ${r.fix ?? ""}`);
+  });
+
   it("MCP configs: every config naming agent-bridge resolves, including ${workspaceFolder}; missing command path is a FAIL", () => {
     const ws = tmp("ab-doc-mcp-");
     const serverPath = path.join(ws, "server", "build", "index.js");
@@ -152,20 +164,32 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
 
 describe("agent-bridge doctor CLI", () => {
   it("prints OK/WARN/FAIL lines, exits 1 on any FAIL, and --json returns structured results", () => {
-    const ws = tmp("ab-doc-cli-"); // no policy file, no MCP config: several checks FAIL
+    const ws = tmp("ab-doc-cli-"); // no policy file, no MCP config: several checks WARN
+    // A guaranteed FAIL that does not depend on this repo's own versions:
+    // AGENT_BRIDGE_REPO points at a temp repo (with the built server copied in)
+    // whose parts disagree.
+    const repo = tmp("ab-doc-cli-repo-");
+    const realRepo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    fs.cpSync(path.join(realRepo, "server", "build"), path.join(repo, "server", "build"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
+    fs.writeFileSync(path.join(repo, "server", "package.json"), JSON.stringify({ version: "0.6.0" }));
+    fs.writeFileSync(path.join(repo, "extension", "package.json"), JSON.stringify({ version: "0.0.1" }));
+    const env = { ...process.env, AGENT_BRIDGE_REPO: repo };
     let code = 0;
     let out = "";
     try {
-      out = execFileSync(process.execPath, [cli, "--workspace", ws, "doctor"], { encoding: "utf8" });
+      out = execFileSync(process.execPath, [cli, "--workspace", ws, "doctor"], { encoding: "utf8", env });
     } catch (e: any) {
       code = e.status;
       out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
     }
     assert.match(out, /OK|WARN|FAIL/);
+    assert.match(out, /FAIL/, "the fixture's version disagreement is reported");
     assert.strictEqual(code, 1, "any FAIL exits 1");
     let jsonText = "";
     try {
-      jsonText = execFileSync(process.execPath, [cli, "--workspace", ws, "doctor", "--json"], { encoding: "utf8" });
+      jsonText = execFileSync(process.execPath, [cli, "--workspace", ws, "doctor", "--json"], { encoding: "utf8", env });
     } catch (e: any) {
       jsonText = e.stdout ?? "";
     }
