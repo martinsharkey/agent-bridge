@@ -14,3 +14,5 @@ The larger planned release (self-healing, zod, #42 #43 #44 #48 #50 #51, fresh-in
 |---|---|---|---|---|
 | 4cf789b | macOS | v24.21.0 | tests 119, pass 119, fail 0 | bob-briefcase, 2026-10-26 |
 | 4cf789b | macOS | v20.12.2 | tests 119, pass 119, fail 0 | bob-briefcase, 2026-10-26 |
+
+**Release decision:** tagged on the macOS runs alone, at the owner's direct instruction (2026-10-26, to bob-briefcase, verbatim): "i need the update to get out for the hotfix asap". The Windows run on 4cf789b by opstrading follows and is recorded here. A Windows failure gets an immediate follow-up release.
