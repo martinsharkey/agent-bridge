@@ -342,3 +342,15 @@ Each choice is checked against its official pages for licence, size on disk, mem
 - [ ] **Step 1:** Versions 0.7.0 in all three package.json files (the version test guards them); CHANGELOG; README sections for the journal, `note`, `resume`, `recall`, the front end and the shim.
 - [ ] **Step 2:** The lead runs `npm run setup` and `npm test` on macOS under Node 24 and Node 20.12. opstrading runs them on Windows on the same commit. Each run is recorded in a v0.7.0 release claim.
 - [ ] **Step 3:** The lead tags v0.7.0. Close #31 and #14 with evidence. The live acceptance test: the next release after v0.7.0 must swap on every machine with no reload and no lost agent.
+
+### Task 12b: Workspace isolation (#53, added 2026-10-26; spec section 11)
+
+**Files:**
+- Modify: `extension/updater.js` (home, staging, previous, lock and state from the workspace runtime)
+- Modify: `server/src/front.ts` (the core's releaseDir)
+- Modify: the `init` and `doctor --fix` config writers (paths through host-expanded variables)
+- Modify: `server/src/doctor.ts`, which FAILs on an out-of-workspace path
+- Test: `test/isolation.test.ts`
+
+- [ ] **Step 1: Failing tests,** from spec section 11's list.
+- [ ] **Steps 2–5:** run red, implement, run green, then the lead commits. The migration of an existing `~/.agent-bridge` is tested with a temp HOME that holds a v0.6.x install.

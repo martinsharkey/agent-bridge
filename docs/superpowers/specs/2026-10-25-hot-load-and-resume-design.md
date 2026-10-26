@@ -117,3 +117,19 @@
 ## 10. Out of scope
 
 Approvals work (#7, #26, #29) moves to v0.8.0. Federation (#20) and the knowledge registry (#17) are unchanged. No visual (image) retrieval — the owner chose memory, not visual RAG.
+
+## 11. Workspace isolation (#53, added 2026-10-26)
+
+**Owner's decision (verbatim):** "each workspace needs to run in isolation to prevent leaks across workspaces. there should be local intra workspace communications allowed between all agents in that workspace for example i have claude, zoo, codex and bob in one workspace in ukhsa response, but the lead consultant should be able to communicate on a global bridge with a global master agent or other consultant agents where it needs to fault find issues with the agent-bridge or ask questions"
+
+- **Per-workspace bridge.** The releases live in `<workspace>/.agent-bridge/runtime/<version>/`. The staging folder, previous copy, update lock and update state live alongside under `<workspace>/.agent-bridge/runtime/`. Nothing is written under the home directory except the editor extension, which the host requires per user. `.agent-bridge/` is already git-ignored.
+- **The front end (section 6) starts its core from the workspace's runtime,** and every MCP config and hook points at the workspace copy through host-expanded variables (`${workspaceFolder}`, `${CLAUDE_PROJECT_DIR}`, and `USERPROFILE` on Windows, per #50). There are no absolute or home paths.
+- **The updater runs per workspace.** Each window updates its own workspace's runtime. Two windows on two workspaces never touch each other's files or lock.
+- **Local bus for every agent:** all agents in the workspace, on any host (Claude, Zoo, Codex, Bob), talk through the workspace mailbox, as today.
+- **Global bus for the lead only.** It is designed in #47, with #20 and #56. Only the policy `lead` seat connects, and only for bridge fault-finding and questions. No project work or content crosses. The bridge enforces this; it does not rely on agents' goodwill.
+- **Migration:** v0.6.x installs in `~/.agent-bridge` move to the workspace runtime through the self-heal repair (v0.6.4), with no manual steps. The old home copy is kept read-only until every workspace on the machine has moved, then removed by the bridge.
+- **Tests:**
+  - a fresh install and an update write nothing under the home directory except the extension;
+  - two workspaces update independently;
+  - every hook and MCP path resolves inside the workspace;
+  - doctor FAILs on any path outside the workspace, other than the extension.
