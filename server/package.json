@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge-server",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Workspace-scoped agent mailbox exposed as an MCP stdio server",
   "type": "module",
   "engines": { "node": ">=20.12" },

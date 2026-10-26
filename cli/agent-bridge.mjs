@@ -296,7 +296,7 @@ else if (cmd === "watch") {
 } else if (cmd === "session-start") {
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.alive ? "live" : "offline"}`).join("; ") || "none yet";
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}`).join("; ") || "none yet";
   // The example seat comes from the registry's first roo-family host, not a name.
   const exampleSeat = (() => {
     try {
