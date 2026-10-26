@@ -14,6 +14,7 @@ import {
   refusedNeed,
   workerInstructions,
   validatePolicy,
+  DEFAULT_INSTRUCTIONS,
 } from "../server/src/policy.js";
 import { sendMessage, readInbox, listAgents, auditFile } from "../server/src/mailbox.js";
 
@@ -25,12 +26,17 @@ const writePolicy = (ws: string, p: unknown) => {
 };
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
 
+it("the default instruction follows the owner's rules: no blanket git ban (owner, 26 Oct 2026)", () => {
+  assert.strictEqual(DEFAULT_INSTRUCTIONS, "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead.");
+  assert.doesNotMatch(DEFAULT_INSTRUCTIONS, /Do not run git/);
+});
+
 describe("workspace policy file (F7a/F20)", () => {
   it("a missing policy file means today's behaviour exactly: default preamble, no handles", () => {
     const ws = tmpWs();
     const pr = loadPolicy(ws);
     assert.strictEqual(pr.present, false);
-    assert.strictEqual(workerInstructions(pr.policy, "zoo"), "Plain commands only: no pipes, no &&, no 2>&1. Do not run git.");
+    assert.strictEqual(workerInstructions(pr.policy, "zoo"), DEFAULT_INSTRUCTIONS);
     assert.strictEqual(handleFor(pr.policy, "zoo"), undefined);
   });
 
@@ -59,7 +65,7 @@ describe("workspace policy file (F7a/F20)", () => {
     const bad = loadPolicy(ws);
     assert.strictEqual(bad.present, true);
     assert.match(bad.error!, /workers\.git must be one of/);
-    assert.strictEqual(workerInstructions(bad.policy, "zoo"), "Plain commands only: no pipes, no &&, no 2>&1. Do not run git.");
+    assert.strictEqual(workerInstructions(bad.policy, "zoo"), DEFAULT_INSTRUCTIONS);
     writePolicy(ws, { handles: { claude: "x", zoo: "x" } });
     assert.match(loadPolicy(ws).error!, /duplicate handle "x"/);
     writePolicy(ws, "not an object");
