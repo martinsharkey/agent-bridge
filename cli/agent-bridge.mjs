@@ -20,6 +20,14 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// #57: a folder that was never set up is a usage error, not a crash: say so in
+// one line and exit 1. Anything else keeps its stack trace.
+process.on("uncaughtException", (e) => {
+  if (e && e.code === "AGENT_BRIDGE_NOT_INITIALISED") console.error(`agent-bridge: ${e.message}`);
+  else console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});
+
 const HOME_DIR = path.resolve(process.env.AGENT_BRIDGE_HOME || path.dirname(fileURLToPath(import.meta.url)) + "/..");
 const argv = process.argv.slice(2);
 const wsFlag = argv.indexOf("--workspace");
@@ -141,6 +149,14 @@ function init(ws, opts = {}) {
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
   if (!/^\/?\.agent-bridge\/?$/m.test(cur)) fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+  // #57: the init marker is what makes this folder a bridge workspace; nothing
+  // else creates a mailbox. Hosts from an earlier init are kept.
+  mergeJson(path.join(ws, ".agent-bridge", "init.json"), (d) => {
+    d.bridgeVersion = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "package.json"), "utf8")).version;
+    d.hosts = [...new Set([...(Array.isArray(d.hosts) ? d.hosts : []), ...hosts.map((h) => h.id)])];
+    d.at = new Date().toISOString();
+    d.via = "init";
+  });
   // F20: init writes/updates the workspace policy file, never overwriting
   // other keys. Handles must be unique within the file.
   const writesPolicy = opts.workspaceName || (opts.handles && opts.handles.length > 0);

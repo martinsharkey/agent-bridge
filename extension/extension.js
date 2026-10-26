@@ -67,25 +67,37 @@ async function activate(context) {
   };
   const registryFor = (ws) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(ws)?.hosts);
 
-  // --- workspace detection: any folder with the mailbox or a registered config
-  // that names agent-bridge (not one hard-coded path).
-  const findWorkspace = () => {
-    for (const p of folderPaths) {
-      if (fs.existsSync(path.join(p, ".agent-bridge"))) return p;
-      for (const host of registryFor(p).hosts) {
-        try {
-          const cfg = JSON.parse(fs.readFileSync(path.join(p, ...host.mcpConfig.path.split("/")), "utf8"));
-          if ((cfg?.servers ?? cfg?.mcpServers ?? {})["agent-bridge"]) return p;
-        } catch { /* this host has no config here */ }
-      }
-    }
-    return undefined;
+  // --- workspace detection (#57): rank the open folders rather than take the
+  // first one holding any `.agent-bridge/`. This host's own config naming
+  // agent-bridge wins, then the init marker, then any host's config; a tie at
+  // the best rank attaches to nothing, and a never-initialised mailbox is a
+  // stray that is reported, never attached to.
+  const ownHostIds = hostsMod.loadRegistry(__dirname).hosts.filter((h) => h.api === "roo-family").map((h) => h.id);
+  const choice = mb.chooseWorkspace(folderPaths, registryFor, ownHostIds);
+  const warnOwner = (text) => {
+    out.appendLine(text);
+    try { vscode.window.showWarningMessage(text); } catch {}
   };
-  const ws = findWorkspace();
-  if (!ws) {
-    out.appendLine("agent-bridge not configured in any workspace folder (no .agent-bridge/ and no registered host config); idle. Run `agent-bridge init` to enable.");
+  for (const stray of choice.strays) {
+    warnOwner(`Agent Bridge: ${path.join(stray, ".agent-bridge")} was never initialised (no init marker and no host config naming agent-bridge); it is ignored. Remove it, or run \`agent-bridge init\` in ${stray} if that folder should be a bridge workspace.`);
+  }
+  if (choice.ambiguous.length) {
+    const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
+    warnOwner(text);
+    for (const tied of choice.ambiguous) {
+      try { mb.sendMessage(tied, "bridge", "*", text, { subject: "workspace-ambiguous" }); } catch {}
+    }
+    startUpdater(context, { doorbells: [], mb, attachNote: text });
     return;
   }
+  const ws = choice.chosen;
+  if (!ws) {
+    const text = "agent-bridge not configured in any workspace folder (no init marker and no registered host config); idle. Run `agent-bridge init` to enable.";
+    out.appendLine(text);
+    startUpdater(context, { doorbells: [], mb, attachNote: text });
+    return;
+  }
+  if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
   const registry = registryFor(ws);
   const policy = policyFor(ws);
   const BRIDGE_TOOLS = hostsMod.toolsList();
@@ -156,6 +168,7 @@ async function activate(context) {
       "No roo-family agent extension found. Known from the registry: " +
         knownIds.join(", ") + `. Add the agent's entry to hosts/registry.json or the workspace policy (see README "Adding a compatible agent").`
     );
+    startUpdater(context, { ws, doorbells: [], mb, attachNote: "no agent extension with a task API found in this window" });
     return;
   }
   for (const m of matched) out.appendLine(`Using agent extension: ${m.id} (host ${m.host.id}, seat ${m.host.defaultSeat})`);
@@ -231,7 +244,8 @@ async function activate(context) {
     function saveInflight() {
       if (!current || !current.taskId) return;
       try {
-        fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+        // #57: the doorbell is attached only to an initialised mailbox, so the
+        // folder exists; it is never created here.
         fs.writeFileSync(inflightFile, JSON.stringify({
           msgId: current.msg.id,
           from: current.msg.from,
@@ -666,67 +680,9 @@ async function activate(context) {
     };
   }
 
-  // --- Self-updater: follow release tags on the bridge's git remote ---------
-  // E (v0.6.0, #30/#31 interim): the updater schedules itself with backoff after
-  // failures and the normal interval otherwise; it broadcasts UPDATE FAILED /
-  // DEFERRED / APPLIED through the mailbox; and after a successful swap it
-  // reloads the window without a prompt when every doorbell host is idle (the
-  // prompt stays behind the agentBridge.update.confirmReload setting).
-  const { Updater, defaultHome } = require("./updater.js");
-  const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
-  const updater = new Updater({
-    home,
-    log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
-    isIdle: () => doorbells.every((d) => d.isIdle()),
-    workspaces: () => [ws],
-    confirmReload: typeof vscode.workspace.getConfiguration === "function"
-      ? vscode.workspace.getConfiguration("agentBridge").get("update.confirmReload", false)
-      : false,
-    installVsix: async (vsix) => {
-      await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsix));
-    },
-    reload: async (version) => {
-      await vscode.commands.executeCommand("workbench.action.reloadWindow");
-    },
-    promptReload: async (version) => {
-      const pick = await vscode.window.showInformationMessage(
-        `Agent Bridge updated to ${version}. Reload the window to run the new extension (CLI, hooks and server are already updated).`,
-        "Reload Window", "Later");
-      if (pick === "Reload Window") await vscode.commands.executeCommand("workbench.action.reloadWindow");
-    },
-    announce: (version, from) => {
-      try {
-        mb.sendMessage(ws, doorbells[0].seat, "*", `BRIDGE UPDATED: ${from} -> ${version}. Reconnect the agent-bridge MCP server to load the new server build.`, { subject: "bridge-updated" });
-      } catch (e) { out.appendLine(`update announce failed: ${e.message}`); }
-    },
-    broadcast: (text, subject) => {
-      try {
-        mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
-      } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
-    },
-  });
-  const checkForUpdates = async (manual) => {
-    const r = await updater.check();
-    out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
-    if (manual) {
-      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
-        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
-        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
-      if (msg) vscode.window.showInformationMessage(msg);
-    }
-    return r;
-  };
-  updaterRef = updater;
-  updater.start({ firstDelayMs: 60 * 1000 });
+  startUpdater(context, { ws, doorbells, mb });
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
-    vscode.commands.registerCommand("agentBridge.rollback", async () => {
-      const r = await updater.rollback();
-      out.appendLine(`[${new Date().toISOString()}] rollback: ${JSON.stringify(r)}`);
-      if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
-    }),
-    { dispose: () => { try { updaterRef?.stop(); } catch {} } },
     vscode.commands.registerCommand("agentBridge.status", () => {
       const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ");
       const busy = doorbells.filter((d) => !d.isIdle()).map((d) => d.seat);
@@ -750,6 +706,80 @@ async function activate(context) {
     for (const d of doorbells) await d.tick();
   }, 1000);
   beatTimer = setInterval(() => { for (const d of doorbells) d.beat(); }, BEAT_MS);
+}
+
+// --- Self-updater: follow release tags on the bridge's git remote ---------
+// E (v0.6.0, #30/#31 interim): the updater schedules itself with backoff after
+// failures and the normal interval otherwise; it broadcasts UPDATE FAILED /
+// DEFERRED / APPLIED through the mailbox; and after a successful swap it
+// reloads the window without a prompt when every doorbell host is idle (the
+// prompt stays behind the agentBridge.update.confirmReload setting).
+// #57: started on every activation path, including a window that attaches to
+// no workspace (none configured, or ambiguous): that window is the one most
+// in need of a fix, and the updater is per machine, not per mailbox. With no
+// mailbox it broadcasts nothing and records why in its state file.
+function startUpdater(context, { ws, doorbells, mb, attachNote }) {
+  const attached = Boolean(ws) && doorbells.length > 0;
+  const { Updater, defaultHome } = require("./updater.js");
+  const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
+  const updater = new Updater({
+    home,
+    log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
+    isIdle: () => doorbells.every((d) => d.isIdle()),
+    workspaces: () => (ws ? [ws] : []),
+    ...(attachNote ? { attachNote } : {}),
+    confirmReload: typeof vscode.workspace.getConfiguration === "function"
+      ? vscode.workspace.getConfiguration("agentBridge").get("update.confirmReload", false)
+      : false,
+    installVsix: async (vsix) => {
+      await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsix));
+    },
+    reload: async (version) => {
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    },
+    promptReload: async (version) => {
+      const pick = await vscode.window.showInformationMessage(
+        `Agent Bridge updated to ${version}. Reload the window to run the new extension (CLI, hooks and server are already updated).`,
+        "Reload Window", "Later");
+      if (pick === "Reload Window") await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    },
+    announce: (version, from) => {
+      if (!attached) return;
+      try {
+        mb.sendMessage(ws, doorbells[0].seat, "*", `BRIDGE UPDATED: ${from} -> ${version}. Reconnect the agent-bridge MCP server to load the new server build.`, { subject: "bridge-updated" });
+      } catch (e) { out.appendLine(`update announce failed: ${e.message}`); }
+    },
+    broadcast: (text, subject) => {
+      if (!attached) { out.appendLine(`[${new Date().toISOString()}] ${text}`); return; }
+      try {
+        mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
+      } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
+    },
+  });
+  const checkForUpdates = async (manual) => {
+    const r = await updater.check();
+    out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
+    if (manual) {
+      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
+        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+      if (msg) vscode.window.showInformationMessage(msg);
+    }
+    return r;
+  };
+  updaterRef = updater;
+  if (attachNote) updater.writeState({ result: "WARN", status: "not-attached", version: "unknown", reason: attachNote });
+  updater.start({ firstDelayMs: 60 * 1000 });
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
+    vscode.commands.registerCommand("agentBridge.rollback", async () => {
+      const r = await updater.rollback();
+      out.appendLine(`[${new Date().toISOString()}] rollback: ${JSON.stringify(r)}`);
+      if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
+    }),
+    { dispose: () => { try { updaterRef?.stop(); } catch {} } }
+  );
 }
 
 /**
