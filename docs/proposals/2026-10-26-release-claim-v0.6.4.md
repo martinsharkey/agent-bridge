@@ -10,3 +10,4 @@
 | fb96ff1 | macOS | v20.12.2 | tests 138, pass 138, fail 0 | bob-briefcase, 2026-10-26 |
 
 Zoo's larger release (self-heal, zod, #42 #43 #44 #48 #50 #51 #54 #55, #59 defect, stale lock) becomes v0.6.5.
+| fb96ff1 | Windows | v20.15.0 | `npm run setup` RC 0; tests 138, pass 138, fail 0 (RC 0). TAGGED v0.6.4 | opstrading, 2026-10-26 |
