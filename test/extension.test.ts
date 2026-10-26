@@ -29,6 +29,8 @@ class FakeZoo extends EventEmitter {
   stack: string[] = [];
   /** Task id -> result text, standing in for Zoo's task history (getTaskHistoryItem). */
   history: Record<string, string> = {};
+  /** Task id -> last-active time (ms) of its history record; defaults to now. */
+  historyTs: Record<string, number> = {};
   async startNewTask({ text }: { text: string }) {
     const id = `task-${this.tasks.length + 1}`;
     this.tasks.push(text);
@@ -43,7 +45,7 @@ class FakeZoo extends EventEmitter {
   async isTaskInHistory(id: string) { return this.history[id] !== undefined; }
   // Observed on the real API (O7): a task-history record; the bridge reads
   // item.lastResult for the completion text when present.
-  async getTaskHistoryItem(id: string) { return this.history[id] !== undefined ? { ts: Date.now(), task: "the prompt", lastResult: this.history[id], tokensIn: 0, tokensOut: 0 } : undefined; }
+  async getTaskHistoryItem(id: string) { return this.history[id] !== undefined ? { ts: this.historyTs[id] ?? Date.now(), task: "the prompt", lastResult: this.history[id], tokensIn: 0, tokensOut: 0 } : undefined; }
   say(taskId: string, say: string, text: string) { this.emit("message", { taskId, message: { type: "say", say, text } }); }
   ask(taskId: string, ask: string, text = "") { this.emit("message", { taskId, message: { type: "ask", ask, text } }); }
 }
@@ -91,6 +93,109 @@ describe("agent-bridge extension (fake Zoo)", () => {
     const mb = await import(pathToFileURL(mailboxPath).href);
     return { ...current, ext, mb };
   }
+
+  // --- #45: a seat must never be blocked for good after a reload ---------------
+  async function startPrepared(prepare: (s: any, mb: any) => void) {
+    const s = setup();
+    const mb = await import(pathToFileURL(mailboxPath).href);
+    prepare(s, mb);
+    current = s;
+    delete require.cache[require.resolve(extPath)];
+    const ext = require(extPath);
+    await ext.activate({ subscriptions: [] });
+    return { ...s, ext, mb };
+  }
+  // A request that was in flight before the reload: sent, picked up (acked), persisted.
+  function inflightBefore(s: any, mb: any, taskId: string) {
+    const req = mb.sendMessage(s.ws, "claude", "zoo", "work started before the reload");
+    mb.readInbox(s.ws, "zoo", { ack: true });
+    fs.writeFileSync(path.join(s.ws, ".agent-bridge", "inflight-zoo.json"), JSON.stringify({ msgId: req.id, from: "claude", taskId, startedAt: Date.now() - 120000 }));
+    return req;
+  }
+  const replyTo = (mb: any, ws: string, id: string) => mb.transcript(ws, 200).find((m: any) => m.replyTo === id);
+
+  it("#45: an in-flight request whose task the host restored but is not running is released, and new work is delivered", async () => {
+    let req: any;
+    const { ws, zoo, ext, mb } = await startPrepared((s, mb) => {
+      req = inflightBefore(s, mb, "task-old");
+      s.zoo.stack = ["task-old"];
+      s.zoo.history["task-old"] = "";
+      s.zoo.historyTs["task-old"] = Date.now() - 60000; // last active before this window started
+    });
+    try {
+      await until(() => !!replyTo(mb, ws, req.id));
+      assert.match(replyTo(mb, ws, req.id).body, /^INTERRUPTED: /);
+      mb.sendMessage(ws, "claude", "zoo", "new work after the reload");
+      await until(() => zoo.tasks.length === 1);
+      assert.match(zoo.tasks[0], /new work after the reload/);
+    } finally { ext.deactivate(); }
+  });
+
+  it("#45: an in-flight request whose history the host cannot report, and whose task is not open, never blocks the seat", async () => {
+    let req: any;
+    const { ws, zoo, ext, mb } = await startPrepared((s, mb) => {
+      req = inflightBefore(s, mb, "task-gone");
+      (s.zoo as any).isTaskInHistory = undefined;
+      (s.zoo as any).getTaskHistoryItem = undefined;
+    });
+    try {
+      await until(() => !!replyTo(mb, ws, req.id));
+      assert.match(replyTo(mb, ws, req.id).body, /^INTERRUPTED: .*cannot say whether it finished/);
+      mb.sendMessage(ws, "claude", "zoo", "next job");
+      await until(() => zoo.tasks.length === 1);
+    } finally { ext.deactivate(); }
+  });
+
+  it("#45: a task restored into the panel that is not running does not block a queued request; the requester is told it was set aside", async () => {
+    const { ws, zoo, ext, mb } = await startPrepared((s, mb) => {
+      s.zoo.stack = ["task-panel"];
+      s.zoo.history["task-panel"] = "";
+      s.zoo.historyTs["task-panel"] = Date.now() - 60000;
+      mb.sendMessage(s.ws, "claude", "zoo", "queued while the panel shows a restored task");
+    });
+    try {
+      await until(() => zoo.tasks.length === 1);
+      await until(() => mb.transcript(ws, 200).some((m: any) => m.subject === "progress" && /task-panel/.test(m.body) && /set aside/.test(m.body)));
+    } finally { ext.deactivate(); }
+  });
+
+  it("#45: a restored task that shows activity after activation is never evicted; the seat reports waiting", async () => {
+    const prevBeat = process.env.AGENT_BRIDGE_BEAT_MS;
+    process.env.AGENT_BRIDGE_BEAT_MS = "200";
+    const { ws, zoo, ext, mb } = await startPrepared((s, mb) => {
+      s.zoo.stack = ["task-live"];
+      s.zoo.history["task-live"] = "";
+      s.zoo.historyTs["task-live"] = Date.now() - 60000;
+    });
+    try {
+      zoo.emit("taskActive", "task-live"); // the owner is working in it
+      mb.sendMessage(ws, "claude", "zoo", "must wait");
+      await sleep(1500);
+      assert.strictEqual(zoo.tasks.length, 0, "the live task was not evicted");
+      const seat = mb.listAgents(ws).find((a: any) => a.name === "zoo");
+      assert.match(seat.inbox, /^waiting: host task task-live open/);
+      assert.strictEqual(seat.beatEveryMs, 200);
+      assert.strictEqual(seat.stale, false);
+    } finally {
+      ext.deactivate();
+      if (prevBeat === undefined) delete process.env.AGENT_BRIDGE_BEAT_MS; else process.env.AGENT_BRIDGE_BEAT_MS = prevBeat;
+    }
+  });
+
+  it("#45: a seat that misses its own heartbeats is listed as stale, without any per-host timeout", async () => {
+    const s = setup();
+    const mb = await import(pathToFileURL(mailboxPath).href);
+    mb.heartbeat(s.ws, "zoo", { beatEveryMs: 1000, inbox: "attached" });
+    const file = path.join(s.ws, ".agent-bridge", "agents", "zoo.json");
+    const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.strictEqual(mb.listAgents(s.ws).find((a: any) => a.name === "zoo").stale, false);
+    rec.lastSeen = new Date(Date.now() - 4000).toISOString(); // missed 4 of its own 1 s beats
+    fs.writeFileSync(file, JSON.stringify(rec));
+    assert.strictEqual(mb.listAgents(s.ws).find((a: any) => a.name === "zoo").stale, true);
+    delete rec.beatEveryMs; // a seat that never declared a beat is never judged stale
+    fs.writeFileSync(file, JSON.stringify(rec));
+    assert.strictEqual(mb.listAgents(s.ws).find((a: any) => a.name === "zoo").stale, false);
+  });
 
   it("one Zoo installed gives one doorbell even when VS Code reports its id in mixed case (v0.6.1)", async () => {
     // Observed 2026-10-26 on v0.6.0: the registry id is lower-case, VS Code's

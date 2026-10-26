@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 (2026-10-26)
+- #45 hotfix: a seat is never blocked for good after a window reload. Owner's words: "fixed in an update … without hardcoding any fixes". Decisions use the host's own signals, with no per-host timeouts:
+  - A request re-attached after a reload is released with an `INTERRUPTED` note when the host shows its task is not running: no event since activation, and history last active before activation. It is also released when the task is not open and the host cannot report its history.
+  - A task restored into the panel that is not running no longer blocks queued requests. It is set aside, it stays in the host's history, and the requester is told.
+  - A task that shows activity is never evicted.
+- Heartbeat on its own timer. Seats declare `beatEveryMs` and report an `inbox` state (attached / busy / waiting). `listAgents`, `agents` and session-start show a seat as STALE once it misses 3 of its own beats.
+- The doorbell logs which build activated, and where. A tick error is broadcast once (`DOORBELL ERROR`) instead of only being logged.
+
 ## 0.6.1 (2026-10-26)
 - Hotfix: one installed Zoo produced two doorbells in each window, because extension ids were compared case-sensitively (registry `zoocodeorganization.zoo-code`, VS Code `ZooCodeOrganization.zoo-code`); two doorbells polling one inbox could start a request twice. Ids are now compared case-insensitively, and one window never runs two doorbells for the same seat. Owner's instruction: fix urgently.
 

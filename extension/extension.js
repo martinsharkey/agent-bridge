@@ -36,6 +36,9 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 let timer;
+let beatTimer; // #45: heartbeat timer, independent of the tick loop
+// #45: how often each doorbell beats; seats missing several of their own beats show as stale.
+const BEAT_MS = Number(process.env.AGENT_BRIDGE_BEAT_MS || 5000);
 let updaterRef; // the self-updater, stopped by deactivate()
 let out;
 /** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
@@ -43,6 +46,12 @@ const doorbellDisposers = [];
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
+  // #45: say which build activated, where, so "extension not active in this
+  // window" can be told apart from "tick stopped".
+  try {
+    const own = require("./package.json");
+    out.appendLine(`[${new Date().toISOString()}] agent-bridge ${own.version} activating in ${(vscode.env && vscode.env.appName) || "editor"} ${vscode.version || ""}`.trim());
+  } catch {}
 
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
   const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
@@ -258,6 +267,51 @@ async function activate(context) {
     for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
       api.on(ev, () => (state = "idle"));
     }
+
+    // --- #45: a task restored into the panel by a window reload ------------
+    // After a reload the host restores its last task into the panel, so the
+    // stack is non-empty and no idle event fires. Whether that task is live is
+    // decided from the host's own signals, never a fixed timeout: any event for
+    // it since this doorbell activated means live; otherwise its history record
+    // (getTaskHistoryItem, Zoo API O7) shows when it was last active, and a
+    // last-active time before activation means it is not running.
+    const activatedAt = Date.now();
+    const seenSince = new Set(); // task ids with any host event since activation
+    for (const ev of ["taskActive", "taskInteractive", "taskIdle", "taskCompleted", "taskAborted", "taskResumable", "taskDelegated", "taskDelegationCompleted", "taskDelegationResumed"]) {
+      api.on(ev, (taskId) => { if (taskId) seenSince.add(taskId); });
+    }
+    api.on("message", (e) => { if (e && e.taskId) seenSince.add(e.taskId); });
+    // Non-blocking: a host call that never answers must not stall the tick, so
+    // the result is cached and read on later ticks.
+    const idleChecks = new Map(); // taskId -> { done: boolean, idle: boolean|undefined }
+    function restoredIdle(taskId) {
+      if (!taskId || seenSince.has(taskId)) { idleChecks.delete(taskId); return false; }
+      const known = idleChecks.get(taskId);
+      if (known) return known.done ? known.idle === true : undefined;
+      const entry = { done: false, idle: undefined };
+      idleChecks.set(taskId, entry);
+      (async () => {
+        try {
+          if (typeof api.getTaskHistoryItem === "function") {
+            const item = await api.getTaskHistoryItem(taskId);
+            const ts = item && typeof item.ts === "number" ? item.ts : undefined;
+            entry.idle = ts !== undefined && ts < activatedAt && !seenSince.has(taskId);
+          }
+        } catch {}
+        entry.done = true;
+      })();
+      return undefined;
+    }
+    const topTask = () => {
+      try { const st = api.getCurrentTaskStack() ?? []; return st.length ? st[st.length - 1] : undefined; } catch { return undefined; }
+    };
+    function inboxState() {
+      if (current) return `busy: request ${current.msg.id}${current.taskId ? ` (task ${current.taskId})` : ""}`;
+      if (stackEmpty() || state === "idle") return "attached";
+      const top = topTask();
+      return restoredIdle(top) ? "attached" : `waiting: host task ${top ?? "?"} open`;
+    }
+    let lastTickError = null;
     // A task that becomes interactive is waiting for the user: an approval
     // click, a follow-up question, or (when finished) result acceptance. Start
     // the clock; tick() decides. Follows the child while delegated (#27).
@@ -366,7 +420,22 @@ async function activate(context) {
 
     async function tick() {
       try {
-        mb.heartbeat(ws, SEAT, refreshIdentity());
+        // #45: a request re-attached after a reload whose task the host shows
+        // as not running (restored, no event since activation, last active
+        // before activation) is released, never held for good.
+        if (current && current.restored) {
+          const ids = [current.taskId, current.childTaskId].filter(Boolean);
+          if (ids.some((id) => seenSince.has(id))) current.restored = false;
+          else if (ids.every((id) => restoredIdle(id) === true)) {
+            const done = current;
+            current = null;
+            clearInflight();
+            const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
+            try { mb.replyTo(ws, SEAT, done.msg.id, note); } catch {}
+            log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
+            return;
+          }
+        }
         if (current) {
           // F4 (#25): the request may have been cancelled while the task runs.
           // Only the issuer or the human seat can have marked it; the mailbox
@@ -422,7 +491,14 @@ async function activate(context) {
           }
           return;
         }
-        if (!(stackEmpty() || state === "idle")) return; // never evict work in progress
+        // Never evict work in progress. #45: a task restored by a reload that the
+        // host's own records show as not running is not work in progress.
+        let setAside = null;
+        if (!(stackEmpty() || state === "idle")) {
+          const top = topTask();
+          if (restoredIdle(top) !== true) return;
+          setAside = top;
+        }
         // A broadcast is information for every seat, never a task for this one.
         const broadcasts = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.to !== SEAT });
         for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
@@ -452,8 +528,21 @@ async function activate(context) {
         current.taskId = await api.startNewTask({ configuration: {}, text });
         saveInflight();
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
+        if (setAside) {
+          idleChecks.delete(setAside);
+          try {
+            mb.sendMessage(ws, SEAT, next.from, `${SEAT}: a ${product} task restored from before the window reload (${setAside}) was not running and was set aside for your request ${next.id}; it remains in ${product}'s task history.`, { subject: "progress" });
+          } catch {}
+          log(`set aside restored task ${setAside} (not running since the reload) for message ${next.id}`);
+        }
       } catch (e) {
-        log(`tick error: ${e && e.message ? e.message : e}`);
+        const msg = e && e.message ? e.message : String(e);
+        log(`tick error: ${msg}`);
+        // #45: an error that repeats every tick is reported once, not only logged.
+        if (msg !== lastTickError) {
+          lastTickError = msg;
+          try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch {}
+        }
         if (current && !current.taskId) {
           clearInflight();
           try { mb.replyTo(ws, SEAT, current.msg.id, `ERROR: could not start a ${product} task: ${e.message}`); } catch {}
@@ -497,8 +586,8 @@ async function activate(context) {
         pendingApproval: null,
         approvalNotified: true, // never nag about approvals for a task that predates this life
         waitingSince: null,
+        restored: true, // #45: tick() releases it if the host shows it is not running
       };
-      state = "busy";
       log(`restored in-flight request ${msg.id} (${product} task ${saved.taskId}) after reload`);
 
       // The task still being open (in the agent's current stack) is the common
@@ -521,9 +610,17 @@ async function activate(context) {
         return undefined; // cannot tell from the API
       };
       const known = await inHistory();
-      // The API cannot tell whether the agent knows the task: keep listening —
-      // the event listeners reply when events arrive.
-      if (known === undefined) return;
+      // #45: the API cannot tell, and the task is not open in the host: nothing
+      // will ever arrive for it. Free the seat and tell the requester, rather
+      // than hold the seat busy for good.
+      if (known === undefined) {
+        const done = current;
+        current = null;
+        clearInflight();
+        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
+        log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
+        return;
+      }
       // The agent does not know the task at all (it cannot be loaded): nothing
       // will ever arrive for it either; answer rather than block the bridge
       // forever. Otherwise it knows the task and it is not open now: it
@@ -548,8 +645,15 @@ async function activate(context) {
       product,
       tick,
       restoreInflight,
+      // #45: the heartbeat has its own timer, independent of tick(), and says
+      // how often it beats and what the inbox loop is doing.
+      beat: () => {
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); }
+        catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
+      },
+      inboxState,
       announce: () => {
-        mb.heartbeat(ws, SEAT, refreshIdentity());
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); } catch {}
         try {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
@@ -628,7 +732,7 @@ async function activate(context) {
       const busy = doorbells.filter((d) => !d.isIdle()).map((d) => d.seat);
       vscode.window.showInformationMessage(`Agent bridge: ${busy.length ? `working: ${busy.join(", ")}` : "all doorbells idle — ready"} · agents: ${agents}`);
     }),
-    { dispose: () => clearInterval(timer) }
+    { dispose: () => { clearInterval(timer); clearInterval(beatTimer); } }
   );
 
   for (const host of new Set(matched.map((m) => m.host))) {
@@ -645,6 +749,7 @@ async function activate(context) {
   timer = setInterval(async () => {
     for (const d of doorbells) await d.tick();
   }, 1000);
+  beatTimer = setInterval(() => { for (const d of doorbells) d.beat(); }, BEAT_MS);
 }
 
 /**
@@ -670,6 +775,7 @@ function detectModel(api) {
 
 function deactivate() {
   clearInterval(timer);
+  clearInterval(beatTimer);
   try { updaterRef?.stop(); } catch {}
   for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
 }

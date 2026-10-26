@@ -77,6 +77,19 @@ export interface AgentInfo {
    * declared about itself, and a declaration never overwrites a detection.
    */
   llmSource?: LlmSource;
+  /**
+   * How often this seat's own heartbeat fires, in ms, as declared by the seat
+   * (#45). listAgents marks the seat `stale` when it has missed
+   * STALE_AFTER_MISSED_BEATS of its own beats; no per-host timeout.
+   */
+  beatEveryMs?: number;
+  /**
+   * What the seat's inbox loop is doing (#45): "attached", "busy: …",
+   * "waiting: host task <id> open", or "idle: …". Reported by the seat.
+   */
+  inbox?: string;
+  /** Computed by listAgents from lastSeen and beatEveryMs; never persisted. */
+  stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
   alive?: boolean;
 }
@@ -99,9 +112,12 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox">
 >;
-const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence"] as const;
+const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox"] as const;
+
+/** A seat that has missed this many of its own declared beats is shown as stale (#45). */
+export const STALE_AFTER_MISSED_BEATS = 3;
 
 /** What the MCP client told us about itself during initialize. */
 export interface HostIdentity {
@@ -393,6 +409,10 @@ export function listAgents(ws: string): AgentInfo[] {
     .map((a) => ({
       ...a,
       alive: isPidAlive(a.pid),
+      stale:
+        typeof a.beatEveryMs === "number" && a.beatEveryMs > 0
+          ? Date.now() - Date.parse(a.lastSeen) > STALE_AFTER_MISSED_BEATS * a.beatEveryMs
+          : false,
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
