@@ -35,6 +35,9 @@ const ALLOW: Array<[string, string]> = [
   // server/src/doctor.ts default preamble seat
   ["server/src/doctor.ts", 'workerInstructions(p, p.lead ?? "zoo")'],
   ["server/src/doctor.ts", "checkAlwaysAllowDefault"],
+  // server/src/doctor.ts documented IPC env vars (#32), not seats
+  ["server/src/doctor.ts", 'for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {'],
+  ["server/src/doctor.ts", 'return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");'],
   // server/src/index.ts comment about seat conventions
   ["server/src/index.ts", "mapped through hosts.json / DEFAULT_HOSTS"],
   ["server/src/index.ts", "Claude Code becomes `claude`"],

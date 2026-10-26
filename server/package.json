@@ -1,11 +1,11 @@
 {
   "name": "agent-bridge-server",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "Workspace-scoped agent mailbox exposed as an MCP stdio server",
   "type": "module",
   "engines": { "node": ">=20.12" },
   "main": "build/index.js",
   "scripts": { "build": "tsc" },
-  "dependencies": { "@modelcontextprotocol/sdk": "^1.32.1", "zod": "^3.25.76" },
+  "dependencies": { "@modelcontextprotocol/sdk": "^1.32.1", "zod": "^4.6.7" },
   "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.5.0" }
 }

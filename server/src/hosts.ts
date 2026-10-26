@@ -69,6 +69,11 @@ export interface HostEntry {
   api: HostApi;
   /** Settings file holding the host's hooks (claude-code-hooks api), workspace-relative. */
   hooksPath?: string;
+  /**
+   * Folders this host installs user extensions into, `~`-relative (expanded
+   * with os.homedir()); doctor's VSIX lookup searches every one (#43).
+   */
+  extensionsDirs?: string[];
   mcpConfig: McpConfigSpec;
   /** Where the entry's facts came from (vendored docs / observation). */
   source?: string;

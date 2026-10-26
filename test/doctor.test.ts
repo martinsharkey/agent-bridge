@@ -201,6 +201,9 @@ describe("agent-bridge doctor CLI", () => {
     // copied server/build/doctor.js as CommonJS and the CLI dies on its first
     // import statement (observed on the owner's Windows PC, Node v20.15.0).
     fs.cpSync(path.join(realRepo, "server", "package.json"), path.join(repo, "server", "package.json"));
+    // findInstalledVsix (#43) loads the updater's compareVersions from
+    // extension/updater.js relative to the build dir, so the temp repo needs it.
+    fs.cpSync(path.join(realRepo, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
     fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
     fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
     // Keep "type": "module" from the copied file; only the version is changed.

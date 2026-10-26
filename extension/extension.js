@@ -72,10 +72,90 @@ async function activate(context) {
     }
     return undefined;
   };
+
+  // --- C (#32): self-heal on activation ----------------------------------
+  // A folder with .agent-bridge/ whose recorded host config (policy.json
+  // `initHosts`) is missing or lacks the agent-bridge entry is repaired here,
+  // through the same merge the CLI's init uses, then the doorbell registers
+  // as usual. If the repair is impossible, DOORBELL IDLE <reason> is
+  // broadcast — not only written to this Output log.
+  const serverEntryFor = (host) => {
+    // Same shape the CLI writes: node <home>/server/build/index.js --workspace <var>.
+    const homeVar = host.mcpConfig.homeVar ?? "${HOME}";
+    const home = process.env.AGENT_BRIDGE_HOME || path.join(__dirname, "..");
+    const server = `${homeVar}${path.relative(require("node:os").homedir(), home).split(path.sep).join("/")}/server/build/index.js`;
+    const entry = { command: "node", args: [server] };
+    if (host.mcpConfig.workspaceVar) entry.args.push("--workspace", host.mcpConfig.workspaceVar);
+    if (host.mcpConfig.format === "roo") entry.timeout = 3600;
+    if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = hostsMod.toolsList();
+    const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+    return { file: host.mcpConfig.path, section, entry };
+  };
+  const mergeConfig = (file, section, name, entry) => {
+    const abs = path.join(wsToHeal, ...file.split("/"));
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { /* absent */ }
+    data[section] ??= {};
+    data[section][name] = entry;
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(data, null, 2) + "\n");
+  };
+  let wsToHeal = undefined;
+  const healWorkspace = () => {
+    for (const p of folderPaths) {
+      if (!fs.existsSync(path.join(p, ".agent-bridge"))) continue;
+      const pol = policyFor(p);
+      const ids = Array.isArray(pol?.initHosts) ? pol.initHosts : [];
+      if (ids.length === 0) continue; // never recorded: nothing to restore
+      const reg = registryFor(p);
+      let broken = false;
+      for (const id of ids) {
+        const host = reg.hosts.find((h) => h.id === id);
+        if (!host) continue;
+        const abs = path.join(p, ...host.mcpConfig.path.split("/"));
+        let cfg;
+        try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { cfg = undefined; }
+        if (!cfg || !(cfg.servers ?? cfg.mcpServers ?? {})["agent-bridge"]) { broken = true; break; }
+      }
+      if (broken) return p;
+    }
+    return undefined;
+  };
+  wsToHeal = healWorkspace();
+  let healed = [];
+  if (wsToHeal) {
+    try {
+      const pol = policyFor(wsToHeal);
+      const reg = registryFor(wsToHeal);
+      for (const id of pol.initHosts) {
+        const host = reg.hosts.find((h) => h.id === id);
+        if (!host) continue;
+        const { file, section, entry } = serverEntryFor(host);
+        const abs = path.join(wsToHeal, ...file.split("/"));
+        let before;
+        try { before = fs.readFileSync(abs, "utf8"); } catch { before = undefined; }
+        mergeConfig(file, section, "agent-bridge", entry);
+        let after;
+        try { after = fs.readFileSync(abs, "utf8"); } catch { after = undefined; }
+        if (before !== after) healed.push(file);
+      }
+    } catch (e) {
+      out.appendLine(`self-heal failed: ${e && e.message ? e.message : e}`);
+    }
+  }
   const ws = findWorkspace();
   if (!ws) {
+    // Nothing configured anywhere. If a heal was attempted but nothing could
+    // be registered, broadcast DOORBELL IDLE with the reason (#32).
+    if (wsToHeal && healed.length === 0) {
+      try { mb.sendMessage(wsToHeal, "agent-bridge", "*", "DOORBELL IDLE: a workspace needs healing but no host config could be restored; run agent-bridge init.", { subject: "doorbell-idle" }); } catch {}
+    }
     out.appendLine("agent-bridge not configured in any workspace folder (no .agent-bridge/ and no registered host config); idle. Run `agent-bridge init` to enable.");
     return;
+  }
+  if (healed.length > 0) {
+    out.appendLine(`self-heal: restored agent-bridge entries in ${wsToHeal}: ${healed.join(", ")}`);
+    try { mb.sendMessage(wsToHeal, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch {}
   }
   const registry = registryFor(ws);
   const policy = policyFor(ws);

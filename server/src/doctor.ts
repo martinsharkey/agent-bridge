@@ -20,10 +20,14 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents } from "./mailbox.js";
-import { loadPolicy, workerInstructions, policyFile, type Policy } from "./policy.js";
+import { loadPolicy, workerInstructions, policyFile, recordedHosts, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
@@ -381,6 +385,66 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
   return ok("git-identity", `git user.name is "${gitName}", not the owner "${p.owner}"`);
 }
 
+// --- #32: doorbell liveness and session-wide IPC variables -----------------
+
+/**
+ * WARN when a workspace has .agent-bridge/ but no live doorbell seat for an
+ * installed roo-family host (#32): nothing can wake that agent, so requests
+ * to its seat queue forever. `rooSeats` maps roo-family host ids to the seats
+ * the registry gives them.
+ */
+export function checkDoorbellLive(ws: string, root?: string): CheckResult {
+  if (!fs.existsSync(path.join(ws, ".agent-bridge"))) return ok("doorbell", "no mailbox in this workspace; nothing to wake");
+  const reg = workspaceRegistry(ws, root);
+  const roo = reg.hosts.filter((h) => h.api === "roo-family");
+  if (roo.length === 0) return ok("doorbell", "no roo-family host registered; no doorbell needed");
+  const agents = listAgents(ws);
+  const missing = roo.filter((h) => !agents.some((a) => a.name === h.defaultSeat && a.alive));
+  if (missing.length > 0) {
+    return warn(
+      "doorbell",
+      `no live doorbell seat for installed roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
+      `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
+    );
+  }
+  return ok("doorbell", `doorbell seat(s) live: ${roo.map((h) => h.defaultSeat).join(", ")}`);
+}
+
+/** Read a variable the way the owning session would: launchctl getenv on macOS, else the process env. */
+export function sessionEnvVar(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (process.platform === "darwin") {
+    try {
+      const v = execFileSync("launchctl", ["getenv", name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (v) return v;
+    } catch {
+      /* not set */
+    }
+  }
+  return env[name];
+}
+
+/**
+ * WARN when ZOO_CODE_IPC_SOCKET_PATH or ROO_CODE_IPC_SOCKET_PATH is set
+ * session-wide (#32): the variable survives into every shell the host spawns,
+ * so two editor sessions can end up sharing (or fighting over) one IPC socket.
+ * That is the owner's machine setting; agents must not change it.
+ */
+export function checkIpcVars(env: NodeJS.ProcessEnv = process.env): CheckResult {
+  const hits: string[] = [];
+  for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {
+    const v = sessionEnvVar(name, env);
+    if (v) hits.push(`${name}=${v}`);
+  }
+  if (hits.length > 0) {
+    return warn(
+      "ipc-vars",
+      `session-wide: ${hits.join("; ")}`,
+      `these are set for the whole login session (launchctl setenv on macOS). Ask the owner to unset them (launchctl unsetenv <NAME>) and set them per-window instead; agents must not change session settings`
+    );
+  }
+  return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");
+}
+
 // --- the whole doctor ------------------------------------------------------
 
 export interface DoctorInput {
@@ -404,27 +468,57 @@ export interface DoctorReport {
   exitCode: number;
 }
 
-/** Find the installed agent-bridge VSIX version in VS Code's extensions dir. */
-export function findInstalledVsix(extensionsDir?: string): string | undefined {
-  const dir =
-    extensionsDir ??
-    (process.env.VSCODE_EXTENSIONS_DIR ??
-      (() => {
-        const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
-        return home ? path.join(home, ".vscode", "extensions") : undefined;
-      })());
-  if (!dir) return undefined;
+/**
+ * Find the installed agent-bridge VSIX version (#43). The candidate folders
+ * come from the registry (`extensionsDirs` on each host entry, `~` expanded
+ * with os.homedir()) — not a hard-coded ~/.vscode list — so a Bob-only or
+ * Insiders-only machine finds its install too. $VSCODE_EXTENSIONS_DIR still
+ * wins. Within a folder the highest version is picked numerically, reusing
+ * the updater's compareVersions (never a second comparator).
+ */
+export function findInstalledVsix(
+  extensionsDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  repo?: string
+): string | undefined {
+  // The updater's own comparator (extension/updater.js), reused. Both
+  // server/src (tsx) and server/build sit two levels below the bridge root,
+  // so ../../extension/updater.js resolves from source and build alike.
+  const { compareVersions } = require("../../extension/updater.js") as { compareVersions: (a: string, b: string) => number };
+  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const expand = (d: string) => (d.startsWith("~/") ? path.join(home, d.slice(2)) : d);
+  // Candidate dirs: an explicit one, then $VSCODE_EXTENSIONS_DIR, then every
+  // registry host's extensionsDirs.
+  const dirs: string[] = [];
+  if (extensionsDir) dirs.push(extensionsDir);
+  if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
   try {
-    const hit = fs
-      .readdirSync(dir)
-      .filter((d) => /^martinsharkey\.agent-bridge-\d/.test(d))
-      .sort()
-      .pop();
-    if (!hit) return undefined;
-    return (JSON.parse(fs.readFileSync(path.join(dir, hit, "package.json"), "utf8")) as { version?: string }).version;
+    for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
+      for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+    }
   } catch {
-    return undefined;
+    /* no registry: only the explicit/env dirs */
   }
+  let best: { version: string; dir: string } | undefined;
+  for (const dir of [...new Set(dirs)]) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue; // absent or unreadable: this host is not installed here
+    }
+    for (const name of names.filter((d) => /^martinsharkey\.agent-bridge-\d/.test(d))) {
+      let version: string | undefined;
+      try {
+        version = (JSON.parse(fs.readFileSync(path.join(dir, name, "package.json"), "utf8")) as { version?: string }).version;
+      } catch {
+        continue;
+      }
+      if (!version) continue;
+      if (!best || compareVersions(version, best.version) > 0) best = { version, dir };
+    }
+  }
+  return best?.version;
 }
 
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
@@ -434,6 +528,8 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMcpConfigs(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
+    checkDoorbellLive(ws, input.repo),
+    checkIpcVars(input.env ?? process.env),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkPolicy(ws),
     checkGitIdentity(ws, gitUserName(ws)),
@@ -441,6 +537,125 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
+}
+
+// --- self-heal (v0.6.1, #32): doctor --fix repairs bridge-owned files ------
+
+export interface RepairResult {
+  /** What was repaired, one line each, human-readable. */
+  repairs: string[];
+  /** What could not be repaired, one line each, with the fix for the owner. */
+  warns: string[];
+  /** True when a repair threw; the caller decides whether that is fatal. */
+  error?: string;
+}
+
+/** JSON.parse-or-null: an unreadable config counts as absent, not as a crash. */
+function readJsonOrUndefined(file: string): any {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `doctor --fix` (v0.6.1, #32): repair exactly the files the bridge owns,
+ * through the same mergeJson path `init` uses (cli/agent-bridge.mjs:116):
+ * - the agent-bridge entry in each *recorded* host's MCP config (policy.json
+ *   `initHosts`); never adds hosts beyond that set, never touches other servers;
+ * - `.agent-bridge/` in .gitignore (the init append, cli/agent-bridge.mjs:140-142);
+ * - alwaysAllow for the bridge tools in roo-format configs.
+ * Hooks are NOT written here (rules §9: only the owner changes hooks) unless
+ * `withHooks` is set, which only the owner passes (`doctor --fix --hooks`).
+ * `serverFor(hostHomeVar, hostWsVar)` builds the entry exactly as init would.
+ */
+export function runDoctorFix(
+  ws: string,
+  opts: {
+    root?: string;
+    withHooks?: boolean;
+    /** Builds the server entry the same way init's configFor does. */
+    entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
+    /** The init .gitignore append, reused verbatim. */
+    ensureGitignore: () => boolean;
+    /** Restores the SessionStart hook for a host (owner-only path, --hooks). */
+    ensureHooks?: (host: HostEntry) => void;
+    /** Broadcasts `BRIDGE HEALED <what>` to the workspace's seats. */
+    broadcast?: (what: string) => void;
+  }
+): RepairResult {
+  const repairs: string[] = [];
+  const warns: string[] = [];
+  let error: string | undefined;
+  const reg = workspaceRegistry(ws, opts.root);
+  const recorded = recordedHosts(ws) ?? [];
+  if (recorded.length === 0) {
+    warns.push("no hosts recorded in .agent-bridge/policy.json (initHosts): run agent-bridge init to configure this workspace; nothing to repair");
+  }
+  for (const id of recorded) {
+    const host = reg.hosts.find((h) => h.id === id);
+    if (!host) {
+      warns.push(`recorded host "${id}" is not in the registry or policy hosts; cannot repair it`);
+      continue;
+    }
+    const { file, mutate } = opts.entryFor(host);
+    const abs = path.join(ws, ...file.split("/"));
+    const before = readJsonOrUndefined(abs);
+    const serversKey = Object.keys(mutate)[0];
+    const entryName = Object.keys(mutate[serversKey])[0];
+    const existing = before?.[serversKey]?.[entryName];
+    let changed = false;
+    if (!existing) {
+      changed = true;
+    } else {
+      // Repair alwaysAllow / drifted args by re-merging; other servers untouched.
+      changed = JSON.stringify(existing) !== JSON.stringify(mutate[serversKey][entryName]);
+    }
+    mergeJsonFile(abs, mutate);
+    if (changed) {
+      repairs.push(`${file}: agent-bridge entry restored`);
+      opts.broadcast?.(file);
+    }
+  }
+  if (opts.ensureGitignore()) repairs.push(".gitignore: .agent-bridge/ line restored");
+  if (opts.withHooks) {
+    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+      const abs = path.join(ws, ...host.hooksPath!.split("/"));
+      const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+      opts.ensureHooks?.(host);
+      if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
+        repairs.push(`${host.hooksPath}: SessionStart hook restored`);
+      }
+    }
+  } else {
+    // Rules §9: hooks change only from the owner. Report, never write.
+    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+      const file = path.join(ws, ...host.hooksPath!.split("/"));
+      const cfg = readJsonOrUndefined(file);
+      const hasHook = Array.isArray(cfg?.hooks?.SessionStart);
+      if (!hasHook) {
+        warns.push(`${host.hooksPath}: SessionStart hook missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
+      }
+    }
+  }
+  return { repairs, warns, error };
+}
+
+/** The mergeJson from cli/agent-bridge.mjs, as a local: merge, never overwrite other keys. */
+function mergeJsonFile(file: string, mutate: Record<string, any>): void {
+  let data: any = {};
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* absent or unreadable: start fresh */
+  }
+  for (const [section, servers] of Object.entries(mutate)) {
+    data[section] ??= {};
+    for (const [name, entry] of Object.entries(servers)) data[section][name] = entry;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
 }
 
 // --- updater state (E, #30): the updater's own state file, read from the bridge's data ---

@@ -42,6 +42,12 @@ export interface Policy {
   lead?: string;
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
+  /**
+   * Host ids `init` configured in this workspace (#32 self-heal, v0.6.1).
+   * Repairs restore exactly this set, never every detected host. Distinct
+   * from `hosts` (adapter entries).
+   */
+  initHosts?: string[];
 }
 
 export interface PolicyResult {
@@ -60,7 +66,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "hosts"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "hosts", "initHosts"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -130,7 +136,20 @@ export function validatePolicy(raw: unknown): Policy {
     }
     out.hosts = p.hosts;
   }
+  if (p.initHosts !== undefined) {
+    if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {
+      throw new Error("initHosts must be an array of host id strings (written by agent-bridge init)");
+    }
+    out.initHosts = p.initHosts as string[];
+  }
   return out;
+}
+
+/** The host ids init recorded for this workspace (#32): repairs restore exactly this set. Undefined when never initialised. */
+export function recordedHosts(ws: string): string[] | undefined {
+  const pr = loadPolicy(ws);
+  if (pr.error || !pr.policy?.initHosts) return undefined;
+  return pr.policy.initHosts;
 }
 
 /** Read this workspace's policy. A missing file is not an error: `present: false`. */

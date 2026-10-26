@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2 (2026-10-26)
+
+- #32 (A): `init` records the host ids it configured in `.agent-bridge/policy.json` `initHosts` (merged, never overwriting other keys); repairs restore exactly that set, and a workspace with no recorded hosts restores nothing and WARNs to run `agent-bridge init`.
+- #32 (B): `doctor --fix` repairs bridge-owned files only, through the same functions `init` uses (mergeJson, the `.gitignore` append): the agent-bridge entry in each recorded host's MCP config (other servers untouched), the `.agent-bridge/` line in `.gitignore`, and `alwaysAllow` for the bridge tools in roo-format configs. One line per repair, `BRIDGE HEALED <what>` broadcast to the workspace's seats. Hooks are never written without `--hooks` (owner-only, rules §9); the Claude Code project-server approval, stale seats, another-branch host configs and the session-wide IPC variables stay WARN with the exact fix.
+- #32 (C): automatic healing — the doorbell repairs a workspace whose recorded host config is missing or lacks agent-bridge on activation, then registers as usual and broadcasts `BRIDGE HEALED`; when it cannot, it broadcasts `DOORBELL IDLE <reason>`. The `session-start` CLI command (Claude Code SessionStart hook) runs `doctor --fix` without `--hooks`: fast, always exits 0, one summary line.
+- #32 (D): two new doctor WARNs — a workspace with `.agent-bridge/` but no live doorbell seat for an installed roo-family host, and session-wide `ZOO_CODE_IPC_SOCKET_PATH`/`ROO_CODE_IPC_SOCKET_PATH` (launchctl getenv on macOS, process environment elsewhere).
+- zod security upgrade (GHSA-mrhx-c7xc-m3w5): the server now depends on `zod ^4.6.7` (MIT); official zod v4 docs fetched into the workspace corpus with golden queries; invalid tool input still returns `isError`, not a crash; `npm audit` shows no high or critical advisories in `server/`.
+- G (opstrading, Windows): a staging handle inside VS Code's own process tree that survives a window reload makes `rmSync` fail with EPERM on every call while `renameSync` still succeeds — the updater completes the update via rename-aside and later checks keep logging the undeletable aside folders without ever failing or blocking.
+
 ## 0.6.0 (2026-10-25)
 - #2 (F1): a release tag is cut only after `npm run setup && npm test` passes on macOS and Windows against the exact commit, with each run recorded in the release claim (hosted CI is not available: owner's ruling 2026-10-25).
 - #3 (F2): the updater keeps a real clone — `~/.agent-bridge` is a git checkout, updates are staged in `~/.agent-bridge-staging`, verified (`npm run setup && npm test`), then swapped in atomically; the previous version stays in `~/.agent-bridge-previous` for rollback.

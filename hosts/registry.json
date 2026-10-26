@@ -31,6 +31,7 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
+      "extensionsDirs": ["~/.vscode/extensions"],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -50,6 +51,7 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
+      "extensionsDirs": ["~/.vscode-insiders/extensions"],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -69,6 +71,7 @@
       },
       "defaultSeat": "bob",
       "api": "mcp-only",
+      "extensionsDirs": ["~/.bobide/extensions", "~/.bobide-insiders/extensions"],
       "mcpConfig": {
         "path": ".bob/mcp.json",
         "format": "bob",
@@ -76,7 +79,7 @@
         "homeVar": "${HOME}",
         "alwaysAllowKey": "alwaysAllow"
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json"
+      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json. extensionsDirs (issue #43): the owner's machine holds IBM Bob installs under ~/.bobide/extensions and ~/.bobide-insiders/extensions (Tier B observed, 2026-10-26)"
     },
     {
       "id": "vscode",
