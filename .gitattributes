@@ -1,1 +1,2 @@
 rules/*.md text eol=lf
+policies/*.json text eol=lf

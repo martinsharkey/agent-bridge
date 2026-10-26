@@ -1,0 +1,41 @@
+{
+  "workspace": "OpsTrading (Windows PC)",
+  "approved_by": "Martin, directly to opstrading via the question tool, 2026-10-26: \"Replace with the short list (Recommended)\"",
+  "workers": {
+    "commands": {
+      "allow": [
+        ".venv\\Scripts\\python -m pytest",
+        "curl -s -L -o tmp\\",
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git blame",
+        "git grep",
+        "dir",
+        "type",
+        "findstr",
+        "certutil -hashfile",
+        "node",
+        "npm test",
+        "npm run setup"
+      ],
+      "deny": [
+        "git push",
+        "git commit",
+        "git add",
+        "git reset",
+        "git checkout",
+        "git rebase",
+        "git merge",
+        "git tag",
+        "del",
+        "rmdir",
+        "rd",
+        "python",
+        "taskkill",
+        ".venv\\Scripts\\python scripts\\probe_optimisation_keys.py"
+      ]
+    }
+  }
+}
