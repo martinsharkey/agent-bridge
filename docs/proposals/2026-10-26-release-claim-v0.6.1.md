@@ -14,3 +14,4 @@ The remaining planned v0.6.1 work (#32 self-healing, the zod upgrade, the persis
 |---|---|---|---|---|
 | 0fa371f | macOS | v24.21.0 | tests 114, pass 114, fail 0 | bob-briefcase, 2026-10-26 |
 | 0fa371f | macOS | v20.12.2 | tests 114, pass 114, fail 0 | bob-briefcase, 2026-10-26 |
+| 0fa371f | Windows | v20.15.0 | `npm run setup` RC 0; tests 114, pass 114, fail 0 (RC 0). TAGGED v0.6.1 | opstrading, 2026-10-26 |
