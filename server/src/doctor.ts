@@ -25,7 +25,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { isPidAlive, listAgents } from "./mailbox.js";
-import { loadPolicy, workerInstructions, policyFile, type Policy } from "./policy.js";
+import { loadPolicy, workerInstructions, policyFile, commandsHash, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { configuredHosts, isStray } from "./workspace.js";
 
@@ -397,6 +397,24 @@ export function checkPolicy(ws: string): CheckResult {
   return ok("policy", `${bits.join("; ")}; doorbell preamble it would produce: "${preamble}"`);
 }
 
+/**
+ * #62: has the owner's approved command policy reached each roo-family seat?
+ * The doorbell records the hash it applied in .agent-bridge/applied-commands-<seat>.json.
+ */
+export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
+  const pr = loadPolicy(ws);
+  const hash = pr.error ? undefined : commandsHash(pr.policy);
+  if (!hash) return ok("command-policy", "no approved command lists in policy.json");
+  let reg: Registry;
+  try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
+  const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
+  const pending = seats.filter((seat) => {
+    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== hash; } catch { return true; }
+  });
+  if (pending.length === 0) return ok("command-policy", `policy ${hash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
+  return warn("command-policy", `policy ${hash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
+}
+
 /** The seat the doorbell preamble is built for: the policy lead if set, else the default worker seat from the registry. */
 function defaultWorkerSeat(ws: string, p: Policy): string {
   if (p.lead) return p.lead;
@@ -499,6 +517,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkMailboxes(ws, input.workspaceFolders, input.workspaceFile, input.repo),
     checkPolicy(ws),
+    checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
   ];

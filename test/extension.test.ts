@@ -31,9 +31,14 @@ class FakeZoo extends EventEmitter {
   history: Record<string, string> = {};
   /** Task id -> last-active time (ms) of its history record; defaults to now. */
   historyTs: Record<string, number> = {};
-  async startNewTask({ text }: { text: string }) {
+  /** The configuration passed with each startNewTask (#62). */
+  configs: any[] = [];
+  setConfigurationCalls = 0;
+  async setConfiguration() { this.setConfigurationCalls++; }
+  async startNewTask({ text, configuration }: { text: string; configuration?: any }) {
     const id = `task-${this.tasks.length + 1}`;
     this.tasks.push(text);
+    this.configs.push(configuration ?? {});
     this.stack = [id];
     queueMicrotask(() => this.emit("taskActive", id));
     return id;
@@ -201,6 +206,57 @@ describe("agent-bridge extension (fake Zoo)", () => {
     delete rec.beatEveryMs; // a seat that never declared a beat is never judged stale
     fs.writeFileSync(file, JSON.stringify(rec));
     assert.strictEqual(mb.listAgents(s.ws).find((a: any) => a.name === "zoo").stale, false);
+  });
+
+  // --- #62: the owner's approved command lists reach the host ------------------
+  const writePolicy = (ws: string, policy: any) =>
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(policy));
+  const finishTask = async (zoo: any, n: number) => {
+    zoo.say(`task-${n}`, "completion_result", "done");
+    zoo.ask(`task-${n}`, "completion_result");
+    zoo.stack = [];
+    zoo.emit("taskCompleted", `task-${n}`);
+  };
+
+  it("#62: the owner's command lists are applied with the next task, once, without touching the provider profile", async () => {
+    const lists = { allow: ["npm test", "git status"], deny: ["git push", "rm"] };
+    const { ws, zoo, ext, mb } = await startPrepared((s) => {
+      fs.mkdirSync(path.join(s.ws, ".agent-bridge"), { recursive: true });
+      writePolicy(s.ws, { workers: { commands: lists } });
+    });
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "first");
+      await until(() => zoo.tasks.length === 1);
+      assert.deepStrictEqual(zoo.configs[0], { allowedCommands: lists.allow, deniedCommands: lists.deny });
+      assert.strictEqual(zoo.setConfigurationCalls, 0, "setConfiguration (which re-saves the provider profile) is never used");
+      await until(() => mb.transcript(ws, 200).some((m: any) => m.subject === "command-policy"));
+      await finishTask(zoo, 1);
+      mb.sendMessage(ws, "claude", "zoo", "second");
+      await until(() => zoo.tasks.length === 2);
+      assert.deepStrictEqual(zoo.configs[1], {}, "unchanged lists are not re-applied");
+      await finishTask(zoo, 2);
+      writePolicy(ws, { workers: { commands: { allow: ["npm test"], deny: ["git push"] } } });
+      mb.sendMessage(ws, "claude", "zoo", "third");
+      await until(() => zoo.tasks.length === 3);
+      assert.deepStrictEqual(zoo.configs[2], { allowedCommands: ["npm test"], deniedCommands: ["git push"] }, "changed lists are re-applied");
+    } finally { ext.deactivate(); }
+  });
+
+  it("#62: with no command lists, or an invalid policy, nothing is applied", async () => {
+    const { ws, zoo, ext, mb } = await startPrepared((s) => {
+      fs.mkdirSync(path.join(s.ws, ".agent-bridge"), { recursive: true });
+      writePolicy(s.ws, { workers: { commands: { allow: ["npm test\nrm -rf /"], deny: [] } } });
+    });
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "one");
+      await until(() => zoo.tasks.length === 1);
+      assert.deepStrictEqual(zoo.configs[0], {}, "an invalid policy applies nothing");
+      await finishTask(zoo, 1);
+      writePolicy(ws, { workers: { git: "none" } });
+      mb.sendMessage(ws, "claude", "zoo", "two");
+      await until(() => zoo.tasks.length === 2);
+      assert.deepStrictEqual(zoo.configs[1], {}, "no command lists, nothing applied");
+    } finally { ext.deactivate(); }
   });
 
   it("one Zoo installed gives one doorbell even when VS Code reports its id in mixed case (v0.6.1)", async () => {

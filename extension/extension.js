@@ -539,9 +539,30 @@ async function activate(context) {
         if (repaired.length) log(`restored alwaysAllow for agent-bridge tools: ${repaired.join(", ")}`);
         current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
         state = "busy";
-        current.taskId = await api.startNewTask({ configuration: {}, text });
+        // #62: the owner's approved command lists reach the host through the
+        // task's own configuration. In Zoo 3.91, startNewTask({configuration})
+        // -> createTask -> contextProxy.setValues plus the global setting, and
+        // the provider (API) profile is untouched; setConfiguration would
+        // re-save it (corpora/vendor/zoo-code/observed/command-policy-3.91.md).
+        // Applied only when the approved lists change.
+        const cmdHash = mb.commandsHash(pol);
+        const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
+        let appliedHash;
+        try { appliedHash = JSON.parse(fs.readFileSync(appliedFile, "utf8")).hash; } catch {}
+        const configuration = cmdHash && cmdHash !== appliedHash
+          ? { allowedCommands: pol.workers.commands.allow, deniedCommands: pol.workers.commands.deny }
+          : {};
+        current.taskId = await api.startNewTask({ configuration, text });
         saveInflight();
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
+        if (configuration.allowedCommands) {
+          try {
+            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
+            mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
+            mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (policy ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
+            log(`applied the owner's command policy ${cmdHash.slice(0, 8)} to ${product}`);
+          } catch (e) { log(`command policy record failed: ${e && e.message ? e.message : e}`); }
+        }
         if (setAside) {
           idleChecks.delete(setAside);
           try {

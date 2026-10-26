@@ -19,7 +19,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
-export { handleFor, loadPolicy, workerInstructions, type Policy } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, type Policy } from "./policy.js";
 export { chooseWorkspace, writeInitMarker, requireInitialised, isStray, shippedRegistry, INIT_FILE } from "./workspace.js";
 
 export interface Message {
