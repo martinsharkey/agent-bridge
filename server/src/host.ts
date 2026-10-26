@@ -255,8 +255,8 @@ export function attributeClient(
     if (cacheFile) {
       cache[client] = { fingerprint, matches };
       try {
-        fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-        fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2));
+        // #57: never create the mailbox folder just to hold a cache.
+        if (fs.existsSync(path.dirname(cacheFile))) fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2));
       } catch {
         /* cache is an optimisation only */
       }

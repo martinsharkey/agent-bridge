@@ -18,7 +18,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
-export { handleFor, loadPolicy, workerInstructions, type Policy } from "./policy.js";
+import { requireInitialised, discoverInitialised } from "./workspace.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, type Policy } from "./policy.js";
+export { chooseWorkspace, writeInitMarker, requireInitialised, isStray, shippedRegistry, INIT_FILE } from "./workspace.js";
 
 export interface Message {
   id: string;
@@ -77,6 +79,19 @@ export interface AgentInfo {
    * declared about itself, and a declaration never overwrites a detection.
    */
   llmSource?: LlmSource;
+  /**
+   * How often this seat's own heartbeat fires, in ms, as declared by the seat
+   * (#45). listAgents marks the seat `stale` when it has missed
+   * STALE_AFTER_MISSED_BEATS of its own beats; no per-host timeout.
+   */
+  beatEveryMs?: number;
+  /**
+   * What the seat's inbox loop is doing (#45): "attached", "busy: …",
+   * "waiting: host task <id> open", or "idle: …". Reported by the seat.
+   */
+  inbox?: string;
+  /** Computed by listAgents from lastSeen and beatEveryMs; never persisted. */
+  stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
   alive?: boolean;
 }
@@ -99,9 +114,12 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox">
 >;
-const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence"] as const;
+const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox"] as const;
+
+/** A seat that has missed this many of its own declared beats is shown as stale (#45). */
+export const STALE_AFTER_MISSED_BEATS = 3;
 
 /** What the MCP client told us about itself during initialize. */
 export interface HostIdentity {
@@ -149,19 +167,12 @@ export function bridgeRoot(workspaceRoot: string): string {
 
 /**
  * Walk up from `startDir` (default: cwd) to find the nearest directory that
- * contains a `.agent-bridge/` mailbox. Returns the workspace root (the parent
- * of `.agent-bridge/`), or null if none is found.
+ * contains an initialised `.agent-bridge/` mailbox. Returns the workspace root
+ * (the parent of `.agent-bridge/`), or null if none is found. A stray mailbox
+ * on the way is passed over (#57).
  */
 export function discoverWorkspace(startDir?: string): string | null {
-  let dir = path.resolve(startDir ?? process.cwd());
-  const root = path.parse(dir).root;
-  for (;;) {
-    if (fs.existsSync(path.join(dir, ".agent-bridge"))) return dir;
-    if (dir === root) return null;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
+  return discoverInitialised(startDir ?? process.cwd());
 }
 
 /** Lowercase, dash-separated, trimmed to the 32 chars a name allows. */
@@ -224,6 +235,7 @@ export function recordUnknownHost(bridgeRootDir: string, id: HostIdentity): void
     firstSeen: seen[id.host]?.firstSeen ?? now,
     lastSeen: now,
   };
+  requireInitialised(path.dirname(bridgeRootDir));
   fs.mkdirSync(bridgeRootDir, { recursive: true });
   writeAtomic(file, JSON.stringify(seen, null, 2));
 }
@@ -256,6 +268,7 @@ export function readAgentName(bridgeRootDir: string, host?: string): string | nu
  * agents in one workspace each remember their own seat across restarts.
  */
 export function writeAgentName(bridgeRootDir: string, name: string, host?: string): void {
+  requireInitialised(path.dirname(bridgeRootDir));
   fs.mkdirSync(bridgeRootDir, { recursive: true });
   if (!host) {
     writeAtomic(path.join(bridgeRootDir, ".name"), name);
@@ -277,7 +290,10 @@ function messagesDir(ws: string): string {
 function agentsDir(ws: string): string {
   return path.join(bridgeRoot(ws), "agents");
 }
+// #57: only a folder set up by `agent-bridge init` (or configured for a host
+// before the init marker existed) may hold a mailbox; this throws otherwise.
 function ensureDirs(ws: string): void {
+  requireInitialised(ws);
   fs.mkdirSync(messagesDir(ws), { recursive: true });
   fs.mkdirSync(agentsDir(ws), { recursive: true });
 }
@@ -393,6 +409,10 @@ export function listAgents(ws: string): AgentInfo[] {
     .map((a) => ({
       ...a,
       alive: isPidAlive(a.pid),
+      stale:
+        typeof a.beatEveryMs === "number" && a.beatEveryMs > 0
+          ? Date.now() - Date.parse(a.lastSeen) > STALE_AFTER_MISSED_BEATS * a.beatEveryMs
+          : false,
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
@@ -816,6 +836,7 @@ function withLock<T>(lock: string, fn: () => T): T {
 /** Append one event to the workspace's hash-chained audit trail. Never throws. */
 export function appendAudit(ws: string, event: { event: string; [key: string]: unknown }): AuditEntry | null {
   try {
+    requireInitialised(ws);
     fs.mkdirSync(auditDir(ws), { recursive: true });
     const file = auditFile(ws);
     return withLock(`${file}.lock`, () => {

@@ -28,6 +28,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 
 export interface Policy {
   /** Workspace name, declared here, never guessed from the folder name. */
@@ -37,7 +38,15 @@ export interface Policy {
   /** Seat → estate-unique handle (F20), e.g. {"claude":"bob-briefcase","zoo":"bob-briefcase/zoo"}. */
   handles?: Record<string, string>;
   /** What workers may do. Push and merge are always lead-only. */
-  workers?: { git?: "none" | "commit-only" | "full"; shell?: "plain-only" | "any" };
+  workers?: {
+    git?: "none" | "commit-only" | "full";
+    shell?: "plain-only" | "any";
+    /**
+     * #62: the owner's approved command lists for roo-family hosts' auto-approval
+     * (allowedCommands / deniedCommands). Applied by the doorbell; deny wins.
+     */
+    commands?: { allow: string[]; deny: string[] };
+  };
   /** The seat that may push and merge. */
   lead?: string;
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
@@ -110,7 +119,7 @@ export function validatePolicy(raw: unknown): Policy {
     if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
     const w = p.workers as Record<string, unknown>;
     for (const key of Object.keys(w)) {
-      if (key !== "git" && key !== "shell") throw new Error(`workers.${key} is not a known policy key (expected git or shell)`);
+      if (key !== "git" && key !== "shell" && key !== "commands") throw new Error(`workers.${key} is not a known policy key (expected git, shell or commands)`);
     }
     const workers: NonNullable<Policy["workers"]> = {};
     if (w.git !== undefined) {
@@ -120,6 +129,20 @@ export function validatePolicy(raw: unknown): Policy {
     if (w.shell !== undefined) {
       if (typeof w.shell !== "string" || !(SHELL_MODES as readonly string[]).includes(w.shell)) throw new Error(`workers.shell must be one of ${SHELL_MODES.join(" | ")}`);
       workers.shell = w.shell as Policy["workers"] extends { shell?: infer S } ? S : never;
+    }
+    if (w.commands !== undefined) {
+      const c = w.commands as Record<string, unknown>;
+      if (typeof c !== "object" || c === null || Array.isArray(c)) throw new Error("workers.commands must be an object with allow and deny lists");
+      for (const key of Object.keys(c)) if (key !== "allow" && key !== "deny") throw new Error(`workers.commands.${key} is not known (expected allow or deny)`);
+      const list = (name: "allow" | "deny"): string[] => {
+        const v = c[name] ?? [];
+        if (!Array.isArray(v) || v.length > 500) throw new Error(`workers.commands.${name} must be a list of at most 500 command prefixes`);
+        for (const item of v) {
+          if (typeof item !== "string" || !item.trim() || /[\r\n]/.test(item)) throw new Error(`workers.commands.${name} entries must be non-empty single-line strings`);
+        }
+        return v as string[];
+      };
+      workers.commands = { allow: list("allow"), deny: list("deny") };
     }
     out.workers = workers;
   }
@@ -147,6 +170,13 @@ export function validatePolicy(raw: unknown): Policy {
 
 /** The host ids init recorded for this workspace (#32): repairs restore exactly this set. Undefined when never initialised. */
 export function recordedHosts(ws: string): string[] | undefined {
+  // #57 put the recorded hosts in .agent-bridge/init.json (written by init, or
+  // as a legacy marker on first use); policy.json `initHosts` is the earlier
+  // v0.6.5 work-in-progress location, still read so nothing recorded is lost.
+  try {
+    const marker = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "init.json"), "utf8"));
+    if (Array.isArray(marker?.hosts) && marker.hosts.every((h: unknown) => typeof h === "string")) return marker.hosts;
+  } catch { /* no marker */ }
   const pr = loadPolicy(ws);
   if (pr.error || !pr.policy?.initHosts) return undefined;
   return pr.policy.initHosts;
@@ -247,4 +277,15 @@ export function refusedNeed(policy: Policy | undefined, seat: string, needs: str
     }
   }
   return null;
+}
+
+
+/**
+ * #62: a stable hash of the owner's approved command lists, so the doorbell
+ * re-applies them only when they change. Undefined when the policy has none.
+ */
+export function commandsHash(policy: Policy | undefined): string | undefined {
+  const c = policy?.workers?.commands;
+  if (!c) return undefined;
+  return createHash("sha256").update(JSON.stringify({ allow: c.allow, deny: c.deny })).digest("hex");
 }

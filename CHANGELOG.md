@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.4 (2026-10-26)
+- #62: the owner's approved command lists reach roo-family hosts. Owner's words: "that will mean i am a bottleneck". `policy.json` `workers.commands {allow, deny}` is validated (single-line prefixes, at most 500 each). The doorbell applies the lists with the next task it starts, through the task's own configuration: in Zoo 3.91, startNewTask → createTask → contextProxy.setValues plus the global setting. That never touches the provider (API) profile, which `setConfiguration` would re-save. The lists are applied only when they change, and every application is recorded in the audit trail and broadcast (`COMMAND POLICY APPLIED`). doctor's new `command-policy` check shows any seat still pending. Zoo reads `allowedCommands` from settings only once, so editing settings.json alone had no effect.
+
+## 0.6.3 (2026-10-26)
+- #57: in a multi-root window the doorbell no longer attaches to the first folder holding any `.agent-bridge/`. Seats had split across a stray mailbox in a parent folder and the real one, so a live seat looked dead and its mail went unread. Owner's words: "i need this to be fixed properly". The fix detects dynamically, with nothing hard-coded:
+  - **Ranking.** Folders are ranked: this host's own config naming agent-bridge, then the init marker, then any registered host's config. A tie at the best rank attaches to nothing, and the owner and the tied mailboxes are told.
+  - **Init marker.** `agent-bridge init` writes `.agent-bridge/init.json` (`bridgeVersion`, `hosts`, `at`, `via`). A folder configured before the marker existed keeps working and gets the marker on first use (`via: "legacy"`).
+  - **No mailbox without init.** No send, read, heartbeat, seat name, audit entry, cache or in-flight write creates `.agent-bridge/`, or writes into one that was never initialised. Such a call errors with "run `agent-bridge init`". The server's walk-up from the cwd passes over a stray mailbox.
+  - **Stray mailboxes.** One that was never initialised is reported to the owner by path, and is never attached to or deleted.
+  - **Updater.** It starts on every activation path, including a window that attaches to no workspace (none configured, ambiguous, or no agent extension). With no mailbox it broadcasts nothing and records why in its state file (`status: not-attached`, plus `attach` on every later record).
+  - **CLI.** A folder that was never set up gives a one-line `agent-bridge: … not initialised …` and exit 1, not a stack trace.
+  - **Doctor.** A new `mailboxes` check covers the open folders, plus those of any workspace file in the folder or its parent that lists it. It WARNs on a stray or a second mailbox, and FAILs when two folders are configured for one host.
+
+## 0.6.2 (2026-10-26)
+- #45 hotfix: a seat is never blocked for good after a window reload. Owner's words: "fixed in an update … without hardcoding any fixes". Decisions use the host's own signals, with no per-host timeouts:
+  - A request re-attached after a reload is released with an `INTERRUPTED` note when the host shows its task is not running: no event since activation, and history last active before activation. It is also released when the task is not open and the host cannot report its history.
+  - A task restored into the panel that is not running no longer blocks queued requests. It is set aside, it stays in the host's history, and the requester is told.
+  - A task that shows activity is never evicted.
+- Heartbeat on its own timer. Seats declare `beatEveryMs` and report an `inbox` state (attached / busy / waiting). `listAgents`, `agents` and session-start show a seat as STALE once it misses 3 of its own beats.
+- The doorbell logs which build activated, and where. A tick error is broadcast once (`DOORBELL ERROR`) instead of only being logged.
+
+## 0.6.1 (2026-10-26)
+- Hotfix: one installed Zoo produced two doorbells in each window, because extension ids were compared case-sensitively (registry `zoocodeorganization.zoo-code`, VS Code `ZooCodeOrganization.zoo-code`); two doorbells polling one inbox could start a request twice. Ids are now compared case-insensitively, and one window never runs two doorbells for the same seat. Owner's instruction: fix urgently.
 ## 0.6.2 (2026-10-26)
 
 - #32 (A): `init` records the host ids it configured in `.agent-bridge/policy.json` `initHosts` (merged, never overwriting other keys); repairs restore exactly that set, and a workspace with no recorded hosts restores nothing and WARNs to run `agent-bridge init`.

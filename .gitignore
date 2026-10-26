@@ -8,5 +8,6 @@ vrag/.chromadb/
 vrag/__pycache__/
 extension/policy.mjs
 extension/hosts.mjs
+extension/workspace.mjs
 extension/registry.json
 tmp/

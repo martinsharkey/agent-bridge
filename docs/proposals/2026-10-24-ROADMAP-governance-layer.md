@@ -1,10 +1,11 @@
 # Strategic roadmap: from agent-bridge to an AI governance layer (proposal, round 1)
 
-**Status: ROADMAP CONSENSUS REACHED (2026-10-24).**
+**Status: ADOPTED by Martin (2026-10-25); consensus reached 2026-10-24.**
 - All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree RM1-RM8 as
   amended over two rounds. Nobody rejected any item.
-- Martin decides whether to adopt the roadmap; nothing beyond issues #2-#26 is raised until he
-  does.
+- **ADOPTED by Martin, 2026-10-25,** to opstrading directly: "4 adopt" (in reply to "Agent
+  governance roadmap ... The agents agreed it, but you haven't adopted it."). RM1-RM8 may now be
+  raised as issues and planned into releases.
 - See [Roadmap round 1 results](#roadmap-round-1-results) and
   [Roadmap round 2 results](#roadmap-round-2-results).
 

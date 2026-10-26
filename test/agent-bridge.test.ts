@@ -25,7 +25,8 @@ import {
 } from "../server/src/mailbox.js";
 import { appRootOf, readExtension, readIde, extensionDirOf, attributeClient, codexModel, lastModelInTranscript } from "../server/src/host.js";
 
-const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-"));
+// #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
+const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 
 describe("agent-bridge mailbox (direct import)", () => {
   it("delivers a direct message only to its recipient, once", () => {

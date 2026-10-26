@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,7 @@ import {
   checkSeats,
   checkMultiRoot,
   checkPolicy,
+  checkCommandPolicy,
   checkGitIdentity,
   checkUpdaterState,
   updaterStateFile,
@@ -22,7 +24,8 @@ import {
 } from "../server/src/doctor.js";
 import { toolsList } from "../server/src/hosts.js";
 
-const tmp = (prefix: string) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+// #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
+const tmp = (prefix: string) => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
 
 describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () => {
@@ -239,5 +242,20 @@ describe("agent-bridge doctor CLI", () => {
     const r = runDoctor(ws, { repo: ws, workspaceFolders: [ws] });
     assert.ok(r.checks.length >= 7);
     assert.ok(["OK", "WARN", "FAIL"].includes(r.anyFail ? "FAIL" : "OK"));
+  });
+
+  it("#62 command-policy: WARN until the approved lists are applied to each roo-family seat, then OK", () => {
+    const ws = tmp("ab-doc-cmd-");
+    fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [] } } }));
+    assert.strictEqual(checkCommandPolicy(ws).status, "OK", "no lists: nothing to apply");
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workers: { commands: { allow: ["npm test"], deny: ["git push"] } } }));
+    const pending = checkCommandPolicy(ws);
+    assert.strictEqual(pending.status, "WARN");
+    assert.match(pending.detail, /not yet applied to zoo/);
+    const policy = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"));
+    const hash = createHash("sha256").update(JSON.stringify({ allow: policy.workers.commands.allow, deny: policy.workers.commands.deny })).digest("hex");
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash }));
+    assert.strictEqual(checkCommandPolicy(ws).status, "OK");
   });
 });
