@@ -18,9 +18,10 @@ if (!win) chmodSync("server/build/index.js", 0o755); // executable bit; Windows 
 copyFileSync("server/build/mailbox.js", "extension/mailbox.mjs");
 copyFileSync("server/build/policy.js", "extension/policy.mjs");
 copyFileSync("server/build/hosts.js", "extension/hosts.mjs");
+copyFileSync("server/build/workspace.js", "extension/workspace.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
-// The copied modules are ESM; their compiled imports of ./policy.js must name the .mjs copy.
-for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs"]) {
-  writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/policy\.js"/g, 'from "./policy.mjs"'));
+// The copied modules are ESM; their compiled imports of sibling .js modules must name the .mjs copies.
+for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/workspace.mjs"]) {
+  writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/(policy|hosts|workspace)\.js"/g, 'from "./$1.mjs"'));
 }
 run("npx", ["--yes", "@vscode/vsce@3", "package", "--no-dependencies", "--skip-license", "-o", "agent-bridge.vsix"], "extension");

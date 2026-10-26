@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- #57: in a multi-root window the doorbell no longer attaches to the first folder holding any `.agent-bridge/`. Seats had split across a stray mailbox in a parent folder and the real one, so a live seat looked dead and its mail went unread. Owner's words: "i need this to be fixed properly". The fix detects dynamically, with nothing hard-coded:
+  - **Ranking.** Folders are ranked: this host's own config naming agent-bridge, then the init marker, then any registered host's config. A tie at the best rank attaches to nothing, and the owner and the tied mailboxes are told.
+  - **Init marker.** `agent-bridge init` writes `.agent-bridge/init.json` (`bridgeVersion`, `hosts`, `at`, `via`). A folder configured before the marker existed keeps working and gets the marker on first use (`via: "legacy"`).
+  - **No mailbox without init.** No send, read, heartbeat, seat name, audit entry, cache or in-flight write creates `.agent-bridge/`, or writes into one that was never initialised. Such a call errors with "run `agent-bridge init`". The server's walk-up from the cwd passes over a stray mailbox.
+  - **Stray mailboxes.** One that was never initialised is reported to the owner by path, and is never attached to or deleted.
+  - **Doctor.** A new `mailboxes` check covers the open folders, plus those of any workspace file in the folder or its parent that lists it. It WARNs on a stray or a second mailbox, and FAILs when two folders are configured for one host.
+
 ## 0.6.2 (2026-10-26)
 - #45 hotfix: a seat is never blocked for good after a window reload. Owner's words: "fixed in an update … without hardcoding any fixes". Decisions use the host's own signals, with no per-host timeouts:
   - A request re-attached after a reload is released with an `INTERRUPTED` note when the host shows its task is not running: no event since activation, and history last active before activation. It is also released when the task is not open and the host cannot report its history.

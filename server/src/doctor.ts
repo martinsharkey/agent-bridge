@@ -14,6 +14,8 @@
  * - Zoo's .roo/mcp.json alwaysAllow contains every bridge tool;
  * - seats: liveness per seat; WARN on two live sessions claiming one seat;
  * - multi-root: the workspace file lists the folders the bridge expects;
+ * - mailboxes (#57): one mailbox per window; a stray (never initialised)
+ *   `.agent-bridge/` WARNs by name; two folders configured for one host FAIL;
  * - policy.json valid, and the doorbell preamble it would produce;
  * - git identity: `git config user.name` equal to policy `owner` while a handle
  *   is set → WARN "agents commit as the owner; use -c user.name=<handle>".
@@ -25,6 +27,7 @@ import { execFileSync } from "node:child_process";
 import { isPidAlive, listAgents } from "./mailbox.js";
 import { loadPolicy, workerInstructions, policyFile, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
+import { configuredHosts, isStray } from "./workspace.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -319,6 +322,65 @@ function checkMultiRootFile(ws: string, workspaceFolders: string[], workspaceFil
   return ok("multi-root", `workspace file lists all ${expected.length} open folder(s)`);
 }
 
+// --- mailboxes (#57) ----------------------------------------------------------
+
+/** Folders a workspace file lists, resolved against the file's own folder. */
+function listedFolders(workspaceFile: string): string[] {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(workspaceFile, "utf8"));
+    const base = path.dirname(path.resolve(workspaceFile));
+    return (Array.isArray(cfg?.folders) ? cfg.folders : [])
+      .map((f: any) => (typeof f === "string" ? f : f?.path))
+      .filter((p: unknown): p is string => typeof p === "string")
+      .map((p: string) => path.resolve(base, p));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every folder that shares a window with `ws`: the open folders, plus the
+ * folders of any workspace file in `ws` or its parent that lists `ws`.
+ */
+export function windowFolders(ws: string, workspaceFolders: string[], workspaceFile?: string): string[] {
+  const self = path.resolve(ws);
+  const files = [
+    ...(workspaceFile ? [workspaceFile] : []),
+    ...findWorkspaceFiles(ws),
+    ...findWorkspaceFiles(path.dirname(self)),
+  ];
+  const all = new Set([self, ...workspaceFolders.map((f) => path.resolve(f))]);
+  for (const file of files) {
+    const listed = listedFolders(file);
+    if (listed.includes(self)) for (const f of listed) all.add(f);
+  }
+  return [...all];
+}
+
+export function checkMailboxes(ws: string, workspaceFolders: string[], workspaceFile?: string, root?: string): CheckResult {
+  const folders = windowFolders(ws, workspaceFolders, workspaceFile);
+  const byHost = new Map<string, string[]>();
+  for (const f of folders) {
+    for (const h of configuredHosts(f, workspaceRegistry(f, root))) byHost.set(h.id, [...(byHost.get(h.id) ?? []), f]);
+  }
+  const ties = [...byHost].filter(([, fs]) => fs.length > 1);
+  if (ties.length) {
+    const detail = ties.map(([id, fs]) => `${id} is configured in ${fs.join(" and ")}`).join("; ");
+    return fail("mailboxes", `ambiguous: ${detail}; the doorbell attaches to none of them`,
+      "remove the agent-bridge entry from all but one of those folders, or open them in separate windows");
+  }
+  const strays = folders.filter((f) => isStray(f, workspaceRegistry(f, root)));
+  const mailboxes = folders.filter((f) => fs.existsSync(path.join(f, ".agent-bridge")) && !strays.includes(f));
+  const bits: string[] = [];
+  if (strays.length) bits.push(`never-initialised mailbox ignored: ${strays.map((f) => path.join(f, ".agent-bridge")).join(", ")}`);
+  if (mailboxes.length > 1) bits.push(`${mailboxes.length} mailboxes in one window: ${mailboxes.join(", ")}`);
+  if (bits.length) {
+    return warn("mailboxes", bits.join("; "),
+      strays.length ? `remove ${strays.map((f) => path.join(f, ".agent-bridge")).join(", ")}, or run \`agent-bridge init\` there if it should be a bridge workspace` : "keep one bridge workspace per window");
+  }
+  return ok("mailboxes", `one mailbox in this window (${folders.length} folder(s) checked)`);
+}
+
 // --- policy ----------------------------------------------------------------
 
 export function checkPolicy(ws: string): CheckResult {
@@ -435,6 +497,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
+    checkMailboxes(ws, input.workspaceFolders, input.workspaceFile, input.repo),
     checkPolicy(ws),
     checkGitIdentity(ws, gitUserName(ws)),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),

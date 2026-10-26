@@ -17,7 +17,8 @@ import {
 } from "../server/src/policy.js";
 import { sendMessage, readInbox, listAgents, auditFile } from "../server/src/mailbox.js";
 
-const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "ab-policy-"));
+// #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
+const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-policy-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 const writePolicy = (ws: string, p: unknown) => {
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(policyFile(ws), JSON.stringify(p, null, 2));

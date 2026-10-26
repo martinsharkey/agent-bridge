@@ -17,7 +17,8 @@ import {
   isHumanSeat,
 } from "../server/src/mailbox.js";
 
-const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-"));
+// #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
+const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 
 describe("cancel (F4): mailbox", () => {
   it("cancelling a queued request marks it cancelled and sends the issuer exactly one CANCELLED reply", () => {

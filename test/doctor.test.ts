@@ -22,7 +22,8 @@ import {
 } from "../server/src/doctor.js";
 import { toolsList } from "../server/src/hosts.js";
 
-const tmp = (prefix: string) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+// #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
+const tmp = (prefix: string) => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
 
 describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () => {

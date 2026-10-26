@@ -67,25 +67,34 @@ async function activate(context) {
   };
   const registryFor = (ws) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(ws)?.hosts);
 
-  // --- workspace detection: any folder with the mailbox or a registered config
-  // that names agent-bridge (not one hard-coded path).
-  const findWorkspace = () => {
-    for (const p of folderPaths) {
-      if (fs.existsSync(path.join(p, ".agent-bridge"))) return p;
-      for (const host of registryFor(p).hosts) {
-        try {
-          const cfg = JSON.parse(fs.readFileSync(path.join(p, ...host.mcpConfig.path.split("/")), "utf8"));
-          if ((cfg?.servers ?? cfg?.mcpServers ?? {})["agent-bridge"]) return p;
-        } catch { /* this host has no config here */ }
-      }
-    }
-    return undefined;
+  // --- workspace detection (#57): rank the open folders rather than take the
+  // first one holding any `.agent-bridge/`. This host's own config naming
+  // agent-bridge wins, then the init marker, then any host's config; a tie at
+  // the best rank attaches to nothing, and a never-initialised mailbox is a
+  // stray that is reported, never attached to.
+  const ownHostIds = hostsMod.loadRegistry(__dirname).hosts.filter((h) => h.api === "roo-family").map((h) => h.id);
+  const choice = mb.chooseWorkspace(folderPaths, registryFor, ownHostIds);
+  const warnOwner = (text) => {
+    out.appendLine(text);
+    try { vscode.window.showWarningMessage(text); } catch {}
   };
-  const ws = findWorkspace();
-  if (!ws) {
-    out.appendLine("agent-bridge not configured in any workspace folder (no .agent-bridge/ and no registered host config); idle. Run `agent-bridge init` to enable.");
+  for (const stray of choice.strays) {
+    warnOwner(`Agent Bridge: ${path.join(stray, ".agent-bridge")} was never initialised (no init marker and no host config naming agent-bridge); it is ignored. Remove it, or run \`agent-bridge init\` in ${stray} if that folder should be a bridge workspace.`);
+  }
+  if (choice.ambiguous.length) {
+    const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
+    warnOwner(text);
+    for (const tied of choice.ambiguous) {
+      try { mb.sendMessage(tied, "bridge", "*", text, { subject: "workspace-ambiguous" }); } catch {}
+    }
     return;
   }
+  const ws = choice.chosen;
+  if (!ws) {
+    out.appendLine("agent-bridge not configured in any workspace folder (no init marker and no registered host config); idle. Run `agent-bridge init` to enable.");
+    return;
+  }
+  if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
   const registry = registryFor(ws);
   const policy = policyFor(ws);
   const BRIDGE_TOOLS = hostsMod.toolsList();
@@ -231,7 +240,8 @@ async function activate(context) {
     function saveInflight() {
       if (!current || !current.taskId) return;
       try {
-        fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+        // #57: the doorbell is attached only to an initialised mailbox, so the
+        // folder exists; it is never created here.
         fs.writeFileSync(inflightFile, JSON.stringify({
           msgId: current.msg.id,
           from: current.msg.from,
