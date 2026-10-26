@@ -109,6 +109,23 @@ describe("#57 no mailbox without init", () => {
     assert.deepStrictEqual(marker.hosts, ["zoo"]);
   });
 
+  it("the CLI says \"not initialised\" in one line, exits 1, and creates nothing", () => {
+    const ws = tmp("ab57-cli-");
+    const { AGENT_BRIDGE_NAME: _n, ...inherited } = process.env;
+    let code = 0;
+    let err = "";
+    try {
+      execFileSync(process.execPath, [CLI, "--workspace", ws, "send", "zoo", "hi"], { encoding: "utf8", stdio: "pipe", env: { ...inherited, AGENT_BRIDGE_NAME: "claude" } });
+    } catch (e: any) {
+      code = e.status;
+      err = String(e.stderr ?? "");
+    }
+    assert.strictEqual(code, 1);
+    assert.match(err, /not initialised/);
+    assert.strictEqual(err.trim().split("\n").length, 1, `one line, no stack trace:\n${err}`);
+    assert.ok(!fs.existsSync(path.join(ws, ".agent-bridge")), "no .agent-bridge was created");
+  });
+
   it("an MCP server started in an uninitialised folder creates no mailbox and says why", async () => {
     assert.ok(fs.existsSync(SERVER), "run `npm run setup` first");
     const ws = tmp("ab57-srv-");
@@ -193,14 +210,22 @@ describe("#57 extension attaches to the right folder", () => {
   let origLoad: any;
   let fakeVscode: any;
   let ext: any;
+  // The updater keeps its state next to its home; keep it in a temp folder, never the real one.
+  const home = path.join(tmp("ab57-home-"), "bridge-home");
+  const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
+    process.env.AGENT_BRIDGE_HOME = home;
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return fakeVscode;
       return origLoad.call(this, req, ...rest);
     };
   });
-  after(() => { try { ext?.deactivate(); } catch {} Module._load = origLoad; });
+  after(() => {
+    try { ext?.deactivate(); } catch {}
+    Module._load = origLoad;
+    if (savedHome === undefined) delete process.env.AGENT_BRIDGE_HOME; else process.env.AGENT_BRIDGE_HOME = savedHome;
+  });
 
   async function activate(folders: string[]) {
     const zoo = new FakeZoo();
@@ -240,6 +265,19 @@ describe("#57 extension attaches to the right folder", () => {
     assert.ok(!fs.existsSync(path.join(parent, ".agent-bridge", "agents", "zoo.json")), "nothing written to the stray");
     assert.ok(!fs.existsSync(path.join(parent, ".agent-bridge", "messages")), "no messages folder in the stray");
     assert.ok(warnings.some((w) => w.includes(parent)), "the stray is reported to the owner");
+  });
+
+  it("still starts the updater in a window that attaches to nothing, and records why", async () => {
+    const a = tmp("ab57-ua-");
+    const b = tmp("ab57-ub-");
+    zooConfig(a);
+    zooConfig(b);
+    await activate([a, b]);
+    const state = JSON.parse(fs.readFileSync(path.join(path.dirname(home), `.${path.basename(home)}-update-state.json`), "utf8"));
+    assert.strictEqual(state.status, "not-attached");
+    assert.match(state.reason, /ambiguous/);
+    assert.ok(!fs.existsSync(path.join(a, ".agent-bridge", "messages")) || fs.readdirSync(path.join(a, ".agent-bridge", "messages")).every((f) => !/update/.test(fs.readFileSync(path.join(a, ".agent-bridge", "messages", f), "utf8"))),
+      "no update broadcast into a mailbox the window is not attached to");
   });
 
   it("attaches to nothing when two folders are configured for the same host, and says so", async () => {

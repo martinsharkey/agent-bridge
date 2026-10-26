@@ -25,6 +25,8 @@ import { loadRegistry, mergeHosts, type HostEntry, type Registry } from "./hosts
 import { loadPolicy } from "./policy.js";
 
 export const INIT_FILE = "init.json";
+/** Error code on the refusal, so callers can report it in one line. */
+export const NOT_INITIALISED = "AGENT_BRIDGE_NOT_INITIALISED";
 
 export interface InitMarker {
   /** The bridge version that wrote the marker, when known. */
@@ -110,7 +112,7 @@ export function requireInitialised(ws: string): void {
   if (!hasInitMarker(ws)) {
     const hosts = configuredHosts(ws, registryFor(ws));
     if (hosts.length === 0) {
-      throw new Error(`agent-bridge is not initialised in ${ws}: run \`agent-bridge init\` there`);
+      throw Object.assign(new Error(`agent-bridge is not initialised in ${ws}: run \`agent-bridge init\` there`), { code: NOT_INITIALISED });
     }
     writeInitMarker(ws, { hosts: hosts.map((h) => h.id), via: "legacy" });
   }

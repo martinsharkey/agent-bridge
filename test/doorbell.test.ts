@@ -84,7 +84,10 @@ function setup(extensions: Record<string, FakeAgent>) {
 describe("doorbell as a generic roo-family driver (part R)", () => {
   let origLoad: any;
   let current: any;
+  // The updater keeps its state next to its home: never the real one in a test.
+  const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
+    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
@@ -92,7 +95,10 @@ describe("doorbell as a generic roo-family driver (part R)", () => {
       return origLoad.call(this, req, ...rest);
     };
   });
-  after(() => { Module._load = origLoad; });
+  after(() => {
+    Module._load = origLoad;
+    if (savedHome === undefined) delete process.env.AGENT_BRIDGE_HOME; else process.env.AGENT_BRIDGE_HOME = savedHome;
+  });
 
   async function start(extensions: Record<string, FakeAgent>) {
     current = setup(extensions);

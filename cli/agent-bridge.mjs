@@ -20,6 +20,14 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// #57: a folder that was never set up is a usage error, not a crash: say so in
+// one line and exit 1. Anything else keeps its stack trace.
+process.on("uncaughtException", (e) => {
+  if (e && e.code === "AGENT_BRIDGE_NOT_INITIALISED") console.error(`agent-bridge: ${e.message}`);
+  else console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});
+
 const HOME_DIR = path.resolve(process.env.AGENT_BRIDGE_HOME || path.dirname(fileURLToPath(import.meta.url)) + "/..");
 const argv = process.argv.slice(2);
 const wsFlag = argv.indexOf("--workspace");

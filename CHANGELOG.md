@@ -6,6 +6,8 @@
   - **Init marker.** `agent-bridge init` writes `.agent-bridge/init.json` (`bridgeVersion`, `hosts`, `at`, `via`). A folder configured before the marker existed keeps working and gets the marker on first use (`via: "legacy"`).
   - **No mailbox without init.** No send, read, heartbeat, seat name, audit entry, cache or in-flight write creates `.agent-bridge/`, or writes into one that was never initialised. Such a call errors with "run `agent-bridge init`". The server's walk-up from the cwd passes over a stray mailbox.
   - **Stray mailboxes.** One that was never initialised is reported to the owner by path, and is never attached to or deleted.
+  - **Updater.** It starts on every activation path, including a window that attaches to no workspace (none configured, ambiguous, or no agent extension). With no mailbox it broadcasts nothing and records why in its state file (`status: not-attached`, plus `attach` on every later record).
+  - **CLI.** A folder that was never set up gives a one-line `agent-bridge: … not initialised …` and exit 1, not a stack trace.
   - **Doctor.** A new `mailboxes` check covers the open folders, plus those of any workspace file in the folder or its parent that lists it. It WARNs on a stray or a second mailbox, and FAILs when two folders are configured for one host.
 
 ## 0.6.2 (2026-10-26)

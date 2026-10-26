@@ -123,6 +123,7 @@ class Updater {
    * @param {(ms:number)=>Promise<void>} [o.sleep]   timer stand-in (injectable for tests)
    * @param {number} [o.pollMs]       idle-wait poll interval (default 1 s)
    * @param {number} [o.deferLimit]   idle-wait iteration cap before deferring (default 3600)
+   * @param {string} [o.attachNote]   why this window attached to no workspace (#57); recorded in the state file
    */
   constructor(o) {
     Object.assign(this, o);
@@ -185,7 +186,9 @@ class Updater {
   writeState(entry) {
     try {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
-      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...entry }, null, 2) + "\n");
+      // #57: a window that attached to no workspace says why in every state record.
+      const attach = this.attachNote ? { attach: this.attachNote } : {};
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...entry, ...attach }, null, 2) + "\n");
     } catch (e) {
       this.log(`update state write failed: ${e.message}`);
     }
