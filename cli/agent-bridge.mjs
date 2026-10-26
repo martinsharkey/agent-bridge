@@ -9,6 +9,7 @@
 //   agent-bridge cancel <messageId> [reason]     cancel a request (as AGENT_BRIDGE_NAME, or the human seat without it)
 //   agent-bridge inbox                            unread messages for me (marks them read)
 //   agent-bridge watch                            exit when an unsolicited message arrives (for background use)
+//   agent-bridge codex-listen --thread <UUID>      deliver direct messages through Codex's native queue
 //   agent-bridge agents | transcript [n] | session-start
 //   agent-bridge audit verify | audit tail [n]   check or read the hash-chained audit trail
 //
@@ -245,6 +246,15 @@ if (cmd === "ask") {
   out(r);
   process.exit(r.reply ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
+else if (cmd === "codex-listen") {
+  try {
+    const { listenCodex } = await import("./codex-listener.mjs");
+    await listenCodex(ws, requireMe(), argv.slice(1), mb);
+  } catch (error) {
+    console.error(`agent-bridge: ${error.message}`);
+    process.exitCode = 1;
+  }
+}
 // F4: cancel a request. With AGENT_BRIDGE_NAME set, the CLI cancels as that
 // seat (and the mailbox enforces issuer-only); with nothing set it acts as the
 // human seat, so the person at the terminal can cancel any request.
@@ -360,6 +370,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | inbox | watch | wake | codex-listen --thread <UUID> [--from-now] [--once] | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
   process.exit(64);
 }
