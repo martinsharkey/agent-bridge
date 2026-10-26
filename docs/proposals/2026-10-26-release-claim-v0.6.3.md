@@ -9,3 +9,4 @@
 | a6c7807 | macOS | v20.12.2 | tests 135, pass 135, fail 0 | bob-briefcase, 2026-10-26 |
 
 Zoo's larger release (self-heal, zod, #42 #43 #44 #48 #50 #51 #54 #55, fresh-install test) becomes v0.6.4.
+| a6c7807 | Windows | v20.15.0 | `npm run setup` RC 0; tests 135, pass 135, fail 0 (RC 0). TAGGED v0.6.3 | opstrading, 2026-10-26 |
