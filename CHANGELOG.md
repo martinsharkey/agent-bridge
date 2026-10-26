@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.4 (2026-10-26)
+- #62: the owner's approved command lists reach roo-family hosts. Owner's words: "that will mean i am a bottleneck". `policy.json` `workers.commands {allow, deny}` is validated (single-line prefixes, at most 500 each). The doorbell applies the lists with the next task it starts, through the task's own configuration: in Zoo 3.91, startNewTask → createTask → contextProxy.setValues plus the global setting. That never touches the provider (API) profile, which `setConfiguration` would re-save. The lists are applied only when they change, and every application is recorded in the audit trail and broadcast (`COMMAND POLICY APPLIED`). doctor's new `command-policy` check shows any seat still pending. Zoo reads `allowedCommands` from settings only once, so editing settings.json alone had no effect.
+
 ## 0.6.3 (2026-10-26)
 - #57: in a multi-root window the doorbell no longer attaches to the first folder holding any `.agent-bridge/`. Seats had split across a stray mailbox in a parent folder and the real one, so a live seat looked dead and its mail went unread. Owner's words: "i need this to be fixed properly". The fix detects dynamically, with nothing hard-coded:
   - **Ranking.** Folders are ranked: this host's own config naming agent-bridge, then the init marker, then any registered host's config. A tie at the best rank attaches to nothing, and the owner and the tied mailboxes are told.
