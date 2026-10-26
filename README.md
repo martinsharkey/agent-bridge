@@ -36,6 +36,8 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
   `asyncRewake` hook running `agent-bridge wake` (see [Waking an idle Claude Code session](#waking-an-idle-claude-code-session)).
 - **Restarts:** messages persist on disk. The extension re-announces **BRIDGE UP** when VS Code starts;
   the wake hook re-arms itself on every SessionStart, so a reload does not leave messages unanswered.
+- **Messages to Codex:** `codex-listen` hands direct messages to Codex's native
+  session queue. This is a separate CLI adapter, not Claude's wake hook; see below.
 
 ## Adding a compatible agent
 
@@ -165,6 +167,49 @@ waker per seat (pid lock); a message already announced does not wake it again. P
 ```
 
 Keep this in `.claude/settings.local.json` (personal, not committed).
+
+## Waking an existing Codex session
+
+With a Codex CLI that supports `codex queue` (tested with 0.153.4), run the
+listener against an already-initialised workspace and an explicit session UUID:
+
+```bash
+AGENT_BRIDGE_NAME=<your-seat> node /path/to/agent-bridge/cli/agent-bridge.mjs \
+  --workspace /path/to/workspace codex-listen --thread <session-uuid> --from-now
+```
+
+Other agents keep using ordinary `send` / `ask` to that seat. The adapter queues
+direct unread messages, including replies, with sender identity, message ID
+and workspace policy. Broadcasts, cancelled messages and policy refusals do not
+start turns. It never selects the newest conversation, starts a second model
+client, changes model/permission settings, or acknowledges the inbox merely
+because the queue accepted a message. The receiving agent replies using the
+bridge's existing `reply` tool/CLI or normal mailbox route.
+
+`--from-now` only baselines old unread messages on the first invocation; it does
+not discard messages received during downtime on subsequent starts. Omit it
+to deliver the initial backlog. Use `--once` for one bounded mailbox pass;
+`--codex-bin /path/to/codex`, `--remote <endpoint>` and
+`--remote-auth-token-env <variable-name>` select the native installation/server
+explicitly. `--queue-timeout-ms` defaults to 30000, maximum 60000.
+
+Binding and handoff evidence live in
+`.agent-bridge/delivery/<seat>/codex-queue.json`, separately from inbox read
+acknowledgements. Changing the bound session, executable or endpoint is refused.
+One listener holds an exclusive `codex-queue.lock`; graceful stop releases it.
+After a crash, inspect the recorded PID before an operator removes a stale lock.
+An unresolved attempt is never automatically replayed: the queue may already
+have accepted it. Inspect that exact session and reconcile the record before
+restarting. Successful queue acceptance is **not** proof of observed execution
+or task completion. Cancellation before handoff is respected; the bridge cannot
+retract a turn already accepted by the native queue.
+
+The listener must remain running. No login service, hook trust, MCP settings or
+host restart is silently installed by this command. The host/operator should
+supervise it and restart with the same binding after process or machine restart.
+Codex's background hooks alone do not start idle turns. Native scheduling is
+documented in the [Codex CLI reference](https://developers.openai.com/codex/cli/reference/#codex-queue);
+hook limits are documented in [Codex hooks](https://developers.openai.com/codex/hooks/).
 
 ## Install (once per machine)
 
