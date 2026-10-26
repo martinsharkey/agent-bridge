@@ -336,13 +336,14 @@ describe("agent-bridge extension (fake Zoo)", () => {
     } finally { ext.deactivate(); }
   });
 
-  it("with no policy file the preamble is exactly today's text (F7a)", async () => {
+  it("with no policy file the preamble is the default instruction, with no git ban (F7a; owner 26 Oct 2026)", async () => {
     const { ws, zoo, ext, mb } = await start();
     try {
       mb.sendMessage(ws, "claude", "zoo", "plain request");
       await until(() => zoo.tasks.length === 1);
       const text = zoo.tasks[0];
-      assert.match(text, /Plain commands only: no pipes, no &&, no 2>&1\. Do not run git\./);
+      assert.ok(text.includes("Work on your own branch or worktree, never main"), text);
+      assert.doesNotMatch(text, /Do not run git/);
     } finally { ext.deactivate(); }
   });
 
