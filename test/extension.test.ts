@@ -92,6 +92,30 @@ describe("agent-bridge extension (fake Zoo)", () => {
     return { ...current, ext, mb };
   }
 
+  it("one Zoo installed gives one doorbell even when VS Code reports its id in mixed case (v0.6.1)", async () => {
+    // Observed 2026-10-26 on v0.6.0: the registry id is lower-case, VS Code's
+    // extension id is "ZooCodeOrganization.zoo-code"; getExtension() matches
+    // case-insensitively and extensions.all lists the same extension, so the
+    // case-sensitive duplicate check made two doorbells for one Zoo.
+    const s = setup();
+    const lines: string[] = [];
+    s.fakeVscode.window.createOutputChannel = () => ({ appendLine: (l: string) => { lines.push(l); } });
+    const zooExt = { id: "ZooCodeOrganization.zoo-code", isActive: true, exports: s.zoo, packageJSON: { displayName: "Zoo Code", version: "3.91.100666" } };
+    s.fakeVscode.extensions.getExtension = (id: string) => (id.toLowerCase() === zooExt.id.toLowerCase() ? zooExt : undefined);
+    (s.fakeVscode.extensions as any).all = [zooExt];
+    current = s;
+    delete require.cache[require.resolve(extPath)];
+    const ext = require(extPath);
+    await ext.activate({ subscriptions: [] });
+    try {
+      const mb = await import(pathToFileURL(mailboxPath).href);
+      assert.strictEqual(lines.filter((l) => l.startsWith("Using agent extension:")).length, 1, lines.join("\n"));
+      assert.ok(lines.some((l) => /\(1 doorbell\(s\)/.test(l)), lines.join("\n"));
+      const ups = mb.transcript(s.ws, 50).filter((m: any) => m.subject === "bridge-up");
+      assert.strictEqual(ups.length, 1, "exactly one BRIDGE UP");
+    } finally { ext.deactivate(); }
+  });
+
   it("restores bridge tools to Zoo's alwaysAllow on start", async () => {
     const { ws, ext } = await start();
     try {

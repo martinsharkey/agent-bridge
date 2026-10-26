@@ -110,8 +110,11 @@ async function activate(context) {
     candidates.push({ ext, id, entry });
   }
   // Fallback: scan installed extensions that look like a known family by id.
+  // VS Code extension ids are case-insensitive (getExtension matches either
+  // case) and extensions.all reports the publisher's casing, so compare
+  // lower-cased: one installed extension must never become two doorbells.
   for (const ext of vscode.extensions.all) {
-    if (candidates.some((c) => c.id === ext.id)) continue;
+    if (candidates.some((c) => c.id.toLowerCase() === String(ext.id).toLowerCase())) continue;
     if (!ext.id || !probeRe.test(ext.id)) continue;
     candidates.push({ ext, id: ext.id, entry: undefined });
   }
@@ -128,6 +131,13 @@ async function activate(context) {
         rooEntries.find((h) => (h.match.extensionIds ?? []).some((known) => known.split(".")[1] === id.split(".")[1])) ??
         rooEntries[0];
       if (!host) continue;
+      // Guard: one seat's inbox is polled by at most one doorbell per window,
+      // otherwise two doorbells could start the same request twice.
+      const clash = matched.find((m) => m.host.defaultSeat === host.defaultSeat);
+      if (clash) {
+        out.appendLine(`skipping ${id}: seat ${host.defaultSeat} already has a doorbell (${clash.id}) in this window`);
+        continue;
+      }
       matched.push({ ext, id, api, host });
     } catch { /* extension would not activate; skip */ }
   }

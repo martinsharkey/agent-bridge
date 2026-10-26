@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.1 (2026-10-26)
+- Hotfix: one installed Zoo produced two doorbells in each window, because extension ids were compared case-sensitively (registry `zoocodeorganization.zoo-code`, VS Code `ZooCodeOrganization.zoo-code`); two doorbells polling one inbox could start a request twice. Ids are now compared case-insensitively, and one window never runs two doorbells for the same seat. Owner's instruction: fix urgently.
+
 ## 0.6.0 (2026-10-25)
 - #2 (F1): a release tag is cut only after `npm run setup && npm test` passes on macOS and Windows against the exact commit, with each run recorded in the release claim (hosted CI is not available: owner's ruling 2026-10-25).
 - #3 (F2): the updater keeps a real clone — `~/.agent-bridge` is a git checkout, updates are staged in `~/.agent-bridge-staging`, verified (`npm run setup && npm test`), then swapped in atomically; the previous version stays in `~/.agent-bridge-previous` for rollback.
