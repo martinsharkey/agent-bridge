@@ -191,9 +191,10 @@ export function handleSlug(handle: string): string {
  * The instruction a seat gets when its workspace has no policy file. It states
  * the owner's standing rules, not a blanket git ban: the owner, 26 Oct 2026,
  * "This needs to be changed centrally and updated ... These restrictions are
- * not ones I added." A workspace narrows or widens this with policy.json.
+ * not ones I added." It also carries the owner's bundling rule (rules section 6).
+ * A workspace narrows or widens this with policy.json.
  */
-export const DEFAULT_INSTRUCTIONS = "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead.";
+export const DEFAULT_INSTRUCTIONS = "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead. Bundle related changes; run targeted tests while working and the full suite once at the end.";
 
 /**
  * The worker instruction the doorbell prepends to every request (F7a). With no

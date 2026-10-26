@@ -40,6 +40,7 @@ The sections follow IBM's agent development lifecycle (ADLC): plan, build, test 
 - Read the tool's own result lines, not an exit code. Check that every number is really measured by the command you ran, on the tree you think you're on.
 - Review is independent of the author. By default, the worker's own subagent reviews against these rules. The lead then re-runs the tests, checks the diff is the worker's own, and never relies on the worker's report alone.
 - Report only your own edits, with file:line. Delete code that has no purpose.
+- Bundle work; don't fragment it. Assess the whole change first and group related edits into one coherent change set, rather than many tiny chunks that each need their own cycle. While working, run only the targeted tests the change touches; run the full suite once, on the finished bundle. Never trigger a full suite for each small step. Wasted test cycles cost time and usage.
 
 ## 7. Deploy: change things safely
 - Least privilege: work only inside the open workspace, and never use `~`. If you need something from outside, say so; the lead brings it in.
