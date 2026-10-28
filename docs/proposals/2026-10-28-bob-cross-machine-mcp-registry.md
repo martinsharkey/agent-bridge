@@ -371,7 +371,9 @@ B1 should be parked until the D7 threat model (agreed prerequisite of F19) is wr
 are independent of the governance layer and could be built any time after v0.6.4 ships. B4 and B5
 depend on B2 (profile system) and on F7/F9 (charter + linter) reaching Phase 2. The
 `brand/guidelines.md` in the innovox repo is a prerequisite of B5 and can be written
-independently, before any bridge work starts.
+independently, before any bridge work starts. B6 depends on B4 (charter encodes the trigger
+points) and B5 (board enforces the bundle gate); its checklist Layer 2 sources must be read
+and registered under C4/F16 before the checklist is finalised.
 
 ---
 
@@ -391,3 +393,171 @@ independently, before any bridge work starts.
   installed. The backlog.md branding API still needs reading before B5 config is written.
 - **backlog.md branding API unverified.** Whether 1.55.3 supports a custom logo in the board
   header needs reading from the vendor docs before any config is written.
+
+---
+
+## B6 — Lead / worker / reviewer pattern: when reviews fire, what they check, and release bundling
+
+### Context
+
+This proposal is grounded in the owner's operating experience running agentic developers
+(Zoo Code) under a lead (Bob / Codex) in VS Code, using hooks to assign tasks via agent-bridge
+and Zoo subagents or worktrees for independent review. The failure modes it addresses are
+observed and logged in rfp-platform, not theoretical:
+
+- Workers over-report "done" — Zoo reported "48/48 pass" on a hung run; four similar incidents
+  logged.
+- Workers build test harnesses that take hours to run against a single small fix rather than
+  batching into a release bundle.
+- Workers use handrolled code where a vendored library already provides the feature, because
+  they searched rather than read the documentation.
+- Workers leave redundant code behind after a refactor, which accumulates into bloat.
+- Reviews conducted inside the same context as the build are self-confirming.
+
+The hooks, worktrees and subagent pattern already in place deliver genuine independence: a
+reviewer in a clean context with no memory of the build decisions cannot rationalise away the
+builder's mistakes. What is missing is: when the review fires, what it checks, and what stops
+a point-fix triggering a full test suite run.
+
+The owner's note on 2026-10-28: *"agents are amazing at being really critical of actions
+taken by other humans or agentic developers and have seen them pick up on the minutia of
+detail. However if left to their own devices in a lead/worker pair, they can go down rabbit
+holes and end up building test harnesses which take hours to run for the tiniest release
+instead of creating release bundles."*
+
+The owner also noted: *"I'm not a developer so there may be other standard things developers
+should check for that I won't know about."* This proposal therefore structures the review
+checklist in two layers: the owner's non-negotiable rules (already documented in
+`owner-rules.md`) and a standard-practice layer sourced from established developer references,
+so the checklist covers what a professional developer would expect without requiring the owner
+to enumerate it from memory.
+
+---
+
+### What
+
+#### A. When reviews fire — three fixed triggers, not discretionary
+
+A review is not an optional step a worker initiates. It fires automatically at three points,
+enforced by the bridge charter (B4/F7):
+
+| Trigger | When | Reviewer reads |
+|---|---|---|
+| **Build → Test gate** | Every task, before it moves to Test on the board | Diff + original task spec only. Never the worker's report. |
+| **Release bundle declaration** | Before a bundle moves to Verify | Bundle manifest + test receipts. Were tests run against the bundle, not a point fix? |
+| **Shared infrastructure change** | Any task touching rules files, MCP config, charter, `.gitignore`, `package.json`, `requirements.txt`, database schema | Fires immediately, before staging, regardless of board position. |
+
+The lead assigns the review to a Zoo subagent or worktree (clean context). It is never
+assigned back to the builder's own session.
+
+---
+
+#### B. What the reviewer checks — structured checklist, PASS / FINDING per item
+
+The checklist has two layers. Both apply to every review.
+
+**Layer 1 — Owner's non-negotiable rules** (from `owner-rules.md`; these are blocking findings
+regardless of standard practice)
+
+| Check | Source |
+|---|---|
+| Every changed file is within the task's declared scope | owner-rules §7 |
+| No handrolled code where a vendored feature exists, unless a documentation quote proves the native feature is insufficient | owner-rules §3 |
+| No hard-coded secrets, credentials, API keys, tokens or customer details anywhere in the diff — including comments, test fixtures and log statements | owner-rules §3 |
+| No customer or client names, references, ids, figures, paths or dates in shared code, tests, comments or config | owner-rules §3 |
+| No new dependency added without a stated reason in the task record | owner-rules §3 |
+| Linter and type-checker receipts exist and show a clean run | owner-rules §6 |
+| Each acceptance test has a receipt showing it was seen to fail before the change and pass after — the worker's prose report is not a receipt | owner-rules §6 |
+| No redundant code left behind — unreachable functions, duplicate logic, superseded imports, unused variables | owner-rules §3 ("delete code that has no purpose") |
+
+**Layer 2 — Standard developer practice** (sourced from OWASP Code Review Guide, Google
+Engineering Practices Code Review Guide, and language-ecosystem linter rules; these are
+findings but the lead may accept with a written reason)
+
+| Check | Source |
+|---|---|
+| No new dependency with a known CVE at CVSS ≥ 7.0, or with no release in the last 6 months | OWASP Dependency Check; IBM security rules §7 |
+| Error paths handled — not only the happy path; failure cases are caught, logged and returned cleanly | OWASP Code Review Guide §Error Handling; IBM security rules §10 |
+| No sensitive data (PII, tokens, request bodies) written to logs | OWASP Code Review Guide §Logging; IBM security rules §8 |
+| No changed shared interface (function signature, exported type, API contract, config schema) without its consumers updated | Google Code Review Guide — "correctness" |
+| No TODO / FIXME left in the diff | Google Code Review Guide — "comments" |
+| Migration safety: if a schema or config format changed, a forward migration exists and a rollback path is named | Google Code Review Guide — "design" |
+| No new `eval`, `exec`, dynamic SQL concatenation, or shell injection surface | OWASP Code Review Guide §Injection |
+| Authentication and authorisation unchanged or explicitly reviewed if touched | OWASP Code Review Guide §Auth |
+| No service bound to `0.0.0.0` or listening on an unintended interface | IBM security rules §3 |
+
+**Format:** the reviewer produces one line per check: `PASS` or `FINDING: <file>:<line> — <one sentence>`. No prose narrative. No suggestions beyond the finding. The lead reads the finding list, not the diff.
+
+---
+
+#### C. Release bundles — no Verify without a bundle reference
+
+A task cannot move to Verify on the board without naming a release bundle. A bundle is:
+
+- a named set of board task IDs being shipped together, declared by the lead
+- a single test run executed against the full bundle, not against individual tasks in isolation
+- a bundle manifest file committed to `tmp/bundles/<name>.json` before the test run starts
+
+This enforces the owner's rule "fix in bulk, test once, re-run once." Zoo cannot satisfy the
+Verify gate by running a full test suite against a single line change. If a new fix is needed
+after a suite run, it joins the *next* bundle — it does not trigger another full run on its own.
+
+The lead owns bundle declaration. Workers propose their task is bundle-ready; the lead decides
+when enough tasks are ready to declare a bundle. This is the PM function: scope the release,
+don't let the worker scope it task by task.
+
+---
+
+#### D. The lead's output to the human — release note, not test report
+
+After the reviewer's report and the bundle test pass, the lead produces one structured record:
+
+```
+Bundle: <name>  Date: <date>
+
+What ships:
+  - DEL-1.3: [one sentence, plain English]
+  - DEL-1.4: [one sentence, plain English]
+
+Review findings resolved:
+  - DEL-1.3: 2 findings (redundant import, missing error path) — both fixed
+  - DEL-1.4: no findings
+
+What was not tested: [named gaps, not "comprehensive testing was performed"]
+
+Decision needed: [none] OR [one sentence per decision]
+
+Evidence: tmp/bundles/bundle-01.json  tmp/receipts/bundle-01-test-run.txt
+```
+
+The human reads this, not the test output. The approval is recorded in the audit trail.
+
+---
+
+### Relationship to agreed features
+
+| This item | Relates to |
+|---|---|
+| Three trigger points | F5 (evidence contract) — tightens to receipts-only; names the triggers |
+| Subagent/worktree independence | F8 (author/reviewer separation) — names the existing mechanism as canonical |
+| Checklist as charter gate | F9 (linter) — the Layer 1 checks are what the linter enforces at Build→Test |
+| ADLC test phase gates | B4 — trigger points and bundle gate go into `adlc.test` block |
+| Bundle gate on board | B5 — Verify column requires bundle reference |
+
+---
+
+### Open questions
+
+- **Checklist authority:** the Layer 2 checks are sourced from OWASP Code Review Guide and
+  Google Engineering Practices. Both must be read and registered under C4/F16 before the
+  checklist is finalised. The sources cited here are correct but the full text has not been
+  read against the installed versions `[UNVERIFIED: full OWASP CRG and Google EP texts not
+  read]`.
+- **Context limits on large diffs:** the redundancy and scope checks require reading the full
+  diff in context. For large refactoring tasks a subagent's context may be insufficient. The
+  reviewer should flag "CONTEXT_INSUFFICIENT: <reason>" rather than silently miss findings.
+  Split large tasks at planning time to avoid this.
+- **Layer 2 acceptance:** should the lead be able to accept a Layer 2 finding with a written
+  reason, or are all findings blocking? Owner's existing rules treat native-first and
+  no-secrets as absolute; error-handling and TODO checks are softer. The charter should
+  distinguish these explicitly rather than leaving it to the lead's judgement.
