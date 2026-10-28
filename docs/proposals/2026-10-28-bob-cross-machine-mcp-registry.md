@@ -326,9 +326,12 @@ every agent that builds Innovox-branded tooling. It should cover:
 - what the brand means: "Design through innovation", Oxford connection, the ox emblem
 - what to avoid (placing the logo on light backgrounds, using unofficial colours)
 
-This file does not exist yet. It should be created in `martinsharkey/innovox` before any
-Innovox-branded tooling is built, so the branding is documented at source rather than inferred
-from CSS by each agent independently.
+**Status: DONE (2026-10-28).** `brand/guidelines.md`, `brand/tokens.json` and
+`brand/accessibility.md` were committed to `martinsharkey/innovox` on 2026-10-28 (commits
+584c164, 11d1890, 7dc2304), sourced from the owner's brand zip. The skill
+`~/.bob/skills/innovox-brand/` was installed on the same date. Any agent can now activate the
+`innovox-brand` skill to get the full brand system before building Innovox tooling, and the
+canonical files are citable from the GitHub repo.
 
 ### Why
 
@@ -383,8 +386,8 @@ independently, before any bridge work starts.
 - **Token cost of multiple MCPs is unquantified.** The three current servers (agent-bridge,
   rfp-vrag, backlog.md) are each small, but the total is unmetered. B2's registry schema field
   makes this visible before a session starts.
-- **No Innovox brand guidelines file.** Every agent building Innovox tooling infers branding
-  from the website CSS. A `brand/guidelines.md` in martinsharkey/innovox is a prerequisite for
-  consistent tooling. B5 cannot be built correctly without it.
+- **Innovox brand guidelines now committed.** `brand/guidelines.md`, `brand/tokens.json` and
+  `brand/accessibility.md` are in `martinsharkey/innovox` and the `innovox-brand` skill is
+  installed. The backlog.md branding API still needs reading before B5 config is written.
 - **backlog.md branding API unverified.** Whether 1.55.3 supports a custom logo in the board
   header needs reading from the vendor docs before any config is written.
