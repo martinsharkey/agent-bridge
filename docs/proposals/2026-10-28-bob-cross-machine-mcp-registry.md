@@ -183,6 +183,177 @@ loaded.
 
 ---
 
+## B4 — ADLC as a first-class workspace methodology (new; extends F7 charter)
+
+### What
+
+The owner's rules file (`owner-rules.md`) already maps directly to IBM's six ADLC phases (Plan,
+Code and Build, Test and Release, Deploy, Operate, Monitor) — the section headers say so
+explicitly. What is missing is the bridge *enforcing* the phase boundaries rather than presenting
+them as a rules document an agent may or may not have read.
+
+Proposed: the workspace charter (F7) gains a structured `adlc:` block that the bridge linter
+(F9) checks at task boundaries:
+
+```yaml
+adlc:
+  plan:
+    requires: [task_spec, acceptance_tests, branch]
+  build:
+    evidence_order: [rag, headless_research, recall]
+    native_first: true
+    hand_rolled_requires: owner_approval
+  test:
+    done_means: [test_seen_failing, test_now_passing, independent_review]
+    review_independent: true
+  deploy:
+    one_writer_per_file: true
+  operate:
+    record_rulings: true
+  monitor:
+    catalogue_agents: true
+```
+
+The linter refuses a task brief that skips a required plan field, flags a message body
+containing `RECALL_UNVERIFIED` and counts such claims per task, and blocks a "done" report
+that has no evidence of a previously-failing test. The backlog.md board (B5) maps these phases
+to its own column workflow so the task record and the delivery board stay in sync.
+
+The ADLC also governs what an agent bootstraps at init time. When `agent-bridge init` reads a
+profile (B2), the profile's specialism declares which ADLC phase gates apply and what evidence
+is required at each one — so a clinical-safety workspace enforces DCB0129 review evidence at
+Test and Release, while a development workspace enforces an independent reviewer record.
+
+### Why
+
+- The owner said on 2026-10-28: "it would be good to configure backlog.md to use ADLC as a
+  methodology when using agentic developers to build services or code, or design or anything
+  that falls in the ADLC lifecycle."
+- Martin applied ADLC to Zoo's backlog work in rfp-platform (Sprint 1 ADLC labels, DEL-1.x
+  tasks). Having the bridge enforce the same methodology means it applies consistently across
+  every workspace and every specialism, not just when a human sets it up manually.
+- The owner's rule "RAG first, cited research second, recall last" (section 4 of owner-rules.md)
+  is a machine-checkable build-phase gate. Today it is a prose rule; this makes it
+  structurally enforced.
+- A task that cannot move from Build to Test without a seen-failing-then-passing test record is
+  a structural answer to Zoo's pattern of over-reporting "done" (rfp-platform, four incidents
+  logged).
+
+### Open questions
+
+- The full IBM ADLC guide is behind a registration form
+  (https://www.ibm.com/forms/mkt-whitepaper-f42e50). The article read-log covers only the IBM
+  Think article. The full guide must be retrieved and registered under C4/F16 before any phase
+  names or gate definitions are mapped to IBM's own specification. Until then, all mappings use
+  the article only and are marked `[UNVERIFIED: full ADLC guide not read]`.
+- Which ADLC gates are universal (apply to every specialism) and which are specialism-specific?
+  The base profile should carry the universal gates; each specialism extends them.
+- Should the linter block a task send, or warn and let the lead override? Blocking is cleaner;
+  a lead override with a written reason keeps escape hatches for genuine exceptions.
+
+---
+
+## B5 — Innovox-branded backlog.md board with ADLC workflow (new)
+
+### What
+
+backlog.md 1.55.3 is already deployed in rfp-platform with ADLC labels. This proposal makes
+the Innovox branding and ADLC methodology the configured default for every workspace that uses
+it, rather than something set up by hand each time.
+
+**A. Branding**
+
+The Innovox brand assets live at `github.com/martinsharkey/innovox` and are fully documented.
+The palette and assets extracted on 2026-10-28:
+
+| Token | Hex | Use |
+|---|---|---|
+| `--navy` | `#0b2745` | Primary background — header, hero, footer; logo placement surface |
+| `--ink` | `#142235` | Body text on light |
+| `--ink-soft` | `#3d4f66` | Secondary text, captions |
+| `--blue` | `#0b66a2` | Links, interactive elements |
+| `--blue-deep` | `#08507f` | Hover, active states |
+| `--cyan` | `#1fb6d4` | Accent — highlights, badges |
+| `--gold` | `#f3c14a` | Accent — status indicators, warnings |
+| `--paper` | `#ffffff` | Page background |
+| `--mist` | `#eef3f8` | Surface / card background |
+| `--line` | `#d3deea` | Borders, dividers |
+| `--error` | `#b42318` | Error state |
+| `--success` | `#116b3c` | Success state |
+
+Fonts: **Lora** (serif, SIL OFL) for headings and reading text; **Inter** (sans-serif, SIL OFL)
+for UI elements and code. Both self-hosted. No third-party font requests.
+
+Logo: the digital Oxford ox above the river and ford, with Oxford's dreaming spires. Light
+linework on navy — always placed on the navy background. Masters: `brand/innovox-logo-master.svg`
+and `brand/innovox-emblem-master.svg` in the innovox repo. The emblem (ox only, no wordmark)
+is the correct choice for compact UI contexts such as a board header.
+
+Strapline: *"Design through innovation"* (from `src/site.config.json`).
+
+**B. ADLC board configuration**
+
+The backlog.md `branding` config sets the logo and colour scheme. The ADLC workflow maps to
+backlog.md's column system:
+
+| Column | ADLC phase | Gate to advance |
+|---|---|---|
+| Backlog | — | Owner or lead accepts into sprint |
+| Plan | Plan | Written spec, acceptance tests, branch/worktree recorded |
+| Build | Code and Build | Native-first check, RAG-first evidence, no hand-rolled without justification |
+| Test | Test and Release | Test seen failing then passing; independent reviewer assigned |
+| Verify | Test and Release | Reviewer confirms: diff is in scope, evidence is real, no stray changes |
+| Accepted | Deploy/Operate | Named authority evidence exists; author cannot self-approve |
+
+Labels follow the existing `adlc-plan`, `adlc-build`, `adlc-test`, `adlc-release`,
+`adlc-deploy`, `adlc-operate`, `adlc-monitor` convention already in use in rfp-platform.
+
+**C. MCP surface**
+
+The backlog.md MCP server name (`backlog`) and tool names stay as-is — they are the vendor's
+surface and changing them would break every agent's existing calls. The Innovox branding is
+applied only to the browser UI and the board configuration, not to the MCP tool names.
+
+**D. branding-guidelines.md in the innovox repo**
+
+The branding palette and rules above are currently only inferable from the CSS and README. A
+committed `brand/guidelines.md` in the innovox repo would make them explicit and citable for
+every agent that builds Innovox-branded tooling. It should cover:
+
+- the palette (tokens → hex → usage context)
+- logo placement rules (navy surface only, emblem for compact contexts, wordmark for full header)
+- typography (Lora for headings/reading, Inter for UI/code)
+- what the brand means: "Design through innovation", Oxford connection, the ox emblem
+- what to avoid (placing the logo on light backgrounds, using unofficial colours)
+
+This file does not exist yet. It should be created in `martinsharkey/innovox` before any
+Innovox-branded tooling is built, so the branding is documented at source rather than inferred
+from CSS by each agent independently.
+
+### Why
+
+- Martin said on 2026-10-28: "it would be good to build a backlog.md MCP with an Innovox logo"
+  and "there should be branding guidelines on martinsharkey/innovox."
+- Without a `brand/guidelines.md`, every agent that builds Innovox tooling must infer the
+  palette from the CSS, risk inconsistency, and cannot cite a canonical source.
+- The ADLC column mapping makes the methodology visible in the board UI, not just in the
+  charter YAML — so Martin can see at a glance which phase every task is in without reading
+  the underlying records.
+
+### Open questions
+
+- backlog.md's `branding` config field: does 1.55.3 support a custom logo URL, or only a
+  colour theme? This must be read from the backlog.md 1.55.3 docs before any config is
+  written `[UNVERIFIED: backlog.md branding API]`.
+- The emblem SVG should be reviewed by Martin before use in tooling. The README notes "a
+  designer-led path cleanup would further simplify its geometry for premium print and signage"
+  — the current vector master may be adequate for a board header at small sizes.
+- Should the Innovox brand workspace be cloned locally and the brand assets made available
+  via B2's MCP registry, so every specialism profile can reference the same assets without
+  fetching from GitHub each time?
+
+---
+
 ## Relationship to agreed features
 
 | This proposal | Relates to | Status of parent |
@@ -190,9 +361,14 @@ loaded.
 | B1 (relay transport) | F19 (federation) — extends scope to live work requests | F19 Phase 4, spec blank |
 | B2 (workspace profile + registry) | F7 (charter) — profile is a machine-readable charter fragment; F11 (capability manifest) — registry schema feeds capability routing | F7 Phase 2, F11 Phase 3 |
 | B3 (advertise MCP) | F11 (capability manifest) — small Phase 2 addition | F11 Phase 3 |
+| B4 (ADLC methodology) | F7 (charter) — ADLC block in charter YAML; F9 (linter) — phase-gate enforcement; owner-rules.md sections 1–9 | F7 Phase 2, F9 Phase 2 |
+| B5 (Innovox board + branding) | B4 (ADLC workflow maps to board columns); B2 (profile declares board config) | B2 and B4 |
 
 B1 should be parked until the D7 threat model (agreed prerequisite of F19) is written. B2 and B3
-are independent of the governance layer and could be built any time after v0.6.2 ships.
+are independent of the governance layer and could be built any time after v0.6.4 ships. B4 and B5
+depend on B2 (profile system) and on F7/F9 (charter + linter) reaching Phase 2. The
+`brand/guidelines.md` in the innovox repo is a prerequisite of B5 and can be written
+independently, before any bridge work starts.
 
 ---
 
@@ -207,3 +383,8 @@ are independent of the governance layer and could be built any time after v0.6.2
 - **Token cost of multiple MCPs is unquantified.** The three current servers (agent-bridge,
   rfp-vrag, backlog.md) are each small, but the total is unmetered. B2's registry schema field
   makes this visible before a session starts.
+- **No Innovox brand guidelines file.** Every agent building Innovox tooling infers branding
+  from the website CSS. A `brand/guidelines.md` in martinsharkey/innovox is a prerequisite for
+  consistent tooling. B5 cannot be built correctly without it.
+- **backlog.md branding API unverified.** Whether 1.55.3 supports a custom logo in the board
+  header needs reading from the vendor docs before any config is written.
