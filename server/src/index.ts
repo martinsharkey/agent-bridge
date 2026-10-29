@@ -42,6 +42,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as path from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { loadPolicy } from "./policy.js";
 import {
   assertName,
@@ -389,6 +390,60 @@ server.registerTool(
   async ({ limit }) => {
     try {
       return ok(transcript(workspace, limit ?? 50));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "lookup_integration",
+  {
+    description:
+      "Return the integration README for a named agent vendor, describing how that agent is " +
+      "onboarded onto agent-bridge: its MCP config path, hook config path, wake mechanism, " +
+      "stop notification pattern, current state, and live test steps. " +
+      "Use this to discover how to wake a peer agent or check what is and is not yet configured. " +
+      "vendor: 'zoo-code' | 'claude-code' | 'ibm-bob' | 'codex'. " +
+      "version: optional major.minor (e.g. '3.83'); omit for the latest documented version.",
+    inputSchema: {
+      vendor: z.enum(["zoo-code", "claude-code", "ibm-bob", "codex"]).describe(
+        "Agent vendor slug: 'zoo-code', 'claude-code', 'ibm-bob', or 'codex'"
+      ),
+      version: z.string().optional().describe(
+        "major.minor version string (e.g. '3.83'). Omit for the latest documented version."
+      ),
+    },
+  },
+  async ({ vendor, version }) => {
+    try {
+      const integrationsRoot = path.join(os.homedir(), ".agent-bridge", "integrations", vendor);
+      // Resolve version: use the supplied one, or pick the latest folder present
+      let resolvedVersion = version;
+      if (!resolvedVersion) {
+        if (!existsSync(integrationsRoot)) {
+          return fail(new Error(`No integration found for vendor '${vendor}'. Available: zoo-code, claude-code, ibm-bob, codex`));
+        }
+        const { readdirSync } = await import("node:fs");
+        const dirs = readdirSync(integrationsRoot, { withFileTypes: true })
+          .filter(d => d.isDirectory())
+          .map(d => d.name)
+          .sort()
+          .reverse(); // highest version last alphabetically → first after reverse
+        if (!dirs.length) {
+          return fail(new Error(`No version folders found under integrations/${vendor}/`));
+        }
+        resolvedVersion = dirs[0];
+      }
+      const readmePath = path.join(integrationsRoot, resolvedVersion, "README.md");
+      if (!existsSync(readmePath)) {
+        return fail(new Error(
+          `Integration doc not found: integrations/${vendor}/${resolvedVersion}/README.md. ` +
+          `Check the integrations/ folder for available versions.`
+        ));
+      }
+      const content = readFileSync(readmePath, "utf8");
+      return ok({ vendor, version: resolvedVersion, content });
     } catch (e) {
       return fail(e);
     }
