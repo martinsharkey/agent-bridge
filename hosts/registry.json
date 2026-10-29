@@ -83,6 +83,29 @@
       "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json. extensionsDirs (issue #43): the owner's machine holds IBM Bob installs under ~/.bobide/extensions and ~/.bobide-insiders/extensions (Tier B observed, 2026-10-26)"
     },
     {
+      "id": "codex",
+      "displayName": "OpenAI Codex",
+      "match": {
+        "extensionIds": [
+          "openai.codex-audio"
+        ]
+      },
+      "defaultSeat": "codex",
+      "api": "codex-hooks",
+      "hooksPath": "~/.codex/settings.json",
+      "hooksNote": "Codex 0.153.x supports asyncRewake: true on Stop hooks — same pattern as claude-code-hooks. Hook config path not yet confirmed on this install. Integration: integrations/codex/0.153/README.md",
+      "cliPath": "~/.local/bin/codex",
+      "wakeCli": "~/.local/bin/codex --resume latest --approval-policy auto-edit -q '<prompt>'",
+      "mcpConfig": {
+        "path": ".mcp.json",
+        "format": "claude",
+        "workspaceVar": null,
+        "homeVar": "${HOME}",
+        "alwaysAllowKey": null
+      },
+      "source": "openai.codex-audio@26.1021.22027 confirmed installed 2026-10-29; CLI 0.153.4 at ~/.local/bin/codex"
+    },
+    {
       "id": "vscode",
       "displayName": "VS Code (native MCP)",
       "match": {
