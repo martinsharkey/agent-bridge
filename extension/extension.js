@@ -43,6 +43,34 @@ let updaterRef; // the self-updater, stopped by deactivate()
 let out;
 /** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
 const doorbellDisposers = [];
+// #55: owner-level events already raised as editor notifications this life.
+// Keyed by event kind + identity so each event notifies once, never per tick.
+const ownerNotified = new Set();
+/** #55: which owner-level event (if any) an updater broadcast represents.
+ * "another-window-updating" is a normal state (item 11), never an alert. */
+function classifyUpdateBroadcast(text) {
+  if (/\bUPDATE FAILED\b/.test(text)) return "update-failed";
+  if (/\bDEFERRED\b/.test(text) && !/another window/i.test(text)) return "update-deferred";
+  if (/\bwaiting-idle\b/i.test(text)) return "update-waiting";
+  return null;
+}
+
+/** #55: one editor notification per owner-level event, with one action each.
+ * Grounded in corpora/vendor/vscode/vscode-api.d.ts.md:11288-11306
+ * (showInformationMessage(message, ...items) -> Thenable<item|undefined> on
+ * dismissal) and the showWarningMessage overloads at :11311+. */
+function notifyOwner(kind, text, action, command) {
+  const key = `${kind}:${text}`;
+  if (ownerNotified.has(key)) return;
+  ownerNotified.add(key);
+  try {
+    const warn = kind === "update-failed" || kind === "update-deferred" || kind === "update-waiting" || kind === "seat-stale";
+    const show = warn ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    Promise.resolve(show(text, action)).then((pick) => {
+      if (pick === action && command) { try { vscode.commands.executeCommand(command); } catch {} }
+    }).catch(() => {});
+  } catch {}
+}
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
@@ -399,9 +427,11 @@ async function activate(context) {
       if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
+      // #48: the exact command or question, never a truncation — the requester
+      // must be able to judge the approval from the alert alone.
       current.pendingApproval =
         message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
-          ? { kind: message.ask, detail: (message.text ?? "").slice(0, 600) }
+          ? { kind: message.ask, detail: message.text ?? "" }
           : null;
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       // Only the PARENT's completion_result finishes the request (#27): the
@@ -517,24 +547,33 @@ async function activate(context) {
             clearInflight();
             const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
             try { mb.replyTo(ws, SEAT, done.msg.id, note); } catch {}
+            // #55: a task the owner's agent was left holding is owner-level.
+            notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
             log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
             return;
           }
         }
         if (current) {
-          // F4 (#25): the request may have been cancelled while the task runs.
-          // Only the issuer or the human seat can have marked it; the mailbox
-          // already sent them the one CANCELLED reply. Cancel the host task
-          // only when it is still the persisted one — never the user's own.
+          // F4 (#25) + #59: the request may have been cancelled while the task
+          // runs. Only the issuer or the human seat can have marked it; the
+          // mailbox already sent them the one CANCELLED reply. Cancel the host
+          // task only when it is still the persisted one — never the user's
+          // own. A delegated request (#59) is cancelled through its child: the
+          // stack top during a delegation IS the child, so the cancel applies
+          // when the top is the child or the parent, cancels whatever is
+          // current (the child; the parent if it resumed), and the one
+          // CANCELLED reply the mailbox already sent stays the only one.
           try {
             const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
             if (msgNow && msgNow.cancelled) {
               let stackNow = [];
               try { stackNow = api.getCurrentTaskStack() ?? []; } catch {}
-              if (current.taskId && stackNow[0] === current.taskId) {
+              const ours = [current.taskId, current.childTaskId].filter(Boolean);
+              const topIsOurs = current.taskId && (stackNow[0] === current.taskId || (current.childTaskId && stackNow[0] === current.childTaskId));
+              if (topIsOurs) {
                 try {
                   api.cancelCurrentTask();
-                  log(`cancelled ${product} task ${current.taskId} for cancelled request ${current.msg.id}`);
+                  log(`cancelled ${product} ${current.childTaskId && stackNow[0] === current.childTaskId ? `subtask ${current.childTaskId} (delegated from ${current.taskId})` : `task ${current.taskId}`} for cancelled request ${current.msg.id}`);
                 } catch (e) {
                   log(`cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
                 }
@@ -543,7 +582,7 @@ async function activate(context) {
                 clearAbortHold();
                 return;
               }
-              if (!current.cancelNotified) {
+              if (!current.cancelNotified && !ours.some((id) => stackNow.includes(id))) {
                 current.cancelNotified = true;
                 try {
                   mb.sendMessage(ws, SEAT, current.msg.from, `CANCEL NOT APPLIED: ${product}'s current task is not this request (message ${current.msg.id}); the running task was left alone.`, { subject: "cancel-not-applied" });
@@ -559,10 +598,15 @@ async function activate(context) {
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
           if (since && !current.question && !current.approvalNotified && Date.now() - since > 20000) {
             current.approvalNotified = true;
+            // #48: the exact command or question travels in the alert.
             const what = current.pendingApproval
               ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
               : `a human action in the ${product} panel (approval or input)`;
             mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval` });
+            // #55: an approval pending is owner-level; the owner can click it
+            // in his own window. Same text as the mailbox alert, so the exact
+            // command/question is here too.
+            notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
           }
           // Answer to a forwarded question?
@@ -651,6 +695,8 @@ async function activate(context) {
         if (msg !== lastTickError) {
           lastTickError = msg;
           try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch {}
+          // #55: a task blocked by a repeating error is owner-level.
+          notifyOwner("task-blocked", `Agent Bridge: seat ${SEAT} is blocked: ${msg}`, "Show seat", "agentBridge.status");
         }
         if (current && !current.taskId) {
           clearInflight();
@@ -727,6 +773,7 @@ async function activate(context) {
         current = null;
         clearInflight();
         try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
+        notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
         return;
       }
@@ -841,6 +888,15 @@ async function activate(context) {
     for (const d of doorbells) await d.tick();
   }, 1000);
   beatTimer = setInterval(() => { for (const d of doorbells) d.beat(); }, BEAT_MS);
+  // #55: a seat going STALE (missing its own heartbeats) is owner-level.
+  const staleTimer = setInterval(() => {
+    try {
+      for (const a of mb.listAgents(ws)) {
+        if (a.stale) notifyOwner("seat-stale", `Agent Bridge: seat ${a.name} went STALE (missed its own heartbeats).`, "Show seat", "agentBridge.status");
+      }
+    } catch {}
+  }, BEAT_MS * 2);
+  doorbellDisposers.push(() => clearInterval(staleTimer));
 }
 
 // --- Self-updater: follow release tags on the bridge's git remote ---------
@@ -889,6 +945,11 @@ function startUpdater(context, { ws, doorbells, mb, attachNote }) {
       try {
         mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
       } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
+      // #55: owner-level update outcomes also reach the owner's own window.
+      // "another-window-updating" is a normal state (item 11), never an alert.
+      const kind = classifyUpdateBroadcast(text);
+      if (kind === "update-failed") notifyOwner(kind, `Agent Bridge: ${text}`, "Update now", "agentBridge.checkForUpdates");
+      else if (kind) notifyOwner(kind, `Agent Bridge: ${text}`, kind === "update-waiting" ? "Open panel" : "Show seat", "agentBridge.status");
     },
   });
   const checkForUpdates = async (manual) => {
@@ -945,4 +1006,5 @@ function deactivate() {
   for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
 }
 
-module.exports = { activate, deactivate };
+// #55: test hooks — the notification layer is exercised without a real editor.
+module.exports = { activate, deactivate, _notifyOwner: notifyOwner, _ownerNotified: ownerNotified, _classifyUpdateBroadcast: classifyUpdateBroadcast };
