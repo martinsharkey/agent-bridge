@@ -180,6 +180,15 @@ async function activate(context) {
   const policy = policyFor(ws);
   const BRIDGE_TOOLS = hostsMod.toolsList();
 
+  // --- bob-api hosts (IBM Bob IDE): own adapter, see ./bob-wake.js ---------
+  // Started before the roo-family search so a window with only Bob still gets
+  // a doorbell for the bob seat.
+  for (const host of registry.hosts.filter((h) => h.api === "bob-api" && h.wake)) {
+    try { startBobDoorbell(host, { ws, mb, policy, out }); } catch (e) {
+      out.appendLine(`bob doorbell for ${host.id} not started: ${e && e.message ? e.message : e}`);
+    }
+  }
+
   // --- find every installed roo-family extension the registry knows ----------
   // The real guard is the API probe below; the registry match just avoids
   // activating every extension in the host to find the right ones.
@@ -1094,6 +1103,112 @@ function startUpdater(context, { ws, doorbells, mb, attachNote }) {
  * for Anthropic, openAiModelId, openRouterModelId, …), so pick the one named
  * for the active provider and fall back to apiModelId.
  */
+// The bob-api doorbell: wiring of ./bob-wake.js to this editor. The agent's
+// API, focus command, log location and delivery choice all come from the
+// host's registry entry (`match.extensionIds`, `wake`).
+async function startBobDoorbell(host, { ws, mb, policy, out }) {
+  const bobWake = require("./bob-wake.js");
+  const { execFile } = require("node:child_process");
+  const os = require("node:os");
+  const ext = (host.match.extensionIds ?? []).map((id) => vscode.extensions.getExtension(id)).find(Boolean);
+  if (!ext) return;
+  const api = ext.isActive ? ext.exports : await ext.activate();
+  if (!api || typeof api.setChatContent !== "function" || typeof api.startTask !== "function") {
+    out.appendLine(`bob doorbell: ${ext.id} does not export setChatContent/startTask; not started`);
+    return;
+  }
+  const wake = host.wake;
+  const seat = host.defaultSeat;
+  const logsRoot = path.join(os.homedir(), ...String(wake.logsDir).split("/"));
+  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, (err, so) => resolve({ err, out: String(so || "") })));
+  const folder = (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.fsPath === ws);
+  const log = (t) => out.appendLine(`[${new Date().toISOString()}] ${t}`);
+  const app = vscode.env.appName;
+  const jxa = (expr) => run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("ApplicationServices"); ${expr}`]);
+  // #52: the key press needs this editor to hold macOS Accessibility. Only the
+  // owner can grant it; the bridge detects it, asks for it and reports it.
+  const permission = bobWake.makePermissionMonitor({
+    log,
+    check: async () => process.platform === "darwin" && (await jxa("$.AXIsProcessTrusted()")).out.trim() === "true",
+    request: async () => {
+      await jxa('$.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
+      await run("open", [wake.permissionPane]);
+    },
+    record: (status, action) => mb.recordWake(ws, seat, { level: wake.delivery, status, ...(action ? { action } : {}) }),
+    lost: () => {
+      const text = `Agent Bridge: ${app} needs Accessibility permission so the bridge can deliver messages into ${host.displayName}'s current chat. System Settings has been opened at Privacy & Security > Accessibility: switch on "${app}". Until then messages wait in ${host.displayName}'s chat input.`;
+      vscode.window.showWarningMessage(text, "Open Accessibility settings").then((pick) => { if (pick) run("open", [wake.permissionPane]); }, () => {});
+      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake FAILED: Accessibility permission off for ${app}; the owner has been asked to allow it.`, { subject: "wake-failed" }); } catch {}
+    },
+    restored: () => {
+      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake confirmed again: Accessibility permission restored for ${app}.`, { subject: "wake-confirmed" }); } catch {}
+    },
+  });
+  if (wake.delivery === "current-chat") {
+    await permission.verify();
+    const pt = setInterval(() => { permission.verify().catch(() => {}); }, wake.permissionCheckMs);
+    doorbellDisposers.push(() => clearInterval(pt));
+  } else {
+    mb.recordWake(ws, seat, { level: wake.delivery, status: "confirmed" });
+  }
+  // The host's integration bundle (Agent Bridge mode, rules, listen skill, MCP
+  // timeout): installed when this host is detected and re-checked so a removal
+  // is repaired and reported. The owner's own edits are never overwritten.
+  const integ = require("./integrations.js");
+  const bundle = integ.pickBundle(path.join(__dirname, "integrations"), host.id, ext.packageJSON?.version);
+  const ensureIntegration = () => {
+    if (!bundle) return;
+    try {
+      const r = integ.installBundle({ ws, bundleDir: bundle, host: host.id });
+      for (const a of r.actions) if (a.result !== "up-to-date") log(`integration ${host.id}: ${a.item} ${a.result}`);
+      if (r.changed.length) {
+        const reinstall = r.changed.some((a) => a.result === "reinstalled");
+        const text = `Agent Bridge: ${reinstall ? "re-installed" : "installed"} ${host.displayName}'s Agent Bridge mode, rules and listen skill in this workspace${r.changed.some((a) => a.item.endsWith("#timeout")) ? " and set its bridge timeout to 1 hour" : ""}.`;
+        try { vscode.window.showInformationMessage(text); } catch {}
+        try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat}: ${text.replace(/^Agent Bridge: /, "")}`, { subject: "integration" }); } catch {}
+      }
+    } catch (e) { log(`integration ${host.id} install failed: ${e && e.message ? e.message : e}`); }
+  };
+  ensureIntegration();
+  const it = setInterval(ensureIntegration, wake.integrationCheckMs);
+  doorbellDisposers.push(() => clearInterval(it));
+  const bell = bobWake.makeBobDoorbell({
+    api, ws, seat, mb, log, wake,
+    workspaceFolder: folder,
+    youAre: () => `${mb.describeSeat(mb.listAgents(ws).find((a) => a.name === seat) || { name: seat })} ${mb.seatRule(seat)}`,
+    instructions: () => mb.workerInstructions(policy, seat),
+    readAgentState: () => {
+      const file = bobWake.findHostLog(logsRoot, process.pid);
+      return file ? bobWake.agentStateFromLog(bobWake.tail(file)) : { state: "unknown", lastLineAt: 0 };
+    },
+    focus: async () => { await vscode.commands.executeCommand(wake.focusCommand); await new Promise((r) => setTimeout(r, wake.focusSettleMs)); },
+    // macOS only: activate this editor, then press Return in the focused chat.
+    pressEnter: async () => {
+      if (process.platform !== "darwin") return { ok: false, error: "key press supported on macOS only" };
+      if (!(await permission.verify())) return { ok: false, error: "Accessibility permission off" };
+      const r = await run("osascript", ["-e", `tell application "${app}" to activate`, "-e", 'tell application "System Events" to key code 36']);
+      return r.err ? { ok: false, error: String(r.err.message || r.err).split("\n")[0] } : { ok: true };
+    },
+    // Owner's keyboard/mouse idle time (macOS IOHIDSystem HIDIdleTime, ns).
+    userIdleMs: async () => {
+      if (process.platform !== "darwin") return Infinity;
+      const r = await run("ioreg", ["-c", "IOHIDSystem"]);
+      const m = /"HIDIdleTime" = (\d+)/.exec(r.out);
+      return m ? Number(m[1]) / 1e6 : 0;
+    },
+    notify: (t) => { try { vscode.window.showInformationMessage(t); } catch {} },
+  });
+  log(`bob doorbell: ${ext.id} ${ext.packageJSON?.version ?? ""} for seat ${seat}, delivery ${wake.delivery} (fallback ${wake.fallback})`);
+  let busy = false;
+  const t = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try { await bell.tick(); } catch (e) { log(`bob doorbell tick failed: ${e && e.message ? e.message : e}`); }
+    finally { busy = false; }
+  }, wake.pollMs);
+  doorbellDisposers.push(() => clearInterval(t));
+}
+
 function detectModel(api) {
   try {
     if (typeof api.getConfiguration !== "function") return undefined;

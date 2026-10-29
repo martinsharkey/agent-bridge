@@ -160,7 +160,7 @@ export function validatePolicy(raw: unknown): Policy {
       const e = h as Record<string, unknown>;
       if (typeof e.id !== "string" || e.id.trim() === "") throw new Error("each hosts entry needs a non-empty string id");
       if (typeof e.defaultSeat !== "string" || e.defaultSeat.trim() === "") throw new Error(`hosts entry "${e.id}" needs a defaultSeat`);
-      if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only`);
+      if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only", "bob-api"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only | bob-api`);
       if (!e.match || typeof e.match !== "object" || Array.isArray(e.match)) throw new Error(`hosts entry "${e.id}" needs a match object`);
       if (!e.mcpConfig || typeof e.mcpConfig !== "object" || typeof (e.mcpConfig as any).path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig with a path`);
     }

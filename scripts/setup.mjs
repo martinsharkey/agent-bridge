@@ -2,7 +2,7 @@
 // One Node script rather than a shell one-liner, so it runs the same on macOS and Windows:
 // Windows' cmd has no `cp` or `chmod`, and `npm install --prefix server` there wrote an
 // `agent-bridge: file:..` dependency into server/package.json.
-import { chmodSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync, writeFileSync, cpSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
 const win = process.platform === "win32";
@@ -26,6 +26,9 @@ copyFileSync("server/build/journal.js", "extension/journal.mjs");
 copyFileSync("server/build/chain.js", "extension/chain.mjs");
 copyFileSync("server/build/resume.js", "extension/resume.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
+// Host integration bundles (modes, rules, skills) ship inside the extension.
+rmSync("extension/integrations", { recursive: true, force: true });
+cpSync("integrations", "extension/integrations", { recursive: true });
 // The copied modules are ESM; their compiled imports of sibling .js modules must name the .mjs copies.
 for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/workspace.mjs", "extension/journal.mjs", "extension/chain.mjs", "extension/resume.mjs"]) {
   // mailbox⇄journal import each other (journal needs bridgeRoot; mailbox

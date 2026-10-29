@@ -70,9 +70,10 @@
         ]
       },
       "defaultSeat": "bob",
-      "api": "mcp-only",
+      "api": "bob-api",
       "extensionsDirs": ["~/.bobide/extensions", "~/.bobide-insiders/extensions"],
       "hooksPath": ".bob/settings.json",
+      "wakeCliNote": "Tested 2026-10-29: `bobide-insiders chat --reuse-window` reaches the editor's generic chat, not Bob's agent (no Bob log activity). Not a wake path. See integrations/ibm-bob/2.3/README.md.",
       "mcpConfig": {
         "path": ".bob/mcp.json",
         "format": "bob",
@@ -80,7 +81,25 @@
         "homeVar": "${HOME}",
         "alwaysAllowKey": "alwaysAllow"
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json. extensionsDirs (issue #43): the owner's machine holds IBM Bob installs under ~/.bobide/extensions and ~/.bobide-insiders/extensions (Tier B observed, 2026-10-26)"
+      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json",
+      "wake": {
+        "delivery": "listener",
+        "fallback": "new-task",
+        "mode": "agent",
+        "focusCommand": "bobChatView.focus",
+        "logsDir": ".bob/logs",
+        "pollMs": 5000,
+        "quietMs": 5000,
+        "userIdleMs": 20000,
+        "confirmMs": 15000,
+        "focusSettleMs": 800,
+        "permissionCheckMs": 300000,
+        "permissionPane": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "listenerMode": "agent-bridge",
+        "listenerPrompt": "Start listening on agent-bridge.",
+        "integrationCheckMs": 600000
+      },
+      "wakeSource": "bob-code 2.3.0-insider.3 dist/extension.js: activate() returns {setChatContent(text, append), startTask({content, mode, mask, workspaceFolder}), ...}; command bobChatView.focus; per-process log ~/.bob/logs/<ws>-<hash>/bob-<ws>-p<pid>-<ts>.log with ChatManager 'Starting agent loop' / 'Agent loop completed'. The chat webview's setChatInput handler only sets the input value (dist/web/assets), so submission needs a key press."
     },
     {
       "id": "codex",
@@ -91,7 +110,7 @@
         ]
       },
       "defaultSeat": "codex",
-      "api": "codex-hooks",
+      "api": "mcp-only",
       "hooksPath": "~/.codex/settings.json",
       "hooksNote": "Codex 0.153.x supports asyncRewake: true on Stop hooks — same pattern as claude-code-hooks. Hook config path not yet confirmed on this install. Integration: integrations/codex/0.153/README.md",
       "cliPath": "~/.local/bin/codex",
@@ -103,7 +122,8 @@
         "homeVar": "${HOME}",
         "alwaysAllowKey": null
       },
-      "source": "openai.codex-audio@26.1021.22027 confirmed installed 2026-10-29; CLI 0.153.4 at ~/.local/bin/codex"
+      "source": "openai.codex-audio@26.1021.22027 confirmed installed 2026-10-29; CLI 0.153.4 at ~/.local/bin/codex",
+      "apiNote": "codex-hooks is proposed, not implemented; asyncRewake not yet verified on this install."
     },
     {
       "id": "vscode",

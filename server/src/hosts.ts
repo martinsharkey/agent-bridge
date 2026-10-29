@@ -15,6 +15,9 @@
  *   - "claude-code-hooks": woken through its hooks (SessionStart/Stop);
  *   - "mcp-only": an MCP client that can run the stdio server; it can send
  *     and receive, but nothing can wake it from outside.
+ *   - "bob-api": an editor extension exporting setChatContent/startTask
+ *     (IBM Bob IDE); the doorbell wakes it through extension/bob-wake.js using
+ *     the entry's `wake` settings.
  * and how its MCP config is written (`mcpConfig`: path, format, variable
  * syntax, alwaysAllow key). Formats are grounded in vendored vendor docs
  * (see each entry's `source`).
@@ -47,6 +50,7 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "resume",
   // v0.6.6: the lead decides a worker's pending approval (hash-guarded).
   "decide",
+  "lookup_integration",
 ];
 
 /** The tool list as a mutable array (callers must not mutate the shared one). */
@@ -54,7 +58,7 @@ export function toolsList(): string[] {
   return [...BRIDGE_TOOLS];
 }
 
-export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only";
+export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only" | "bob-api";
 
 export interface McpConfigSpec {
   /** Workspace-relative config path, e.g. ".roo/mcp.json". */
@@ -75,6 +79,28 @@ export interface HostEntry {
   match: { extensionIds?: string[]; clientNames?: string[] };
   defaultSeat: string;
   api: HostApi;
+  /** bob-api hosts: how the doorbell delivers a message (see extension/bob-wake.js). */
+  wake?: {
+    delivery: "current-chat" | "new-task" | "listener";
+    fallback: "prefill" | "new-task";
+    mode: string;
+    focusCommand: string;
+    logsDir: string;
+    pollMs: number;
+    quietMs: number;
+    userIdleMs: number;
+    confirmMs: number;
+    focusSettleMs: number;
+    /** How often the OS permission for the key press is re-checked. */
+    permissionCheckMs: number;
+    /** Where the owner grants it (macOS: the Accessibility settings pane URL). */
+    permissionPane: string;
+    /** listener delivery: the mode and opening prompt that start the agent's own listen loop. */
+    listenerMode?: string;
+    listenerPrompt?: string;
+    /** How often the host's integration bundle is re-checked and repaired. */
+    integrationCheckMs?: number;
+  };
   /** Settings file holding the host's hooks (claude-code-hooks api), workspace-relative. */
   hooksPath?: string;
   /**
