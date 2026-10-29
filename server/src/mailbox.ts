@@ -50,12 +50,46 @@ export interface Message {
   needs?: string[];
 }
 
+/**
+ * #52: a seat's wake path as last checked by whatever wakes it (a doorbell).
+ * `status` is "confirmed" when the path was checked and works, or
+ * "FAILED: <reason>" when it was checked and does not.
+ */
+export interface WakeStatus {
+  level: string;
+  status: string;
+  checkedAt: string;
+  action?: string;
+}
+
+function wakeDir(ws: string): string {
+  return path.join(bridgeRoot(ws), "wake");
+}
+
+/** Record a seat's wake status; returns the previous one (or undefined). */
+export function recordWake(ws: string, seat: string, wake: Omit<WakeStatus, "checkedAt">): WakeStatus | undefined {
+  assertName(seat);
+  const file = path.join(wakeDir(ws), `${seat}.json`);
+  const prev = readWake(ws, seat);
+  fs.mkdirSync(wakeDir(ws), { recursive: true });
+  writeAtomic(file, JSON.stringify({ ...wake, checkedAt: new Date().toISOString() }));
+  if (!prev || prev.status !== wake.status) appendAudit(ws, { event: "seat-wake", seat, level: wake.level, status: wake.status });
+  return prev;
+}
+
+/** A seat's last recorded wake status, if any. */
+export function readWake(ws: string, seat: string): WakeStatus | undefined {
+  try { return JSON.parse(fs.readFileSync(path.join(wakeDir(ws), `${seat}.json`), "utf8")) as WakeStatus; } catch { return undefined; }
+}
+
 export interface AgentInfo {
   name: string;
   lastSeen: string;
   pid: number;
   /** F20: the estate-unique handle from policy.json, when set. */
   handle?: string;
+  /** #52: how this seat is woken and whether that was last confirmed (wake/<seat>.json). */
+  wake?: WakeStatus;
   /** F20: the declared workspace name from policy.json, when set. */
   workspace?: string;
   /** The extension/host this agent runs in, as reported over MCP initialize. */
@@ -421,6 +455,7 @@ export function listAgents(ws: string): AgentInfo[] {
           ? Date.now() - Date.parse(a.lastSeen) > STALE_AFTER_MISSED_BEATS * a.beatEveryMs
           : false,
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
+      ...(readWake(ws, a.name) ? { wake: readWake(ws, a.name) } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));

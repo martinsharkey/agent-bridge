@@ -1,5 +1,19 @@
 # IBM Bob — agent-bridge integration
 
+> **Tested state, 2026-10-29 (claude, after the owner's live tests; supersedes the "confirmed" claims below):**
+> - The bridge wakes Bob with the **Agent Bridge mode** in this bundle (`install.json`). Bob runs its own listen loop
+>   (`agent-bridge-listen` skill, `wait_for_messages`) in its current chat. The doorbell (`extension/bob-wake.js`,
+>   delivery `listener`) only starts that mode once after a reload, and restarts it if requests wait while Bob is idle.
+> - The bridge **auto-installs** this bundle when it detects the Bob extension (`extension/integrations.js`): the mode
+>   into `.bob/custom_modes.yaml`, `.bob/rules-agent-bridge/`, `.bob/skills/agent-bridge-listen/`, and a 1-hour
+>   `timeout` on the agent-bridge MCP entry where none is set. Owner edits are never overwritten; removals are
+>   re-installed and reported to the owner and the lead.
+> - `bobide-insiders chat --reuse-window` does **not** reach Bob (it targets the editor's generic chat). Not a wake path.
+> - Filling Bob's input (`setChatContent`) and pressing Enter through macOS did not submit (focus lands on the view, not
+>   the input box). Kept as `current-chat` delivery for reference only; needs macOS Accessibility.
+> - Bob 2.3 exports `setChatContent`, `openNewTask`, `startTask`, `startWorkflow`, `getActiveMcpServers`; no
+>   `sendMessage` into the current task. Stop hooks cannot block. The clean current-chat API would need IBM to add one.
+
 | Field | Value |
 |---|---|
 | Vendor | IBM (ibm-bob) |

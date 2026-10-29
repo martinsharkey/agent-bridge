@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "host": "ibm-bob",
+  "minVersion": "2.3.0",
+  "files": [
+    { "from": "assets/skills/agent-bridge-listen/SKILL.md", "to": ".bob/skills/agent-bridge-listen/SKILL.md" },
+    { "from": "assets/rules-agent-bridge/01-operating-rules.md", "to": ".bob/rules-agent-bridge/01-operating-rules.md" }
+  ],
+  "modes": [
+    { "slug": "agent-bridge", "file": ".bob/custom_modes.yaml", "entry": "assets/mode-agent-bridge.yaml" }
+  ],
+  "mcpTimeout": { "server": "agent-bridge", "timeoutMs": 3600000, "configs": [".bob/mcp.json", "~/.bob/settings/mcp.json"] }
+}

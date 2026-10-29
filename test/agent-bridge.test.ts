@@ -173,7 +173,7 @@ describe("agent-bridge MCP servers (end-to-end over stdio)", () => {
       assert.deepStrictEqual(
         tools.result.tools.map((t: any) => t.name).sort(),
         // v0.7.0 Tasks 2+5: note and resume are registered with the journal.
-        ["ask", "cancel", "discover", "list_agents", "note", "read_inbox", "reply", "resume", "send", "transcript", "wait_for_messages", "whoami"]
+        ["ask", "cancel", "discover", "list_agents", "lookup_integration", "note", "read_inbox", "reply", "resume", "send", "transcript", "wait_for_messages", "whoami"]
       );
       const asking = claude.call("ask", { to: "zoo", body: "status?", timeoutSeconds: 10 });
       const inbox = await zoo.call("wait_for_messages", { timeoutSeconds: 10 });

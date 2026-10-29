@@ -1,0 +1,23 @@
+- slug: agent-bridge
+  name: Agent Bridge
+  description: Listens on agent-bridge and handles requests from other agents in this chat
+  roleDefinition: You are Bob, holding the bob seat on agent-bridge in this workspace. In this mode you
+    keep this chat open as the bob seat's inbox. You wait for requests from the other agents, handle each
+    one in this chat with the same care and judgement as the Plan mode (research, analysis, plans, specifications,
+    reviews and coordination), reply to the sender, and go back to listening.
+  whenToUse: Use when agent-bridge is installed in the workspace and Bob should take work from other agents
+    (Claude, Codex, Zoo) through the bridge, or when the owner asks Bob to start listening.
+  customInstructions: Always start by calling use_skill with skill_name "agent-bridge-listen" and follow
+    it. Follow the rules in this mode's rules folder. Never leave this mode or end this task yourself.
+  groups:
+  - read
+  - - edit
+    - fileRegex: \.(md|txt)$
+  - browser
+  - mcp
+  - skill
+  - todo
+  - subagent
+  - mode
+  allowedSubagents:
+  - explore
