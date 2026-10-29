@@ -19,7 +19,14 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
-export { handleFor, loadPolicy, workerInstructions, commandsHash, type Policy } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, type Policy } from "./policy.js";
+// v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
+// Task 6: the doorbell also resumes through these copies.
+import { appendJournal } from "./journal.js";
+import * as resumeMod from "./resume.js";
+export { appendJournal };
+export const readForResume = resumeMod.readForResume;
+export const buildResume = resumeMod.buildResume;
 export { chooseWorkspace, writeInitMarker, requireInitialised, isStray, shippedRegistry, INIT_FILE } from "./workspace.js";
 
 export interface Message {
@@ -480,6 +487,11 @@ export function sendMessage(
   const sent = publish(ws, msg);
   heartbeat(ws, from);
   appendAudit(ws, { event: "message-sent", seat: from, pid: process.pid, message: sent });
+  // v0.7.0 Task 2 (#31): a request TO a seat is that seat's goal; a broadcast
+  // is nobody's goal. The goal text is the first 500 chars of the body.
+  if (to !== "*" && !opts.replyTo) {
+    appendJournal(ws, to, { kind: "goal", task: sent.id, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  }
   return sent;
 }
 
@@ -599,7 +611,11 @@ export async function ask(
 export function replyTo(ws: string, from: string, messageId: string, body: string): Message {
   const original = allMessages(ws).find((m) => m.id === messageId);
   if (!original) throw new Error(`no message with id ${messageId}`);
-  return sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
+  const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
+  // v0.7.0 Task 2 (#31): a reply to a request finishes that request's goal
+  // for the replying seat.
+  appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  return sent;
 }
 
 // --- F4: cancel an in-flight or queued request (issue #25) ------------------
@@ -664,6 +680,11 @@ export function cancelRequest(ws: string, by: string, messageId: string, reason 
     body: `CANCELLED: ${reason}`,
   });
   appendAudit(ws, { event: "message-cancelled", seat: by, pid: process.pid, messageId, reason, replyId: reply.id });
+  // v0.7.0 Task 2 (#31): a cancelled request's goal is abandoned for its
+  // addressee (whose goal it was).
+  if (msg.to !== "*") {
+    appendJournal(ws, msg.to, { kind: "abandoned", task: msg.id, text: `cancelled by ${by}: ${reason}`.slice(0, 500), source: "bridge", refs: [msg.id] });
+  }
   return { cancelled: true, message: cancelled, reply };
 }
 
@@ -770,67 +791,19 @@ export function auditFile(ws: string): string {
   return path.join(auditDir(ws), "audit.jsonl");
 }
 
+// v0.7.0 Task 1: the chain helpers (canonical JSON, entry hashing, last-line
+// read, the lock) moved VERBATIM to ./chain.ts, shared with the journal.
+import { canonical, entryHash as chainEntryHash, lastJsonlEntry, withLock } from "./chain.js";
+
 /** JSON with keys sorted at every level, so a hash does not depend on key order. */
-export function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value as Record<string, unknown>)
-      .sort()
-      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-      .map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
+export { canonical };
 
 function entryHash(entry: Omit<AuditEntry, "hash">): string {
-  return crypto.createHash("sha256").update(canonical(entry)).digest("hex");
+  return chainEntryHash(entry as Record<string, unknown>);
 }
 
 function lastAuditEntry(file: string): AuditEntry | null {
-  try {
-    const size = fs.statSync(file).size;
-    if (size === 0) return null;
-    const length = Math.min(size, 1024 * 1024);
-    const buf = Buffer.alloc(length);
-    const fd = fs.openSync(file, "r");
-    try {
-      fs.readSync(fd, buf, 0, length, size - length);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const lines = buf.toString("utf8").trimEnd().split("\n");
-    return JSON.parse(lines[lines.length - 1]) as AuditEntry;
-  } catch {
-    return null;
-  }
-}
-
-function withLock<T>(lock: string, fn: () => T): T {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, "wx"));
-      break;
-    } catch {
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
-      } catch {
-        /* released meanwhile */
-      }
-      if (Date.now() > deadline) throw new Error(`audit lock ${lock} is held`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.unlinkSync(lock);
-    } catch {
-      /* already gone */
-    }
-  }
+  return lastJsonlEntry<AuditEntry>(file);
 }
 
 /** Append one event to the workspace's hash-chained audit trail. Never throws. */

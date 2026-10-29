@@ -31,6 +31,7 @@ const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents } from "./mailbox.js";
 import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
+import { verifyJournal, journalFile } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
@@ -476,22 +477,29 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
 export function checkDoorbellLive(ws: string, root?: string): CheckResult {
   if (!fs.existsSync(path.join(ws, ".agent-bridge"))) return ok("doorbell", "no mailbox in this workspace; nothing to wake");
   const reg = workspaceRegistry(ws, root);
-  const roo = reg.hosts.filter((h) => h.api === "roo-family");
-  if (roo.length === 0) return ok("doorbell", "no roo-family host registered; no doorbell needed");
+  // #57 merged design: only hosts the workspace actually recorded (init.json
+  // `hosts`, else policy.json `initHosts`) are this workspace's business — not
+  // every host the shipped registry knows about.
+  const recorded = recordedHosts(ws) ?? [];
+  const roo = reg.hosts.filter((h) => h.api === "roo-family" && recorded.includes(h.id));
+  if (roo.length === 0) return ok("doorbell", "no recorded roo-family host in this workspace; no doorbell needed");
   const agents = listAgents(ws);
   const missing = roo.filter((h) => !agents.some((a) => a.name === h.defaultSeat && a.alive));
   if (missing.length > 0) {
     return warn(
       "doorbell",
-      `no live doorbell seat for installed roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
+      `no live doorbell seat for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
       `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
     );
   }
   return ok("doorbell", `doorbell seat(s) live: ${roo.map((h) => h.defaultSeat).join(", ")}`);
 }
 
-/** Read a variable the way the owning session would: launchctl getenv on macOS, else the process env. */
-export function sessionEnvVar(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+/** Read a variable the way the owning session would: launchctl getenv on macOS,
+ * else the process env. An explicitly passed env (a caller that knows better,
+ * e.g. a test or a non-login context) is authoritative on its own. */
+export function sessionEnvVar(name: string, env?: NodeJS.ProcessEnv): string | undefined {
+  if (env) return env[name];
   if (process.platform === "darwin") {
     try {
       const v = execFileSync("launchctl", ["getenv", name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -500,7 +508,7 @@ export function sessionEnvVar(name: string, env: NodeJS.ProcessEnv = process.env
       /* not set */
     }
   }
-  return env[name];
+  return process.env[name];
 }
 
 /**
@@ -601,6 +609,33 @@ export function findInstalledVsix(
   return best?.version;
 }
 
+/**
+ * v0.7.0 Task 1 (#31): check every seat's journal. A broken chain is a FAIL
+ * (tampering); a torn last line or a write failure is a WARN (a crash mid-
+ * write; the reader skips it, the next append re-chains from the last whole
+ * entry).
+ */
+export function checkJournals(ws: string): CheckResult {
+  const dir = path.join(ws, ".agent-bridge", "journal");
+  let seats: string[] = [];
+  try {
+    seats = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -".jsonl".length));
+  } catch {
+    return ok("journals", "no journals yet; nothing to check");
+  }
+  const warns: string[] = [];
+  for (const seat of seats) {
+    const v = verifyJournal(ws, seat);
+    if (!v.ok) {
+      return fail("journals", `${seat}'s journal breaks at entry ${v.brokenAt} (${v.reason})`, `the journal is tamper-evident; if this is unexpected, ask the owner to inspect ${journalFile(ws, seat)}`);
+    }
+    if (v.torn) warns.push(`${seat}'s journal ends in a torn line (skipped by readers; a crash mid-write)`);
+    if (fs.existsSync(`${journalFile(ws, seat)}.lock`)) warns.push(`${seat}'s journal lock file lingers (a writer crashed or is slow); it self-breaks after 10 s`);
+  }
+  if (warns.length > 0) return warn("journals", warns.join("; "), "no action needed: readers skip torn lines and locks self-break");
+  return ok("journals", `${seats.length} journal(s) chain ok`);
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
@@ -616,6 +651,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
+    checkJournals(ws),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };

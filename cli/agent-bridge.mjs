@@ -134,6 +134,9 @@ function init(ws, opts = {}) {
   }
   // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
   // the watcher after any restart. Written for each selected host that has one.
+  // v0.7.0 Task 3 (#31): init is owner-run, so it also arms the journal hooks
+  // (PostToolUse, UserPromptSubmit, Stop → journal-hook). doctor --fix — which
+  // agents run through session-start — still needs --hooks for these (§9).
   const hookHosts = hosts.filter((h) => h.hooksPath);
   for (const host of hookHosts) mergeJson(path.join(ws, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
@@ -141,6 +144,14 @@ function init(ws, opts = {}) {
     const command = `node ${cliFor()} session-start`;
     const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
     if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+    // The journal hooks (v0.7.0): PostToolUse/UserPromptSubmit/Stop, the same
+    // stdin-JSON payload shape the SessionStart hook receives.
+    const jcommand = `node ${cliFor()} journal-hook`;
+    for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {
+      d.hooks[ev] ??= [];
+      const seen = d.hooks[ev].some((g) => (g.hooks ?? []).some((h) => h.command === jcommand));
+      if (!seen) d.hooks[ev].push({ hooks: [{ type: "command", command: jcommand, timeout: 10 }] });
+    }
   });
   // roo-family fallback listener (only needed if the VS Code extension is not installed).
   for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
@@ -207,7 +218,8 @@ if (cmd === "init") {
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
-    } else if (a === "--json") { /* not for init */ }
+    } else if (a === "--hooks") opts.hooks = true; // v0.7.0: owner-only; arms SessionStart + journal hooks
+    else if (a === "--json") { /* not for init */ }
     else positional ??= a;
   }
   const wsDir = path.resolve(positional ?? workspace());
@@ -353,6 +365,46 @@ else if (cmd === "watch") {
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
+} else if (cmd === "journal-hook") {
+  // v0.7.0 Task 3 (#31): a host hook (PostToolUse/UserPromptSubmit/Stop) that
+  // journals the event. Reads the hook payload JSON on stdin (the same shape
+  // the SessionStart hook receives: corpora/vendor/claude-code hooks
+  // reference; Bob: lifecycle-hooks.md:23-40). ALWAYS exits 0 — a broken
+  // payload or a journal failure must never fail the host's hook run.
+  let payload = null;
+  try { payload = JSON.parse(fs.readFileSync(0, "utf8")); } catch { /* malformed stdin: exit 0 */ }
+  try {
+    if (payload && typeof payload.hook_event_name === "string") {
+      const journal = await import(pathToFileURL(path.join(HOME_DIR, "server/build/journal.js")).href);
+      // The seat: the hooks host's defaultSeat (the host whose hooksPath the
+      // hook fired for), overridable by env. No seat literal: the registry
+      // owns the names (part R, no hard-coding).
+      const seat = process.env.AGENT_BRIDGE_NAME || (() => {
+        const reg = registryForSync(ws);
+        const h = reg.hosts.find((x) => x.api === "claude-code-hooks") ?? reg.hosts.find((x) => x.hooksPath);
+        if (!h) throw new Error("no hooks host registered");
+        return h.defaultSeat;
+      })();
+      const ev = payload.hook_event_name;
+      if (ev === "PostToolUse") {
+        journal.appendJournal(ws, seat, {
+          kind: "step",
+          text: `${payload.tool_name ?? "tool"} used`,
+          source: "hook",
+          data: {
+            tool: payload.tool_name,
+            ...(payload.tool_input && typeof payload.tool_input.path === "string" ? { path: payload.tool_input.path } : {}),
+            ...(typeof payload.tool_response === "string" ? { output: payload.tool_response } : {}),
+          },
+        });
+      } else if (ev === "UserPromptSubmit") {
+        journal.appendJournal(ws, seat, { kind: "step", text: "user prompt submitted", source: "hook", data: { state: "busy" } });
+      } else if (ev === "Stop") {
+        journal.appendJournal(ws, seat, { kind: "step", text: "host turn stopped", source: "hook", data: { state: "idle" } });
+      }
+    }
+  } catch { /* journaling must never fail the hook */ }
+  process.exit(0);
 } else if (cmd === "session-start") {
   // C (#32): the Claude Code SessionStart hook runs doctor --fix without
   // --hooks. Whichever agent starts first heals the workspace. Must be fast,
@@ -366,6 +418,20 @@ else if (cmd === "watch") {
   } catch (e) {
     console.error(`[agent-bridge] self-heal failed: ${e instanceof Error ? e.message : String(e)}`);
   }
+  // v0.7.0 Task 6 (#31): the seat's open goal from its journal, so the
+  // SessionStart output tells the agent what it was doing.
+  let resumeNote = "";
+  try {
+    if (me) {
+      // Same resolution as the other server imports: the repo beside this CLI
+      // when the temp/test home has no build.
+      const repo = process.env.AGENT_BRIDGE_REPO || (fs.existsSync(path.join(HOME_DIR, "server/build/resume.js")) ? HOME_DIR : path.dirname(fileURLToPath(import.meta.url)) + "/..");
+      const resume = await import(pathToFileURL(path.join(repo, "server/build/resume.js")).href);
+      const read = resume.readForResume(ws, me);
+      const summary = resume.buildResume(read.entries, {});
+      if (!/^No open work/.test(summary)) resumeNote = ` Open work:\n${summary}`;
+    }
+  } catch { /* no journal yet: nothing to resume */ }
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
   const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}`).join("; ") || "none yet";
@@ -380,7 +446,7 @@ else if (cmd === "watch") {
     }
   })();
   console.log(
-    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}.${heal} ` +
+    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}.${heal}${resumeNote} ` +
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt another seat with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask ${exampleSeat} "<request>" [seconds].`
   );

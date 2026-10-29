@@ -333,6 +333,11 @@ approval button (the extension tells the requester when that happens).
 npm run setup && npm test
 ```
 
+`npm test` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
+with a per-test time limit (`--test-timeout`, default 120000 ms), so a hung test
+FAILS with its name instead of hanging the whole run. Override the limit with
+`AGENT_BRIDGE_TEST_TIMEOUT_MS` (milliseconds).
+
 ## Updates
 
 Deployed copies update themselves from **release tags** on this repository. Pushes to `main` are not

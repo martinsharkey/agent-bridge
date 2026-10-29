@@ -19,9 +19,17 @@ copyFileSync("server/build/mailbox.js", "extension/mailbox.mjs");
 copyFileSync("server/build/policy.js", "extension/policy.mjs");
 copyFileSync("server/build/hosts.js", "extension/hosts.mjs");
 copyFileSync("server/build/workspace.js", "extension/workspace.mjs");
+// v0.7.0 Tasks 4+6: the journal (and its chain helper) and the resume summary
+// ship with the extension too — the doorbell journals and auto-resumes through
+// these copies.
+copyFileSync("server/build/journal.js", "extension/journal.mjs");
+copyFileSync("server/build/chain.js", "extension/chain.mjs");
+copyFileSync("server/build/resume.js", "extension/resume.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
 // The copied modules are ESM; their compiled imports of sibling .js modules must name the .mjs copies.
-for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/workspace.mjs"]) {
-  writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/(policy|hosts|workspace)\.js"/g, 'from "./$1.mjs"'));
+for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/workspace.mjs", "extension/journal.mjs", "extension/chain.mjs", "extension/resume.mjs"]) {
+  // mailbox⇄journal import each other (journal needs bridgeRoot; mailbox
+  // re-exports the journal writers) — ESM resolves the cycle at call time.
+  writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/(policy|hosts|workspace|journal|chain|mailbox|resume)\.js"/g, 'from "./$1.mjs"'));
 }
 run("npx", ["--yes", "@vscode/vsce@3", "package", "--no-dependencies", "--skip-license", "-o", "agent-bridge.vsix"], "extension");

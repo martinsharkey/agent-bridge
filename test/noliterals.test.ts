@@ -16,6 +16,7 @@ const ALLOW: Array<[string, string]> = [
   // cli/agent-bridge.mjs
   ["cli/agent-bridge.mjs", 'const DEFAULT_INIT_HOSTS = ["claude-code", "zoo"];'],
   ["cli/agent-bridge.mjs", "CLAUDE_PROJECT_DIR"], // documented Claude Code env var (corpora/vendor/claude-code/mcp.md), not a seat
+  ["cli/agent-bridge.mjs", 'x.api === "claude-code-hooks"'], // v0.7.0: registry api schema value, not a seat (journal-hook's seat lookup)
   ["cli/agent-bridge.mjs", "serverFor(host.mcpConfig.homeVar ?? \"${HOME}\")"],
   ["cli/agent-bridge.mjs", "const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);"],
   ["cli/agent-bridge.mjs", "const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;"],

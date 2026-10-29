@@ -39,6 +39,12 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "cancel",
   "list_agents",
   "transcript",
+  // v0.7.0 stage 1 (issue #31): the journal tools. A tool joins this list
+  // when it is REGISTERED (the end-to-end test deep-equals the server's tool
+  // list against this one): note in Task 2, resume in Task 5, recall in
+  // stage 2 (its runtime needs the owner's approval first).
+  "note",
+  "resume",
 ];
 
 /** The tool list as a mutable array (callers must not mutate the shared one). */

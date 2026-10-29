@@ -4,7 +4,7 @@
 // broadcasts BRIDGE HEALED; session-start runs doctor --fix without --hooks,
 // always exits 0. D: the two new doctor WARNs. E is in agent-bridge.test.ts
 // (zod v4: invalid tool input still returns isError).
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -46,11 +46,14 @@ const TESTFORK_POLICY = {
   ],
 };
 
-/** A workspace that init configured for testfork, then something broke. */
+/** A workspace that init configured for testfork, then something broke.
+ * #57 merged design: init writes the marker (.agent-bridge/init.json), and
+ * recorded hosts are read from init.json first, then policy.json initHosts. */
 function makeWs() {
   const ws = tmpWs();
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(TESTFORK_POLICY));
+  fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.5", hosts: ["testfork"], at: new Date().toISOString() }));
   fs.mkdirSync(path.join(ws, ".testfork"), { recursive: true });
   return ws;
 }
@@ -153,7 +156,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
   });
 
   it("hooks are never written without --hooks; --hooks (owner) restores them", () => {
-    const ws = tmpWs();
+    const ws = makeWs(); // recorded: testfork; the test adds claude-code below
     fs.writeFileSync(path.join(ws, ".testfork", "mcp.json"), JSON.stringify({ mcpServers: {} }));
     runCli(ws, ["doctor", "--fix"]);
     assert.ok(!fs.existsSync(path.join(ws, ".claude", "settings.json")), "no hooks written without --hooks");
@@ -176,9 +179,12 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
     fs.rmSync(path.join(ws, ".roo", "mcp.json"));
     runCli(ws, ["doctor", "--fix"]);
     const snap = (f: string) => fs.readFileSync(path.join(ws, f), "utf8");
-    const before = [".gitignore", ".roo/mcp.json", ".mcp.json"].map(snap);
+    // Only the files this workspace actually has after the first fix: a zoo-only
+    // init creates .roo/mcp.json and .gitignore, never .mcp.json (claude-code's).
+    const files = [".gitignore", ".roo/mcp.json"].filter((f) => fs.existsSync(path.join(ws, f)));
+    const before = files.map(snap);
     const r2 = runCli(ws, ["doctor", "--fix"]);
-    const after = [".gitignore", ".roo/mcp.json", ".mcp.json"].map(snap);
+    const after = files.map(snap);
     assert.deepStrictEqual(after, before, "the second run changes nothing");
     assert.doesNotMatch(r2.out, /agent-bridge entry restored/, "the second run reports no repair");
   });

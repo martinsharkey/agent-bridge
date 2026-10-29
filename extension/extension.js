@@ -326,7 +326,12 @@ async function activate(context) {
       current && (taskId === current.taskId || (current.childTaskId && taskId === current.childTaskId));
     api.on("taskActive", (taskId) => {
       state = "busy";
-      if (current && taskId === current.taskId) { current.waitingSince = null; current.approvalNotified = false; }
+      if (current && taskId === current.taskId) {
+        current.waitingSince = null;
+        current.approvalNotified = false;
+        // Task 4: the host task started for the bridge request.
+        jr("step", { task: current.msg.id, text: `${product} task ${taskId} started` });
+      }
     });
     for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
       api.on(ev, () => (state = "idle"));
@@ -382,9 +387,18 @@ async function activate(context) {
     api.on("taskInteractive", (taskId) => {
       if (isTracked(taskId) && !current.waitingSince) current.waitingSince = Date.now();
     });
+    // v0.7.0 Task 4 (#31): the doorbell journals the host task lifecycle
+    // through the same appendJournal the server uses (the mailbox.mjs copy).
+    const jr = (kind, input) => {
+      try { mb.appendJournal(ws, SEAT, { kind, source: "bridge", ...input }); } catch {}
+    };
     api.on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message || message.partial) return;
       current.lastAt = Date.now();
+      // Waiting for a human approval → blocked, with the kind (Task 4).
+      if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
+        jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+      }
       current.pendingApproval =
         message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
           ? { kind: message.ask, detail: (message.text ?? "").slice(0, 600) }
@@ -443,6 +457,8 @@ async function activate(context) {
       clearAbortHold();
       current.childTaskId = child;
       saveInflight();
+      // Task 4: the delegated child gets its own goal, parented to the request.
+      jr("goal", { task: current.msg.id, parent: current.msg.id, refs: [child], text: `delegated subtask ${child} for this request` });
       try {
         mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask ${child}; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
         log(`request ${current.msg.id} delegated to subtask ${child}`);
@@ -464,6 +480,11 @@ async function activate(context) {
       const done = current;
       current = null;
       clearInflight();
+      // Task 4: the request finished (done) — or was aborted with no
+      // delegation in flight (abandoned).
+      if (done) {
+        jr(/^ABORTED:/.test(text) ? "abandoned" : "done", { task: done.msg.id, text: text.slice(0, 500) });
+      }
       // The agent may already have answered with the bridge's own `reply`
       // tool; don't answer twice.
       try {
@@ -604,6 +625,9 @@ async function activate(context) {
           : {};
         current.taskId = await api.startNewTask({ configuration, text });
         saveInflight();
+        // Task 4: the start is journalled here — deterministic for every host's
+        // event ordering (taskActive may precede the id assignment).
+        jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
         if (configuration.allowedCommands) {
           try {
@@ -721,7 +745,47 @@ async function activate(context) {
           if (typeof text === "string" && text.trim()) result = text;
         }
       } catch {}
-      finish(result ?? `${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+      if (result) {
+        finish(result);
+        return;
+      }
+      // v0.7.0 Task 6 (#31): the host task is gone and the request is
+      // unfinished. Restart it ONCE from the journal's resume summary; wait
+      // while the host stack is busy with the owner's own task. One RESUMED
+      // note tells the requester; nothing is re-run — the new task begins
+      // with the summary, not a replay.
+      try {
+        const resumedNote = `You were interrupted; continue from here.`;
+        let summary = "";
+        try {
+          const read = mb.readForResume ? mb.readForResume(ws, SEAT) : { entries: [] };
+          summary = mb.buildResume ? mb.buildResume(read.entries, { task: saved.msgId }) : "";
+        } catch {}
+        const text = `${resumedNote}\n\n${summary || `Continue the request you were working on (message ${saved.msgId}).`}`;
+        // Wait for the owner's own task to leave the stack first.
+        for (let i = 0; i < 300; i++) {
+          const stack = api.getCurrentTaskStack() ?? [];
+          if (stack.length === 0) break;
+          if (stack.includes(saved.taskId) || (saved.childTaskId && stack.includes(saved.childTaskId))) break;
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        const done = current;
+        current = null;
+        clearInflight();
+        const newTaskId = await api.startNewTask({ text });
+        try {
+          mb.sendMessage(ws, SEAT, done.msg.from, `RESUMED ${done.msg.id}: the ${product} task was interrupted by a reload; a new task (${newTaskId}) continues it from the journal summary.`, { subject: "resumed" });
+        } catch {}
+        // The new task is tracked like a fresh request, so its completion
+        // replies to the same message.
+        current = { msg: done.msg, taskId: newTaskId, childTaskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
+        state = "busy";
+        saveInflight();
+        log(`auto-resumed request ${done.msg.id} as task ${newTaskId} from the journal summary`);
+      } catch (e) {
+        log(`auto-resume failed: ${e && e.message ? e.message : e}`);
+        finish(`${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+      }
     }
 
     return {

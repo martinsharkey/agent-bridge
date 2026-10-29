@@ -72,6 +72,7 @@
       "defaultSeat": "bob",
       "api": "mcp-only",
       "extensionsDirs": ["~/.bobide/extensions", "~/.bobide-insiders/extensions"],
+      "hooksPath": ".bob/settings.json",
       "mcpConfig": {
         "path": ".bob/mcp.json",
         "format": "bob",
