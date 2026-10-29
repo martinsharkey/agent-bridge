@@ -142,9 +142,15 @@ describe("7/#54 waitIdle liveness rule", () => {
     const u = f.mk({
       stateFile,
       busySeats: () => (busy ? ["zoo", "claude"] : []),
-      pollMs: 5, deferLimit: 200,
+      pollMs: 5, deferLimit: 600,
     });
-    setTimeout(() => { busy = false; }, 200);
+    // Deterministic under load: the runner executes test files concurrently, and
+    // a blind timer can starve the poller for the whole ~200 ms busy window. The
+    // seat stays busy until the poller has actually SEEN a waiting-idle record
+    // (or a 2 s fallback fires so the check can still finish).
+    setTimeout(() => { busy = false; }, 2000);
+    const flipWhenSeen = setInterval(() => { if (seen.length > 0) busy = false; }, 5);
+    setTimeout(() => clearInterval(flipWhenSeen), 5000);
     // Poll the state file while the check runs: the waiting-idle record is
     // transient and is overwritten by the final result.
     const seen: string[] = [];

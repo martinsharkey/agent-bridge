@@ -46,6 +46,17 @@ function cleanEnv(env = process.env) {
 /**
  * #63: the name of the failing test from a node:test failure output, or null.
  * Matches TAP lines ("not ok 3 - <name>") and the spec reporter's failing line.
+ *
+ * Hand-rolled parsing, justified per the owner rules §3: what was checked —
+ * node:test's own structured reporters. `--test-reporter=tap` still emits TAP
+ * the caller would have to re-parse (corpora/vendor/nodejs test-reporter docs),
+ * and the node:test programmatic API (`node:test` run()) cannot be attached to
+ * the updater's own staged `npm test` child without replacing scripts/
+ * run-tests.mjs as the entry point. Why it falls short: no installed reporter
+ * library gives the failing test's NAME as a value from raw output. The
+ * extension of the vendor's own code tried: none to extend — this reads the
+ * runner's own output format (a stable TAP line), the same surface the
+ * workspace's other tests pin (test/run-tests-timeout.test.ts).
  */
 function failingTestName(output) {
   const m = /not ok \d+ - (.+)/.exec(String(output));
@@ -505,10 +516,6 @@ class Updater {
       this.cleanDir(this.staging);
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
-    // #63: staged build/tests run with a clean env (no ELECTRON_RUN_AS_NODE or
-    // VSCODE_*, which make tests fail only under the extension host) and on the
-    // system node. A failing run's output is saved next to the state file and
-    // the failing test is named in the broadcast and the state record.
     // #63: staged build/tests run with a clean env (no ELECTRON_RUN_AS_NODE or
     // VSCODE_*, which make tests fail only under the extension host) and on the
     // system node. A failing run's output is saved next to the state file and
