@@ -112,7 +112,21 @@ export function checkVersions(input: VersionInput): CheckResult {
 
 // --- MCP configs -----------------------------------------------------------
 
-/** Expand ${workspaceFolder} and ${env:VAR}/$VAR in a config path. */
+/**
+ * The home folder the way this host's platform resolves it (#50): HOME, or
+ * USERPROFILE on Windows when HOME is not set (VS Code's own extensions path
+ * is %USERPROFILE%\.vscode\extensions there — corpora/vendor/vscode/
+ * publishing-extension.md:386). Claude Code's ${VAR} expansion reads the
+ * process env (corpora/vendor/claude-code/mcp.md:658), where Windows shells
+ * export USERPROFILE, not HOME.
+ */
+function homeFor(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  if (env.HOME) return env.HOME;
+  if (platform === "win32" && env.USERPROFILE) return env.USERPROFILE;
+  return "";
+}
+
+/** Expand ${workspaceFolder} and ${env:VAR}/$VAR in a config path (legacy generic form). */
 export function expandConfigPath(p: string, ws: string, env: NodeJS.ProcessEnv = process.env): string {
   return p
     .replace(/\$\{workspaceFolder\}/g, ws)
@@ -121,10 +135,45 @@ export function expandConfigPath(p: string, ws: string, env: NodeJS.ProcessEnv =
     .replace(/\$HOME/g, env.HOME ?? "");
 }
 
+/**
+ * #50/O: expand a config path with ITS OWN host's rules, not a generic one.
+ * - roo/vscode formats: ${workspaceFolder}, ${env:VAR} (corpora/vendor/zoo-code
+ *   mcp observation; docs/vendor/vscode/mcp-configuration.md:40), ${HOME}, $HOME;
+ * - claude format: ${VAR} and ${VAR:-default} (corpora/vendor/claude-code/
+ *   mcp.md:658-659), ${HOME}, $HOME — HOME resolving with USERPROFILE on
+ *   Windows;
+ * - bob format: ${workspaceFolder} (observed in the template's .bob/mcp.json),
+ *   ${HOME}, $HOME.
+ * Anything else is left literal on purpose, so doctor can FAIL on it.
+ */
+export function expandConfigPathForHost(
+  p: string,
+  ws: string,
+  host: HostEntry,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const home = homeFor(env, platform);
+  const format = host.mcpConfig.format;
+  let out = p.replace(/\$\{workspaceFolder\}/g, ws);
+  if (format === "roo" || format === "vscode") {
+    out = out.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, v) => env[v] ?? "");
+  } else if (format === "claude") {
+    // ${VAR} and ${VAR:-default} (mcp.md:658-659). HOME resolves with
+    // USERPROFILE on Windows, so it is handled by homeFor, not env.HOME.
+    out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, v: string, d?: string) =>
+      v === "HOME" ? home : env[v] ?? d ?? ""
+    );
+  }
+  return out.replace(/\$\{HOME\}/g, home).replace(/\$HOME/g, home);
+}
+
 interface McpEntry {
   file: string;
   command: string;
   args: string[];
+  /** The host whose config file this is (first registry host for a shared file). */
+  host: HostEntry;
 }
 
 /**
@@ -142,11 +191,20 @@ export function workspaceRegistry(ws: string, root?: string): Registry {
   }
 }
 
-/** Every server entry named agent-bridge in the workspace's MCP config files (registry-driven). */
+/**
+ * Every server entry named agent-bridge in the workspace's MCP config files
+ * (registry-driven). O: several registry hosts can share one file (zoo and
+ * roo both use .roo/mcp.json) — de-duplicated by file path, so a shared file
+ * is reported once, with its first registry host's rules.
+ */
 export function findMcpEntries(ws: string, root?: string): McpEntry[] {
-  const files = workspaceRegistry(ws, root).hosts.map((h) => path.join(ws, ...h.mcpConfig.path.split("/")));
+  const byFile = new Map<string, HostEntry>();
+  for (const h of workspaceRegistry(ws, root).hosts) {
+    const file = path.join(ws, ...h.mcpConfig.path.split("/"));
+    if (!byFile.has(file)) byFile.set(file, h);
+  }
   const out: McpEntry[] = [];
-  for (const file of files) {
+  for (const [file, host] of byFile) {
     let cfg: any;
     try {
       cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -157,14 +215,19 @@ export function findMcpEntries(ws: string, root?: string): McpEntry[] {
     const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
     const entry = servers?.["agent-bridge"];
     if (entry && typeof entry.command === "string") {
-      out.push({ file, command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] });
+      out.push({ file, command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [], host });
     }
   }
   return out;
 }
 
-export function checkMcpConfigs(ws: string, root?: string): CheckResult {
-  const entries = findMcpEntries(ws);
+export function checkMcpConfigs(
+  ws: string,
+  root?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): CheckResult {
+  const entries = findMcpEntries(ws, root);
   if (entries.length === 0) {
     return warn("mcp-configs", "no MCP config in this workspace names agent-bridge", `run agent-bridge init ${ws} to configure the hosts you use`);
   }
@@ -179,9 +242,13 @@ export function checkMcpConfigs(ws: string, root?: string): CheckResult {
       problems.push(`${e.file}: no server script in args [${e.args.join(", ")}]`);
       continue;
     }
-    const expanded = expandConfigPath(script, ws);
+    // #50/O: each config expands with its own host's rules and platform, and a
+    // literal "${" left after that is a FAIL (Claude Code loads the config with
+    // the text unexpanded — mcp.md:689 — and the server never starts).
+    const expanded = expandConfigPathForHost(script, ws, e.host, env, platform);
     if (expanded.includes("${")) {
-      problems.push(`${e.file}: could not expand ${script}`);
+      const literal = expanded.match(/\$\{[^}]*\}/)?.[0] ?? "${…}";
+      problems.push(`${e.file}: ${literal} not expanded by ${e.host.displayName} (${e.host.mcpConfig.format} format); set the variable or rewrite the entry`);
       continue;
     }
     if (!fs.existsSync(expanded)) {
@@ -206,9 +273,16 @@ export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
   let checked = 0;
   let incomplete = 0;
   const problems: string[] = [];
+  // O: several registry hosts can share one config file (zoo and roo both use
+  // .roo/mcp.json). De-duplicate by file path: one file, one finding.
+  const byFile = new Map<string, HostEntry>();
   for (const host of reg.hosts) {
-    const key = host.mcpConfig.alwaysAllowKey;
-    if (!key) continue;
+    if (!host.mcpConfig.alwaysAllowKey) continue;
+    const file = path.join(ws, ...host.mcpConfig.path.split("/"));
+    if (!byFile.has(file)) byFile.set(file, host);
+  }
+  for (const host of byFile.values()) {
+    const key = host.mcpConfig.alwaysAllowKey!;
     const file = path.join(ws, ...host.mcpConfig.path.split("/"));
     let cfg: any;
     try {

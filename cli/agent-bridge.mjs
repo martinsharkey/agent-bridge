@@ -369,19 +369,27 @@ else if (cmd === "watch") {
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
   const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}`).join("; ") || "none yet";
-  // The example seat comes from the registry's first roo-family host, not a name.
+  // #51: the Claude seat comes from policy or the registry, never a guess.
+  // With no AGENT_BRIDGE_NAME: policy lead, else the claude-code-hooks host's
+  // defaultSeat, else the first roo-family defaultSeat, else "<seat>".
   const exampleSeat = (() => {
     try {
       const reg = registryForSync(ws);
+      const hooks = reg.hosts.find((h) => h.api === "claude-code-hooks");
       const roo = reg.hosts.find((h) => h.api === "roo-family");
-      return roo ? roo.defaultSeat : "<seat>";
+      const lead = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")).lead; } catch { return undefined; } })();
+      return lead ?? (hooks ? hooks.defaultSeat : roo ? roo.defaultSeat : "<seat>");
     } catch {
       return "<seat>";
     }
   })();
+  // #51: with no AGENT_BRIDGE_NAME, the summary line and the watcher hint name
+  // the seat this workspace's policy or registry gives Claude Code, so the
+  // hook output is actionable instead of "(seat unset)".
+  const fallbackSeat = me || exampleSeat;
   console.log(
-    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}.${heal} ` +
-      `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
+    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${fallbackSeat}: ${unread}. Agents: ${agents}.${heal} ` +
+      `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : `AGENT_BRIDGE_NAME=${fallbackSeat} `}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt another seat with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask ${exampleSeat} "<request>" [seconds].`
   );
 } else if (cmd === "audit" && a1 === "verify") {
