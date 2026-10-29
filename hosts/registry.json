@@ -71,7 +71,10 @@
       "api": "bob-ide-hooks",
       "hooksPath": "~/.bob/settings/settings.json",
       "hooksPathWorkspace": ".bob/settings.json",
-      "hooksNote": "Bob IDE 2.0.2+ supports lifecycle hooks (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop) in ~/.bob/settings/settings.json. Cannot be triggered externally — requires human to open IDE. Attended-wake pattern via Stop+SessionStart hooks proposed: rfp-platform/docs/reviews/2026-10-29-IBM-BOB-WAKE-HOOK-INVESTIGATION.md. NOT yet configured — GO required.",
+      "hooksNote": "Bob IDE 2.0.2+ supports lifecycle hooks (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop). NOT yet configured — GO required.",
+      "wakeCli": "bobide-insiders chat '<prompt>' --reuse-window --mode agent",
+      "wakeCliPath": "/Applications/IBM Bob - Insiders.app/Contents/Resources/app/bin/bobide-insiders",
+      "wakeCliNote": "chat --reuse-window sends prompt to running Bob IDE via IPC socket (~/Library/Application Support/IBM Bob - Insiders/1.12-main.sock). Confirmed on 2.3.0-insider.3. NOT yet activated — GO required. Full proposal: rfp-platform/docs/reviews/2026-10-29-IBM-BOB-WAKE-HOOK-INVESTIGATION.md",
       "mcpConfig": {
         "path": ".bob/mcp.json",
         "format": "bob",
