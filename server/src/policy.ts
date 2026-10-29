@@ -213,8 +213,13 @@ export function handleSlug(handle: string): string {
   return handle.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
-/** Today's fixed instruction, kept word for word: the no-policy-file behaviour. */
-export const DEFAULT_INSTRUCTIONS = "Plain commands only: no pipes, no &&, no 2>&1. Do not run git.";
+/**
+ * The instruction a seat gets when its workspace has no policy file. It states
+ * the owner's standing rules, not a blanket git ban: the owner, 26 Oct 2026,
+ * "This needs to be changed centrally and updated ... These restrictions are
+ * not ones I added." A workspace narrows or widens this with policy.json.
+ */
+export const DEFAULT_INSTRUCTIONS = "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead.";
 
 /**
  * The worker instruction the doorbell prepends to every request (F7a). With no
