@@ -1,0 +1,16 @@
+project_name: "agent-bridge"
+default_status: "Backlog"
+statuses: ["Backlog", "Plan", "Build", "Test", "Verify", "Accepted"]
+labels: ["adlc-plan", "adlc-build", "adlc-test", "adlc-release", "adlc-deploy", "adlc-operate"]
+date_format: yyyy-mm-dd
+max_column_width: 20
+default_editor: "vi"
+auto_open_browser: true
+default_port: 6420
+remote_operations: true
+auto_commit: false
+filesystem_only: false
+bypass_git_hooks: false
+check_active_branches: true
+active_branch_days: 30
+task_prefix: "task"
