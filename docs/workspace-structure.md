@@ -1,139 +1,106 @@
 # Workspace folder structure
 
-This document defines the canonical layout for a project workspace that uses agent-bridge.
-It separates three distinct concerns that must never be mixed:
-
-1. **Machine tools** — developer tools installed once per machine, shared across all workspaces
-2. **Workspace tools** — tools isolated to this workspace, gitignored, declared in the profile
-3. **The project** — the thing being built; no developer tooling committed here
-
-The structure below is grounded in `rfp-platform` (the reference workspace) and the lessons
-from the vRAG misplacement of 2026-10-28.
+This document defines how agent-bridge relates to the workspaces it serves. It covers two catalogues, the workspace profile pattern, and where data lives versus where source lives.
 
 ---
 
-## Machine tools — live outside every project repo
+## The two catalogues
 
-These are installed once per machine under `~/.agent-bridge/`, sourced from their own
-registries. They are never committed into a project repo, never referenced with
-`${workspaceFolder}`, and never appear in a project `.gitignore` (because they don't belong
-there at all).
+agent-bridge maintains two registries, each with a distinct job:
 
-```
-~/.agent-bridge/            ← cloned from github.com/martinsharkey/agent-bridge
-│                             updated automatically from release tags
-├── server/build/index.js   ← the MCP stdio server (built by npm run setup)
-├── cli/agent-bridge.mjs    ← CLI for shell use
-├── extension/              ← VS Code extension VSIX
-├── vrag/                   ← session-memory vector store (MCP server)
-│   ├── server.py           ← MCP server — referenced as ${HOME}/.agent-bridge/vrag/server.py
-│   ├── embeddings.py
-│   └── .chromadb/          ← runtime data, persists across workspaces
-├── rules/owner-rules.md    ← binding rules for all agents, all workspaces
-├── docs/proposals/         ← agent proposals and roadmap
-└── .agent-bridge/          ← runtime mailbox for the agent-bridge install itself
-    └── audit/audit.jsonl
+| Catalogue | File | What it describes |
+|---|---|---|
+| **Agent host catalogue** | `hosts/registry.json` | IDE/agent clients that connect to the bridge (Claude Code, Zoo Code, IBM Bob, VS Code, ...) |
+| **MCP server catalogue** | `registry/` | MCP servers a workspace can pull from (session-memory, backlog, future tools) |
 
-~/.bob/skills/              ← Bob skills, each in its own folder
-├── innovox-brand/          ← Innovox brand system (SKILL.md + brand files)
-├── dcb0129-clinical-risk/
-└── ...
-```
-
-`.mcp.json` entries for machine tools use `${HOME}`, never `${workspaceFolder}`:
-
-```json
-{
-  "agent-bridge": { "command": "node", "args": ["${HOME}/.agent-bridge/server/build/index.js"] },
-  "rfp-vrag":     { "command": "python3", "args": ["${HOME}/.agent-bridge/vrag/server.py"] }
-}
-```
+These are complementary. The host catalogue describes *who* connects; the server catalogue describes *what tools* they use.
 
 ---
 
-## Workspace tools — isolated, gitignored, declared in the profile
+## Any workspace, any type
 
-These are tools that serve a specific workspace but are not part of what is being built.
-They live inside the workspace folder but are **fully gitignored** — only their configuration
-and lock file are committed, never the tool's own source or data.
+`agent-bridge init` works against any directory — a git repository, a plain folder, a design engagement, a pentest suite, a Bob Briefcase. The workspace type does not have to be software development. The profile declares what tools are needed; the bridge installs them.
 
-```
-<workspace>/
-└── tools/
-    └── backlog.md/               ← delivery board (backlog.md 1.55.3)
-        ├── package.json          ← committed: declares the pinned version
-        ├── package-lock.json     ← committed: integrity-locked
-        └── node_modules/         ← gitignored: installed by npm ci --ignore-scripts
-```
+---
 
-`.mcp.json` entries for workspace tools use `${workspaceFolder}`:
+## The workspace profile
+
+A workspace declares what it needs in `.workspace-profile.json` (committed):
 
 ```json
 {
-  "backlog": {
-    "command": "node",
-    "args": ["${workspaceFolder}/tools/backlog/node_modules/backlog.md/cli.js",
-             "mcp", "start", "--cwd", "${workspaceFolder}"]
-  }
-}
-```
-
-The profile (B2) declares which workspace tools apply, so `agent-bridge init` can install
-them and write the correct config:
-
-```json
-{
-  "workspace_tools": [
-    { "id": "backlog.md", "version": "1.55.3", "path": "tools/backlog",
-      "gitignore": ["node_modules/", ".data/"] }
+  "profile": "rfp-platform",
+  "registry": [
+    { "id": "session-memory" },
+    { "id": "backlog" }
   ]
 }
 ```
 
+`agent-bridge init` reads this profile, resolves each entry from `registry/`, and writes the correct `.mcp.json` entries with `--workspace ${CLAUDE_PROJECT_DIR}` so data lands in the workspace.
+
 ---
 
-## The project — no developer tooling committed here
+## Where things live
 
-Everything else in the workspace root is the product being built. Developer tooling has no
-place in this tree.
+### Source — in the agent-bridge install
+
+MCP server source lives in the agent-bridge registry (`~/.agent-bridge/registry/<id>/`). It is shared across all workspaces. It updates with agent-bridge releases. It is never copied into an application workspace.
+
+### Data — in the workspace, inside `.agent-bridge/`
+
+Runtime data (vector store databases, caches) lives at `<workspace>/.agent-bridge/<server-id>/`. This is:
+- **Per-workspace** — each workspace has its own isolated store
+- **Already gitignored** — the `.agent-bridge/` directory is excluded by the init-written `.gitignore` entry; no per-server gitignore entry is needed
+
+Example for session-memory:
 
 ```
 <workspace>/
-├── .agent-bridge/          ← gitignored runtime mailbox (written by agent-bridge init)
-│   ├── init.json           ← marks this as an initialised workspace
-│   ├── messages/           ← per-message JSON files
-│   ├── agents/             ← seat heartbeats
-│   └── audit/audit.jsonl   ← hash-chained audit trail
+└── .agent-bridge/           ← gitignored by .gitignore
+    ├── init.json            ← marks this as an initialised workspace
+    ├── session-memory/
+    │   └── .chromadb/       ← vector store data (per-workspace, gitignored)
+    ├── messages/            ← agent bridge mailbox
+    └── audit/audit.jsonl   ← hash-chained audit trail
+```
+
+### Config — committed
+
+`.mcp.json`, `.roo/mcp.json`, `.bob/mcp.json`, and `.workspace-profile.json` are committed. They reference the agent-bridge install via `${HOME}`, not `${workspaceFolder}`, for MCP servers sourced from the registry.
+
+---
+
+## What a workspace looks like
+
+```
+<workspace>/                              ← any directory: git repo, plain folder, briefcase, ...
 │
-├── .mcp.json               ← committed: MCP server config for Bob/Claude Code
-├── .roo/mcp.json           ← committed: MCP server config for Zoo
-├── .claude/settings.json   ← committed: hooks (SessionStart wake, etc.)
-├── .roo/rules/             ← committed: Zoo workspace rules
-├── .bob/rules/             ← committed: Bob workspace rules
+├── .workspace-profile.json              ← committed: declares registry dependencies
+├── .mcp.json                            ← committed: MCP server config for Claude Code / IBM Bob
+├── .roo/mcp.json                        ← committed: MCP server config for Zoo Code
+├── .bob/mcp.json                        ← committed: MCP server config for IBM Bob (if used)
+├── .agent-bridge/                       ← gitignored runtime
+│   ├── init.json
+│   ├── session-memory/.chromadb/
+│   └── audit/audit.jsonl
 │
-├── AGENTS.md               ← committed: workspace rules for all agents
-├── CLAUDE.md               ← committed: Claude-specific rules
-│
-├── .workspace-profile.json ← committed: declares this workspace's tool needs (B2)
-│                             { "profile": "rfp-platform",
-│                               "machine_tools": ["agent-bridge", "vrag"],
-│                               "workspace_tools": ["backlog.md"] }
-│
-├── scripts/                ← committed: project pipeline scripts
-├── schemas/                ← committed: project JSON schemas
-├── docs/                   ← committed: project documentation
-├── plans/                  ← committed: project plans
-├── backlog/                ← committed: backlog.md task records (Markdown, not tool source)
-│
-├── bids/                   ← gitignored: all customer content
-│   └── .gitkeep
-├── .runtime/               ← gitignored: pipeline runtime state
-├── .backups/               ← gitignored: pre-run snapshots
-├── tmp/                    ← gitignored: scratch space (agents use this, never /tmp)
-│
-├── node_modules/           ← gitignored
-├── package.json            ← committed: project JS dependencies
-└── requirements.txt        ← committed: project Python dependencies
+└── <everything the workspace is for>   ← code, docs, designs, bids, test suites, ...
+    Nothing from the agent-bridge registry is committed here.
+```
+
+---
+
+## The Bob Briefcase relationship
+
+A Bob Briefcase (see `PLAN-BC-001`, `innovox-briefcases` repo) is a workspace with a profile, grounding corpora, and persona definitions. It uses agent-bridge as infrastructure — the same profile mechanism, the same registry. It is a separate product in a separate repo; it does not change the agent-bridge platform itself.
+
+```
+innovox-briefcases/
+├── .workspace-profile.json   ← "I need: session-memory" (plus any briefcase-specific tools)
+├── corpora/                  ← role-specific grounding documentation
+├── personas/                 ← role persona definitions
+└── bootstrap.sh              ← runs agent-bridge init, installs corpora
 ```
 
 ---
@@ -142,52 +109,47 @@ place in this tree.
 
 | Thing | Where | Committed? | Why |
 |---|---|---|---|
-| agent-bridge server + CLI | `~/.agent-bridge/` | N/A (own repo) | Machine-wide, own release cycle |
-| vRAG session memory | `~/.agent-bridge/vrag/` | N/A (own repo) | Machine-wide, shared across workspaces |
+| agent-bridge server + CLI | `~/.agent-bridge/` | N/A (own repo) | Platform install, own release cycle |
+| MCP server source (session-memory, etc.) | `~/.agent-bridge/registry/<id>/` | N/A (own repo) | Part of agent-bridge platform |
+| MCP server runtime data | `<workspace>/.agent-bridge/<id>/` | No — covered by `.agent-bridge/` gitignore | Per-workspace, ephemeral |
 | Bob skills | `~/.bob/skills/` | N/A (own location) | Bob-specific, per-machine |
-| backlog.md tool | `tools/backlog/` | Lock file only | Workspace-specific, isolated |
-| backlog task records | `backlog/` | Yes | These are project artefacts, not tool source |
+| workspace-installed tools (backlog.md) | `<workspace>/tools/<id>/` | Lock file only | Workspace-specific, gitignored source |
+| backlog task records | `<workspace>/backlog/` | Yes | Project artefacts, not tool source |
 | MCP config | `.mcp.json`, `.roo/mcp.json` | Yes | Config, not tool source |
-| Workspace rules | `AGENTS.md`, `.roo/rules/`, `.bob/rules/` | Yes | Rules are project artefacts |
-| Customer/client content | `bids/<bid-id>/` | No — gitignored | Never in shared code |
-| Pipeline runtime state | `.runtime/` | No — gitignored | Ephemeral |
-| Agent scratchpad files | `tmp/` | No — gitignored | Never in /tmp, always here |
-| A vendored copy of agent-bridge source | Anywhere in the workspace | **No** | Stale immediately; use the machine install |
+| Workspace profile | `.workspace-profile.json` | Yes | Declares the workspace's tool needs |
+| Workspace rules | `AGENTS.md`, `.roo/rules/` | Yes | Rules are project artefacts |
+| Customer / client content | `bids/<bid-id>/` | No — gitignored | Never in shared code |
+| Agent scratchpad | `tmp/` | No — gitignored | Never in `/tmp`, always here |
 
 ---
 
-## Anti-patterns (and what went wrong)
+## Anti-patterns
 
 | Anti-pattern | Example | Fix |
 |---|---|---|
-| Machine tool source committed in project | `rfp-platform/vrag/server.py` committed | Remove from git, gitignore `vrag/`, point `.mcp.json` at `~/.agent-bridge/vrag/` |
-| `.mcp.json` uses `${workspaceFolder}` for a machine tool | `"${workspaceFolder}/vrag/server.py"` | Change to `"${HOME}/.agent-bridge/vrag/server.py"` |
-| Stale vendored copy of agent-bridge | `rfp-platform/agent-bridge/` at v0.5.0 | Gitignore or remove; the machine install is always current |
-| Customer content outside `bids/` | Filenames or ids in shared scripts | Move to `bids/<bid-id>/`, read from config at runtime |
-| Agent scratchpad in `/tmp` | `os.makedirs('/tmp/work')` | Use `workspace/tmp/` instead |
+| MCP server source committed in application repo | `rfp-platform/vrag/server.py` tracked in git | Remove from git; source belongs in `~/.agent-bridge/registry/` |
+| `.mcp.json` uses `${workspaceFolder}` to reference a registry server | `"${workspaceFolder}/vrag/server.py"` | Use `"${HOME}/.agent-bridge/registry/session-memory/server.py"` |
+| Stale vendored copy of agent-bridge in the workspace | `rfp-platform/agent-bridge/` at v0.5.0 | Remove; the machine install is always current |
+| MCP server data committed | `.chromadb/` tracked in git | Add to `.gitignore`; it is already covered by `.agent-bridge/` |
+| Agent scratchpad in `/tmp` | `os.makedirs('/tmp/work')` | Use `<workspace>/tmp/` instead |
+| Per-server gitignore entries for data | `vrag/.chromadb/` in `.gitignore` | Remove; `.agent-bridge/` ignore covers all runtime data |
 
 ---
 
 ## How `agent-bridge init` enforces this (B2 target state)
 
-Once the workspace profile (B2) is implemented, `agent-bridge init` will:
+Once the workspace profile system is fully implemented (deferred — see `docs/proposals/`):
 
 1. Read `.workspace-profile.json`
-2. For each `machine_tools` entry: verify it is installed at its `~/.agent-bridge/...` path;
-   write `${HOME}/...` into `.mcp.json`
-3. For each `workspace_tools` entry: install into `tools/<id>/` if missing (`npm ci
-   --ignore-scripts`); add its `gitignore` patterns to `.gitignore`; write
-   `${workspaceFolder}/tools/...` into `.mcp.json`
-4. Write `.agent-bridge/init.json`
+2. For each `registry` entry: verify it exists in `~/.agent-bridge/registry/`; write the correct `.mcp.json` entry with `--workspace ${CLAUDE_PROJECT_DIR}` and the host-appropriate variable substitution
+3. Write `.agent-bridge/init.json`
 
-`agent-bridge doctor` will flag any `.mcp.json` entry that uses `${workspaceFolder}` to point
-at a declared machine tool, or any machine-tool source file tracked by git.
+`agent-bridge doctor` will flag any `.mcp.json` entry that points a registry server at a workspace path, or any registry server source tracked in application git.
 
 ---
 
-## Source
+## Sources
 
-- rfp-platform workspace (reference): structure observed 2026-10-28
-- vRAG misplacement incident: 2026-10-28; fixed in commit 67f8c4b
-- B2 proposal (workspace profile + registry): `docs/proposals/2026-10-28-bob-cross-machine-mcp-registry.md`
-- agent-bridge README `## Set up a workspace` section: what `init` currently writes
+- agent-bridge README — `Set up a workspace` section
+- B2 proposal — `docs/proposals/2026-10-28-bob-cross-machine-mcp-registry.md`
+- Owner decisions 2026-10-29 — archived in `agent-bridge-platform-architecture-plan.md` (rfp-platform)

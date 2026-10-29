@@ -5,7 +5,7 @@ extension/mailbox.mjs
 .agent-bridge/
 .DS_Store
 vrag/.chromadb/
-vrag/__pycache__/
+registry/**/__pycache__/
 extension/policy.mjs
 extension/hosts.mjs
 extension/workspace.mjs
