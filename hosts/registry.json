@@ -31,7 +31,7 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
-      "extensionsDirs": ["~/.vscode/extensions"],
+      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -51,7 +51,7 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
-      "extensionsDirs": ["~/.vscode-insiders/extensions"],
+      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -92,6 +92,7 @@
       },
       "defaultSeat": "vscode",
       "api": "mcp-only",
+      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
       "mcpConfig": {
         "path": ".vscode/mcp.json",
         "format": "vscode",
@@ -99,7 +100,7 @@
         "homeVar": "${env:HOME}",
         "alwaysAllowKey": null
       },
-      "source": "docs/vendor/vscode/mcp-configuration.md:26 (.vscode/mcp.json, top-level \"servers\"), :40 (${env:NAME}), :104 (${workspaceFolder})"
+      "source": "docs/vendor/vscode/mcp-configuration.md:26 (.vscode/mcp.json, top-level \"servers\"), :40 (${env:NAME}), :104 (${workspaceFolder}); extensionsDirs (issue #43 / O, Tier B observed 2026-10-26): stable per corpora/vendor/vscode/publishing-extension.md:384-388 (~/.vscode/extensions, %USERPROFILE%\\.vscode\\extensions on Windows), Insiders ~/.vscode-insiders/extensions"
     }
   ]
 }

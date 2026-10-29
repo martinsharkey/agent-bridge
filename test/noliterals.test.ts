@@ -21,6 +21,7 @@ const ALLOW: Array<[string, string]> = [
   ["cli/agent-bridge.mjs", "const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);"],
   ["cli/agent-bridge.mjs", "const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;"],
   ["cli/agent-bridge.mjs", "const roo = reg.hosts.find((h) => h.api === \"roo-family\");"],
+  ["cli/agent-bridge.mjs", "const hooks = reg.hosts.find((h) => h.api === \"claude-code-hooks\");"], // #51: registry api schema value, not a seat
   // server/src/mailbox.ts seat conventions (defaults, overridable via hosts.json)
   ["server/src/mailbox.ts", '"claude-code": "claude"'],
   ["server/src/mailbox.ts", "claude: \"claude\""],
@@ -35,6 +36,8 @@ const ALLOW: Array<[string, string]> = [
   ["server/src/mailbox.ts", "ibm-bob→bob"],
   // server/src/doctor.ts default preamble seat
   ["server/src/doctor.ts", 'workerInstructions(p, p.lead ?? "zoo")'],
+  ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
+  ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
   ["server/src/doctor.ts", "checkAlwaysAllowDefault"],
   // server/src/doctor.ts documented IPC env vars (#32), not seats
   ["server/src/doctor.ts", 'for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {'],
