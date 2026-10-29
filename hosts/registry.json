@@ -68,9 +68,10 @@
         ]
       },
       "defaultSeat": "bob",
-      "api": "mcp-only",
-      "wakeHook": "none",
-      "wakeHookNote": "IBM Bob IDE exposes no lifecycle hooks (SessionStart/Stop/etc.) — hooks are Bob Shell only. No asyncRewake or IDE prompt-injection API documented as of 2.3.0-insider.3 (2026-10-29). Future: watch for IDE hooks in changelog; Bob Shell relay pattern documented in rfp-platform/docs/reviews/2026-10-29-IBM-BOB-WAKE-HOOK-INVESTIGATION.md",
+      "api": "bob-ide-hooks",
+      "hooksPath": "~/.bob/settings/settings.json",
+      "hooksPathWorkspace": ".bob/settings.json",
+      "hooksNote": "Bob IDE 2.0.2+ supports lifecycle hooks (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop) in ~/.bob/settings/settings.json. Cannot be triggered externally — requires human to open IDE. Attended-wake pattern via Stop+SessionStart hooks proposed: rfp-platform/docs/reviews/2026-10-29-IBM-BOB-WAKE-HOOK-INVESTIGATION.md. NOT yet configured — GO required.",
       "mcpConfig": {
         "path": ".bob/mcp.json",
         "format": "bob",
