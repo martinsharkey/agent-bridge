@@ -18,7 +18,7 @@
 │   ├── agent-bridge/         git clone of github.com/martinsharkey/agent-bridge (includes registry/)
 │   ├── briefcase/            the briefcase product
 │   ├── innovox/              brand and website
-│   └── corpora/              shared vendor documentation, read-only to project workspaces
+│   └── corpora/              vendor documentation, developed here; projects get it only inside a release
 └── workspaces/               the things built WITH the tools, one isolated folder each
     └── <workspace>/
         ├── <the project's own files>      committed to the project's repo
@@ -57,10 +57,11 @@ Three layers, each with one owner:
 
 | Step | What moves | How | When |
 |---|---|---|---|
-| M1 | `~/.agent-bridge` to each workspace's `.agent-bridge/runtime/` | Self-heal repair, as already designed in §11 (v0.7.0 Task 12b). The home copy stays read-only until every workspace has moved, then the bridge removes it. | v0.7.0 |
+| M1 | `~/.agent-bridge` to each workspace's `.agent-bridge/runtime/` | The self-heal repair (v0.6.4) named in spec 2026-10-25 §11, built as v0.7.0 plan Task 12b. The home copy stays read-only until every workspace has moved, then the bridge removes it. | v0.7.0 |
 | M2 | `vrag/` data to `.agent-bridge/session-memory/` | Updater migration, fixing the data-loss defect found in review of fc87184 | v0.6.6 |
 | M3 | Development clones to `innovox/<product>/` (for example today's `agenticsquadtemplate/dev/agent-bridge` becomes `innovox/agent-bridge`) | The lead moves them with git's own worktree repair. No project depends on these paths (rule 1). | After approval, any time |
-| M4 | Project folders to `workspaces/<name>/` | The bridge offers each move as one editor notification ("Move to workspaces/"), and the owner's click reopens the window at the new path through the editor's open-folder command. The old path is left as a link until no window uses it. | After approval, one workspace at a time |
+| M4 | Project folders to `workspaces/<name>/` | Approving D2 is the owner's approval for every move, so there is no per-move click. The bridge moves a folder when no window has it open, then reopens it at the new path with the editor's open-folder command. The old path is left as a link until no window uses it. | After approval, one workspace at a time |
+| M5 | Host configs that fc87184 told projects to commit with `${HOME}` paths | `doctor --fix` regenerates them (rule 3), adds them to `.gitignore`, and removes them from the git index without deleting the files. The removal is committed by the workspace's lead, through its review gate. | v0.6.6 |
 
 ## 6. Decisions needed from the owner
 
@@ -75,3 +76,4 @@ Three layers, each with one owner:
 - Two workspaces under `workspaces/` each install and update without touching the other's files.
 - After M2, existing vrag data answers the same query from `session-memory`.
 - The generated configs are git-ignored and `.workspace-profile.json` is not.
+- M5: a workspace that already tracks `.mcp.json` with a `${HOME}` path fails `doctor`. After `doctor --fix`, the file is regenerated with no home path, is git-ignored, and is no longer in the index.
