@@ -24,14 +24,14 @@ Variable substitution: `${HOME}` and standard env vars. No `alwaysAllowKey` docu
 
 Codex uses a hooks system similar to Claude Code. Hook config lives in:
 
-- Global: `~/.codex/settings.json` (or `~/.openai/codex/settings.json` — confirm on this install)
+- Workspace hooks: no workspace-relative hook path is confirmed for Codex yet, so the registry declares none (v0.6.6: a declared hooksPath must be workspace-relative; the bridge never writes global config)
 - Workspace: `.codex/settings.json`
 
 Codex (0.153.x) supports the same five core events as Claude Code (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) plus additional events not yet confirmed on this version.
 
 Key difference from Claude Code: Codex uses `apply_patch` as the primary edit tool (not `write_file`/`apply_diff`). Matchers must reflect this.
 
-**Current state:** Hook config location for this install not yet verified. `~/.codex/settings.json` has not been inspected.
+**Current state:** Hook config location not yet verified on any install; no hooksPath declared.
 
 ---
 

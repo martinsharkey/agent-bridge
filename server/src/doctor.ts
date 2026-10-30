@@ -726,6 +726,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkGitIdentity(ws, gitUserName(ws)),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
     checkJournals(ws),
+    checkBundles(ws, path.join(input.repo, "extension")),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
@@ -832,6 +833,51 @@ export function runDoctorFix(
     }
   }
   return { repairs, warns, error };
+}
+
+// --- v0.6.6: bundles check ---------------------------------------------------
+
+/**
+ * The bundles the workspace opted into (owner's decision, 2026-10-30), and
+ * the state of each one. A file, mode or config key the owner deleted is
+ * respected — never reinstalled — and reported here as WARN so the owner
+ * knows the install is no longer whole. An untouched install gives OK; a
+ * workspace with no opt-in gives OK too (nothing is expected).
+ */
+export function checkBundles(ws: string, extensionRoot: string): CheckResult {
+  const installer = path.join(extensionRoot, "integrations.js");
+  if (!fs.existsSync(installer)) {
+    // Not a bridge install that ships the extension folder (e.g. a stripped
+    // test root): nothing to check.
+    return ok("bundles", "no extension installer shipped; nothing to check");
+  }
+  const integ = require(installer) as {
+    installBundle: (o: any) => { actions: Array<{ item: string; result: string }> };
+    pickBundle: (root: string, host: string, version: string | null) => string | null;
+    profileBundles: (ws: string, o?: any) => string[] | null;
+  };
+  const bundlesRoot = path.join(extensionRoot, "integrations");
+  if (!fs.existsSync(bundlesRoot)) {
+    return ok("bundles", "no bundles shipped with this install; nothing to check");
+  }
+  const optedIn = integ.profileBundles(ws) ?? [];
+  const deleted: string[] = [];
+  for (const host of optedIn) {
+    const bundleDir = integ.pickBundle(bundlesRoot, host, null);
+    if (!bundleDir) continue;
+    // The dry check: installBundle never rewrites a deleted item (it reports
+    // it), so running it here is read-only for the owner's deletions.
+    const r = integ.installBundle({ ws, bundleDir, host, optIn: true });
+    for (const a of r.actions) if (a.result === "deleted") deleted.push(`${host}: ${a.item}`);
+  }
+  if (deleted.length) {
+    return warn(
+      "bundles",
+      `deleted by the owner, left as-is: ${deleted.join("; ")}`,
+      "these items were removed after the bundle installed them; the bridge respects that and will not reinstall them. Restore them yourself (or remove the bundle from .workspace-profile.json) if you want them back",
+    );
+  }
+  return ok("bundles", optedIn.length ? `opted-in bundles intact: ${optedIn.join(", ")}` : "no bundles opted in");
 }
 
 /** The mergeJson from cli/agent-bridge.mjs, as a local: merge, never overwrite other keys. */

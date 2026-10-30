@@ -206,14 +206,14 @@ Then restart Claude Code in that workspace and approve the `agent-bridge` projec
 ### policy.json — what workers may do, and who they are
 
 A workspace may declare a policy file, `<workspace>/.agent-bridge/policy.json`. It is **JSON, not
-YAML**: the consensus allowed "policy.yaml or a section of AGENTS.md", but JSON was chosen because
-the extension ships without node_modules, so nothing has to be parsed that `JSON.parse` and a few
-hand-written checks cannot do.
+YAML**: the consensus allowed "policy.yaml or a section of AGENTS.md", but JSON was chosen and kept
+for policy — a single small file read on every send, checked with `JSON.parse`. (YAML is parsed by
+the `yaml` package where the integration bundles need it, v0.6.6; policy stays JSON.)
 
 ```json
 {
-  "workspace": "agenticsquadtemplate",
-  "owner": "Martin Sharkey",
+  "workspace": "example-workspace",
+  "owner": "<the owner's git identity>",
   "handles": { "claude": "bob-briefcase", "zoo": "bob-briefcase/zoo" },
   "workers": { "git": "commit-only", "shell": "plain-only" },
   "lead": "claude"

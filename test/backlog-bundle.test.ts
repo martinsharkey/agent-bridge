@@ -3,24 +3,38 @@
 // file (never a whole-file copy), keeps the owner's edits to those keys,
 // applies tightening updates, holds loosening ones for the owner with a
 // notification, and never writes outside the workspace.
+//
+// v0.6.6 (the owner's decision of 2026-10-30): the bundle is OPT-IN per
+// workspace (.workspace-profile.json workspace_tools), and a file or key the
+// owner deleted stays deleted (reported, never reinstalled).
 import { fileURLToPath } from "node:url";
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const integ = require(path.join(root, "extension", "integrations.js"));
+const YAML = require(path.join(root, "node_modules", "yaml"));
+
+// Scratch files under the repo's gitignored tmp/ (v0.6.6 brief).
+const made: string[] = [];
+function scratch(prefix: string): string {
+  const dir = path.join(root, "tmp", `${prefix}-${process.pid}-${Date.now()}-${made.length}-${Math.random().toString(36).slice(2, 8)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  made.push(dir);
+  return dir;
+}
+after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
 
 /** The shipped bundle dir, as pickBundle finds it. */
 const shipped = () => integ.pickBundle(path.join(root, "integrations"), "backlog-md", "1.55.3");
 
 /** A minimal standalone bundle with a configKeys entry, for unit tests. */
 function bundle(over: any = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bl-b-"));
+  const dir = scratch("bl-b");
   const b = path.join(dir, "backlog-md", "1.55");
   fs.mkdirSync(b, { recursive: true });
   fs.writeFileSync(path.join(b, "config.template.yml"), [
@@ -37,16 +51,18 @@ function bundle(over: any = {}) {
   }));
   return { root: dir, dir: b };
 }
-const workspace = () => fs.mkdtempSync(path.join(os.tmpdir(), "bl-ws-"));
+const workspace = () => scratch("bl-ws");
+const optIn = (ws: string) => fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: ["backlog.md"] }));
 const results = (r: any) => Object.fromEntries(r.actions.map((a: any) => [a.item, a.result]));
 const yamlLists = (text: string, key: string): string[] => {
-  const m = new RegExp(`^${key}:\\s*\\[(.*)\\]\\s*$`, "m").exec(text);
-  return m ? m[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")) : [];
+  const v = YAML.parse(text)?.[key];
+  return Array.isArray(v) ? v : [];
 };
 
 describe("backlog-md bundle: install and merge", () => {
   it("merges shipped keys into an existing owner config without touching other keys", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     fs.mkdirSync(path.join(ws, "backlog"), { recursive: true });
     fs.writeFileSync(path.join(ws, "backlog", "config.yml"), "project_name: \"Example product\"\ntask_prefix: \"EX\"\nstatuses: [\"Todo\", \"Done\"]\n");
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
@@ -63,21 +79,23 @@ describe("backlog-md bundle: install and merge", () => {
     assert.ok(/definition_of_done:/.test(text));
   });
 
-  it("creates the config when absent, and repairs a removed one", () => {
+  it("creates the config when absent; a config the owner removed stays removed", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.ok(fs.existsSync(path.join(ws, "backlog", "config.yml")));
     fs.rmSync(path.join(ws, "backlog", "config.yml"));
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
-    assert.deepStrictEqual(results(r)["backlog/config.yml#statuses"], "reinstalled");
-    assert.ok(fs.existsSync(path.join(ws, "backlog", "config.yml")));
+    assert.deepStrictEqual(results(r)["backlog/config.yml#statuses"], "deleted");
+    assert.ok(!fs.existsSync(path.join(ws, "backlog", "config.yml")), "a config the owner deleted was reinstalled");
   });
 
   it("keeps the owner's edit of a shipped key and reports it owner-edited", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     const f = path.join(ws, "backlog", "config.yml");
-    fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/^statuses: .*$ /m, "").replace(/^statuses:.*$/m, "statuses: [\"Owner A\", \"Owner B\", \"Done\"]"));
+    fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/^statuses:.*$/m, "statuses: [\"Owner A\", \"Owner B\", \"Done\"]"));
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.deepStrictEqual(results(r)["backlog/config.yml#statuses"], "owner-edited");
     assert.deepStrictEqual(yamlLists(fs.readFileSync(f, "utf8"), "statuses"), ["Owner A", "Owner B", "Done"]);
@@ -85,6 +103,7 @@ describe("backlog-md bundle: install and merge", () => {
 
   it("a second run changes nothing (up-to-date)", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.strictEqual(r.changed.length, 0);
@@ -94,12 +113,13 @@ describe("backlog-md bundle: install and merge", () => {
 describe("backlog-md bundle: tighten versus loosen", () => {
   it("a tightening update (added status/label/DoD item) applies by itself", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     const f = path.join(ws, "backlog", "config.yml");
     const before = fs.readFileSync(f, "utf8");
     // Bundle gains a new label: tightening.
     const t = path.join(b.dir, "config.template.yml");
-    fs.writeFileSync(t, fs.readFileSync(t, "utf8").replace("resolution-duplicate\"]", "resolution-duplicate\", \"new-gate\"]"));
+    fs.writeFileSync(t, fs.readFileSync(t, "utf8").replace("resolution-duplicate\"]", () => "resolution-duplicate\", \"new-gate\"]"));
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.deepStrictEqual(results(r)["backlog/config.yml#labels"], "updated");
     assert.ok(yamlLists(fs.readFileSync(f, "utf8"), "labels").includes("new-gate"));
@@ -109,11 +129,12 @@ describe("backlog-md bundle: tighten versus loosen", () => {
   it("a loosening update (removed status) is held for the owner with a notification", () => {
     const b = bundle(); const ws = workspace();
     const notes: any[] = [];
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md", notify: (n: any) => notes.push(n) });
     const f = path.join(ws, "backlog", "config.yml");
     // Bundle loses a status: loosening.
     const t = path.join(b.dir, "config.template.yml");
-    fs.writeFileSync(t, fs.readFileSync(t, "utf8").replace(", \"In Review\"", ""));
+    fs.writeFileSync(t, fs.readFileSync(t, "utf8").replace(", \"In Review\"", () => ""));
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md", notify: (n: any) => notes.push(n) });
     assert.deepStrictEqual(results(r)["backlog/config.yml#statuses"], "held-for-owner");
     // The workspace config is unchanged, and the owner was told.
@@ -124,13 +145,14 @@ describe("backlog-md bundle: tighten versus loosen", () => {
 
   it("removing a label or a definition-of-done item is also held", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     const t = path.join(b.dir, "config.template.yml");
-    let text = fs.readFileSync(t, "utf8").replace("\"gate\", ", "");
+    let text = fs.readFileSync(t, "utf8").replace("\"gate\", ", () => "");
     fs.writeFileSync(t, text);
     const r = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.deepStrictEqual(results(r)["backlog/config.yml#labels"], "held-for-owner");
-    text = fs.readFileSync(t, "utf8").replace("  - \"An independent reviewer has checked the owned changes.\"\n", "");
+    text = fs.readFileSync(t, "utf8").replace("  - \"An independent reviewer has checked the owned changes.\"\n", () => "");
     fs.writeFileSync(t, text);
     const r2 = integ.installBundle({ ws, bundleDir: b.dir, host: "backlog-md" });
     assert.deepStrictEqual(results(r2)["backlog/config.yml#definition_of_done"], "held-for-owner");
@@ -164,12 +186,20 @@ describe("backlog-md bundle: shipped content", () => {
     for (const d of m.documents) assert.ok(!/tasks\/|milestones\/|decisions\/|drafts\//.test(d.to), `bundle must not ship board content: ${d.to}`);
   });
 
-  it("installs the documents into the workspace", () => {
+  it("installs the documents into the workspace when opted in", () => {
     const dir = shipped(); const ws = workspace();
+    optIn(ws);
     const r = integ.installBundle({ ws, bundleDir: dir, host: "backlog-md" });
     assert.ok(r.changed.some((a: any) => /How-this-board-works/.test(a.item)), "guide not installed");
     const guide = path.join(ws, "backlog/docs/guides/board");
     assert.ok(fs.readdirSync(guide).some((f) => /How-this-board-works/.test(f)));
+  });
+
+  it("installs nothing when the workspace has not opted in", () => {
+    const dir = shipped(); const ws = workspace();
+    const r = integ.installBundle({ ws, bundleDir: dir, host: "backlog-md" });
+    assert.deepStrictEqual(r.actions, []);
+    assert.ok(!fs.existsSync(path.join(ws, "backlog")), "installed without opt-in");
   });
 
   it("frontmatter of decisions survives: the bundle never lists decisions/ as files or documents", () => {
@@ -184,7 +214,8 @@ describe("backlog-md bundle: shipped content", () => {
 describe("backlog-md bundle: workspace-only writes", () => {
   it("no install writes outside the workspace, across all shipped bundles", () => {
     const ws = workspace();
-    const home = workspace(); // a fake home: nothing must appear here
+    optIn(ws);
+    const home = scratch("bl-home"); // a fake home: nothing must appear here
     for (const host of ["ibm-bob", "backlog-md"]) {
       const dir = integ.pickBundle(path.join(root, "integrations"), host, "9.9.9");
       if (!dir) continue;

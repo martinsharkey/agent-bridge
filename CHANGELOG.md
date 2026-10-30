@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.6 (2026-10-30) — Bob integration fixes (brief v066-bob-integration-fixes)
+
+PR #68 rebuilt to the lead's review and the owner's two decisions of 2026-10-30 (bundles opt-in per workspace, with deletes respected; the `yaml` package replacing the hand-written parser). All on top of the lead-approve line:
+
+- **Bundles are opt-in per workspace** (owner's decision): a bundle installs only when the workspace's `.workspace-profile.json` lists it — `bundles: ["ibm-bob"]`, or `workspace_tools: ["backlog.md"]` for the board bundle. Nothing installs anywhere else.
+- **A deletion stays deleted** (owner's decision): a file, mode or config key the owner removes after the bundle wrote it is never reinstalled; it is reported `deleted` and `doctor`'s new `bundles` check shows WARN naming what is gone and how to restore it. The old every-10-minute reinstall is gone.
+- **`yaml` 2.9.1 (ISC, pinned exact)** replaces the hand-written YAML block parser in `extension/integrations.js` (owner's decision). Mode entries append through the document model at the file's own indentation; the configKeys merge keeps every other key's order and comments; `setBlock`'s `$&`-mangling `String.replace` is gone with the parser. The library ships inside the VSIX (`npm run setup` copies it into `extension/node_modules`).
+- **One copy per workspace**: no `~/` or absolute-path expansion anywhere in `integrations.js`; `~/…` and absolute `mcpTimeout` configs are skipped; the ibm-bob timeout is written only to the workspace's `.bob/mcp.json`, and `.bob/mcp.json` is edited through the yaml document model's node ranges so the rest of the file keeps its exact bytes. The codex registry entry no longer declares a home-folder `hooksPath`; every declared `hooksPath` is workspace-relative.
+- **The current-chat OS Return press is removed**: filling Bob's chat and pressing Return through macOS could land on an approval button, and nothing the bridge does may press approve or reject. Delivery is a new task in the same panel, or the agent's own listener; the Accessibility permission monitor remains only for hosts that need an OS permission for their own wake path.
+- **MCP timeout in range**: the ibm-bob bundle now writes 300000 ms (the documented range is 30 s to 5 min), not 3600000.
+- **`lookup_integration` reads the bundles that ship with the extension** (never `~/.agent-bridge/…`): the vendor must be a shipped slug, the version a plain dotted number (no `..` traversal), and version selection uses a semantic sort (0.153 ranks above 0.99). Extracted into `server/src/lookup-integration.ts`, unit-tested.
+- **Board auto-open**: the Backlog.md CLI is found through the workspace profile's registry entry (pinned 1.55.3), never a fixed `tools/backlog/...` path; no workspace code runs in an untrusted workspace; the probe retries (6 attempts, 500 ms apart) after the server starts.
+- **doctor**: new `bundles` check — WARN on owner-deleted bundle items, OK on a healthy or empty install.
+- **READMEs**: the integrations README no longer says "Documentation only" (bundles install, opt-in); the ibm-bob README no longer claims `bobide-insiders chat --reuse-window` is "confirmed working" (its own header contradicts it) and keeps the rejection as history; global (`~/.…`) hook recommendations are replaced with workspace paths; the owner's first name, the workspace name and machine paths are removed.
+- **Tests** write their scratch files under the repo's gitignored `tmp/` and clean up (no more `os.tmpdir()` litter). New `test/v066-bob-integration.test.ts` covers every behaviour above, written first and seen failing.
+
+Tests: 303/303 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
+
 ## 0.6.6 (2026-10-30)
 
 The lead approves a worker's waiting prompt through the bridge, and stuck requests are flagged (brief v066; owner's words: "i also asked for a way to allow you to click the run request on zoo"). Zoo waited 17 hours on one `npm test` approval.

@@ -2,11 +2,14 @@
 // the IDE's built-in browser on first install and whenever the workspace
 // starts with the backlog MCP server configured. Injected fakes only, as
 // bob-wake.test.ts does: no editor, no real server, no network.
+//
+// v0.6.6 (PR #68 review): the board CLI comes from the workspace's profile
+// registry entry (never a fixed tools/backlog path), workspace code runs only
+// in a trusted workspace, and the probe retries after the server starts.
 import { fileURLToPath } from "node:url";
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 
@@ -14,7 +17,16 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const board = require(path.join(root, "extension", "board-auto-open.js"));
 
-const workspace = () => fs.mkdtempSync(path.join(os.tmpdir(), "bl-open-"));
+// Scratch files under the repo's gitignored tmp/ (v0.6.6 brief).
+const made: string[] = [];
+function scratch(prefix: string): string {
+  const dir = path.join(root, "tmp", `${prefix}-${process.pid}-${Date.now()}-${made.length}-${Math.random().toString(36).slice(2, 8)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  made.push(dir);
+  return dir;
+}
+after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+const workspace = () => scratch("bl-open");
 
 /** A port probe that reports whether "our" board is listening. */
 function fakeProbe(listening: boolean) {
@@ -42,21 +54,44 @@ function harness(over: any = {}) {
     openExternal: over.openExternal ?? (async (url: string) => { calls.push(`external:${url}`); }),
     notify: (msg: string, action?: string) => { calls.push(`notify:${msg}${action ? `|${action}` : ""}`); },
     boardUrl: () => over.url ?? "http://127.0.0.1:6420/",
+    backlogTool: over.backlogTool,
+    isWorkspaceTrusted: over.isWorkspaceTrusted ?? (() => true),
     log: (s: string) => calls.push(`log:${s}`),
   });
   (h as any).calls = calls;
   return h;
 }
 
+/** A startable CLI inside the workspace's profile entry, as B2 declares it. */
+function toolWorkspace(ws: string) {
+  const tool = `boardtool-${Math.random().toString(36).slice(2, 8)}`;
+  const cli = path.join(ws, tool, "node_modules", "backlog.md", "cli.js");
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, "");
+  fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({
+    workspace_tools: [{ id: "backlog.md", version: "1.55.3", path: tool }],
+  }));
+  return { tool, cli };
+}
+
 describe("board auto-open", () => {
   it("starts the pinned CLI when nothing listens, then shows the board once", async () => {
     let up = false;
+    const ws = workspace();
+    const { cli } = toolWorkspace(ws);
     const h = harness({
+      ws,
       probe: { async isBoardUp() { return up; } },
-      startServer: async () => { up = true; h.calls.push("start"); return { ok: true }; },
+      startServer: async (cmd: string, args: string[]) => { up = true; h.calls.push(`start:${args.join(" ")}`); return { ok: true }; },
+      backlogTool: { id: "backlog.md", version: "1.55.3" },
     });
     await h.ensure();
-    assert.ok(h.calls.some((c) => c === "start"), "server not started");
+    const start = h.calls.find((c) => c.startsWith("start:"));
+    assert.ok(start, "server not started");
+    // The CLI comes from the profile's registry entry, never a fixed path.
+    assert.ok(!start.includes("tools/backlog/node_modules"), `used a fixed path: ${start}`);
+    assert.ok(start.includes(cli), `not the profile entry's CLI: ${start}`);
+    assert.ok(start.endsWith("browser --no-open --port 6420"), `wrong args: ${start}`);
     assert.strictEqual(h.calls.filter((c) => c.startsWith("show:")).length, 1);
   });
 

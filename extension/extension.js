@@ -192,9 +192,10 @@ async function activate(context) {
     const boardCfg = vscode.workspace.getConfiguration("agentBridge");
     const urlOf = () => {
       try {
-        const text = fs.readFileSync(path.join(ws, "backlog", "config.yml"), "utf8");
-        const m = /^default_port:\s*(\d+)\s*$/m.exec(text);
-        return `http://127.0.0.1:${m ? Number(m[1]) : 6420}/`;
+        const YAML = require("yaml");
+        const parsed = YAML.parse(fs.readFileSync(path.join(ws, "backlog", "config.yml"), "utf8"));
+        const port = Number(parsed?.default_port);
+        return `http://127.0.0.1:${Number.isInteger(port) && port > 0 ? port : 6420}/`;
       } catch { return "http://127.0.0.1:6420/"; }
     };
     // The workspace starts with the backlog MCP server configured: any
@@ -241,6 +242,13 @@ async function activate(context) {
       hasSimpleBrowser: (() => {
         try { return vscode.extensions.all.some((e) => String(e.id).toLowerCase() === "vscode.simple-browser"); } catch { return false; }
       })(),
+      // v0.6.6: the board tool's registry entry, pinned to the version the
+      // workspace's profile declares; and workspace trust — no workspace code
+      // runs in an untrusted workspace.
+      backlogTool: { id: "backlog.md", version: "1.55.3" },
+      isWorkspaceTrusted: () => {
+        try { return typeof vscode.workspace.isTrusted === "boolean" ? vscode.workspace.isTrusted : true; } catch { return true; }
+      },
       showInBrowser: async (url) => { await vscode.commands.executeCommand("simpleBrowser.show", url, { preserveFocus: true }); },
       openExternal: async (url) => { await vscode.env.openExternal(vscode.Uri.parse(url)); },
       notify: (message, action) => {
@@ -256,9 +264,12 @@ async function activate(context) {
     context.subscriptions.push(
       vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()),
     );
-    // The board bundle's install check (design section 13): installed into
-    // the workspace on every start and repaired, like the host bundles. First
-    // run is when this check bootstraps backlog/ for the first time (section 7).
+    // The board bundle's install check (design section 13). v0.6.6 (the
+    // owner's decision of 2026-10-30): the backlog-md bundle is OPT-IN per
+    // workspace — it installs only when .workspace-profile.json lists it
+    // (workspace_tools: ["backlog.md"]); a file the owner deleted stays
+    // deleted. First run is when this check bootstraps backlog/ for the
+    // first time (section 7). Held loosening notifications reach the owner.
     let firstInstall = false;
     try {
       const integMod = require("./integrations.js");
@@ -266,7 +277,10 @@ async function activate(context) {
       if (bdir) {
         const stateFile = path.join(ws, ".agent-bridge", "integrations", "backlog-md.json");
         const known = fs.existsSync(stateFile);
-        const r = integMod.installBundle({ ws, bundleDir: bdir, host: "backlog-md" });
+        const r = integMod.installBundle({
+          ws, bundleDir: bdir, host: "backlog-md",
+          notify: (n) => { try { vscode.window.showInformationMessage(n.message); } catch {} },
+        });
         firstInstall = !known && r.changed.length > 0;
         for (const a of r.actions) if (a.result !== "up-to-date") out.appendLine(`integration backlog-md: ${a.item} ${a.result}`);
       }
@@ -1204,62 +1218,43 @@ function startUpdater(context, { ws, doorbells, mb, attachNote }) {
 // host's registry entry (`match.extensionIds`, `wake`).
 async function startBobDoorbell(host, { ws, mb, policy, out }) {
   const bobWake = require("./bob-wake.js");
-  const { execFile } = require("node:child_process");
   const os = require("node:os");
   const ext = (host.match.extensionIds ?? []).map((id) => vscode.extensions.getExtension(id)).find(Boolean);
   if (!ext) return;
   const api = ext.isActive ? ext.exports : await ext.activate();
-  if (!api || typeof api.setChatContent !== "function" || typeof api.startTask !== "function") {
-    out.appendLine(`bob doorbell: ${ext.id} does not export setChatContent/startTask; not started`);
+  if (!api || typeof api.startTask !== "function") {
+    out.appendLine(`bob doorbell: ${ext.id} does not export startTask; not started`);
     return;
   }
   const wake = host.wake;
   const seat = host.defaultSeat;
+  // The host's own per-process log location comes from the registry entry
+  // (observed; see the entry's wakeSource). Reading it is the host's own
+  // idle signal — nothing is written there.
   const logsRoot = path.join(os.homedir(), ...String(wake.logsDir).split("/"));
-  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, (err, so) => resolve({ err, out: String(so || "") })));
   const folder = (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.fsPath === ws);
   const log = (t) => out.appendLine(`[${new Date().toISOString()}] ${t}`);
-  const app = vscode.env.appName;
-  const jxa = (expr) => run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("ApplicationServices"); ${expr}`]);
-  // #52: the key press needs this editor to hold macOS Accessibility. Only the
-  // owner can grant it; the bridge detects it, asks for it and reports it.
-  const permission = bobWake.makePermissionMonitor({
-    log,
-    check: async () => process.platform === "darwin" && (await jxa("$.AXIsProcessTrusted()")).out.trim() === "true",
-    request: async () => {
-      await jxa('$.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
-      await run("open", [wake.permissionPane]);
-    },
-    record: (status, action) => mb.recordWake(ws, seat, { level: wake.delivery, status, ...(action ? { action } : {}) }),
-    lost: () => {
-      const text = `Agent Bridge: ${app} needs Accessibility permission so the bridge can deliver messages into ${host.displayName}'s current chat. System Settings has been opened at Privacy & Security > Accessibility: switch on "${app}". Until then messages wait in ${host.displayName}'s chat input.`;
-      vscode.window.showWarningMessage(text, "Open Accessibility settings").then((pick) => { if (pick) run("open", [wake.permissionPane]); }, () => {});
-      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake FAILED: Accessibility permission off for ${app}; the owner has been asked to allow it.`, { subject: "wake-failed" }); } catch {}
-    },
-    restored: () => {
-      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake confirmed again: Accessibility permission restored for ${app}.`, { subject: "wake-confirmed" }); } catch {}
-    },
-  });
-  if (wake.delivery === "current-chat") {
-    await permission.verify();
-    const pt = setInterval(() => { permission.verify().catch(() => {}); }, wake.permissionCheckMs);
-    doorbellDisposers.push(() => clearInterval(pt));
-  } else {
-    mb.recordWake(ws, seat, { level: wake.delivery, status: "confirmed" });
-  }
+  // v0.6.6 (PR #68 review): no key is ever pressed and no Accessibility
+  // permission is needed — delivery is a new task in the same panel, or the
+  // agent's own listener. Nothing presses approve or reject.
+  mb.recordWake(ws, seat, { level: wake.delivery, status: "confirmed" });
   // The host's integration bundle (Agent Bridge mode, rules, listen skill, MCP
-  // timeout): installed when this host is detected and re-checked so a removal
-  // is repaired and reported. The owner's own edits are never overwritten.
+  // timeout). v0.6.6 (the owner's decision of 2026-10-30): OPT-IN per
+  // workspace — it installs only when .workspace-profile.json lists it
+  // (`bundles: ["ibm-bob"]`); a file the owner deleted stays deleted and is
+  // reported (doctor WARN). The owner's own edits are never overwritten.
   const integ = require("./integrations.js");
   const bundle = integ.pickBundle(path.join(__dirname, "integrations"), host.id, ext.packageJSON?.version);
   const ensureIntegration = () => {
     if (!bundle) return;
     try {
-      const r = integ.installBundle({ ws, bundleDir: bundle, host: host.id });
+      const r = integ.installBundle({
+        ws, bundleDir: bundle, host: host.id,
+        notify: (n) => { try { vscode.window.showInformationMessage(n.message); } catch {} },
+      });
       for (const a of r.actions) if (a.result !== "up-to-date") log(`integration ${host.id}: ${a.item} ${a.result}`);
       if (r.changed.length) {
-        const reinstall = r.changed.some((a) => a.result === "reinstalled");
-        const text = `Agent Bridge: ${reinstall ? "re-installed" : "installed"} ${host.displayName}'s Agent Bridge mode, rules and listen skill in this workspace${r.changed.some((a) => a.item.endsWith("#timeout")) ? " and set its bridge timeout to 1 hour" : ""}.`;
+        const text = `Agent Bridge: installed ${host.displayName}'s Agent Bridge mode, rules and listen skill in this workspace${r.changed.some((a) => a.item.endsWith("#timeout")) ? " and set its bridge timeout" : ""}.`;
         try { vscode.window.showInformationMessage(text); } catch {}
         try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat}: ${text.replace(/^Agent Bridge: /, "")}`, { subject: "integration" }); } catch {}
       }
@@ -1276,21 +1271,6 @@ async function startBobDoorbell(host, { ws, mb, policy, out }) {
     readAgentState: () => {
       const file = bobWake.findHostLog(logsRoot, process.pid);
       return file ? bobWake.agentStateFromLog(bobWake.tail(file)) : { state: "unknown", lastLineAt: 0 };
-    },
-    focus: async () => { await vscode.commands.executeCommand(wake.focusCommand); await new Promise((r) => setTimeout(r, wake.focusSettleMs)); },
-    // macOS only: activate this editor, then press Return in the focused chat.
-    pressEnter: async () => {
-      if (process.platform !== "darwin") return { ok: false, error: "key press supported on macOS only" };
-      if (!(await permission.verify())) return { ok: false, error: "Accessibility permission off" };
-      const r = await run("osascript", ["-e", `tell application "${app}" to activate`, "-e", 'tell application "System Events" to key code 36']);
-      return r.err ? { ok: false, error: String(r.err.message || r.err).split("\n")[0] } : { ok: true };
-    },
-    // Owner's keyboard/mouse idle time (macOS IOHIDSystem HIDIdleTime, ns).
-    userIdleMs: async () => {
-      if (process.platform !== "darwin") return Infinity;
-      const r = await run("ioreg", ["-c", "IOHIDSystem"]);
-      const m = /"HIDIdleTime" = (\d+)/.exec(r.out);
-      return m ? Number(m[1]) / 1e6 : 0;
     },
     notify: (t) => { try { vscode.window.showInformationMessage(t); } catch {} },
   });

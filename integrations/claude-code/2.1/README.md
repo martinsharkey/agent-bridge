@@ -18,7 +18,7 @@ File: `.mcp.json` at the workspace root (per-project), under `mcpServers`.
 
 Variable substitution: `${HOME}` for home directory. No `alwaysAllowKey` — uses Claude's standard approval flow.
 
-Current rfp-platform entry (example):
+Workspace entry (example, .mcp.json):
 ```json
 {
   "mcpServers": {
@@ -31,13 +31,13 @@ Current rfp-platform entry (example):
 }
 ```
 
-Global MCP config: `~/.claude/settings.json` under `mcpServers`.
+Project MCP config: `.mcp.json` at the workspace root under `mcpServers` (the bridge never writes global config; one copy per workspace).
 
 ---
 
 ## Hook config
 
-Files (global): `~/.claude/settings.json`  
+Files (workspace): `.claude/settings.json`  
 Files (workspace): `.claude/settings.json`  
 Files (workspace local, gitignored): `.claude/settings.local.json`
 
@@ -52,7 +52,7 @@ Both files are merged; global always runs. Workspace hooks apply only to the cur
 | `Stop` | No | Notify bridge when task finishes |
 | `asyncRewake` | — | Background command; wakes Claude on exit 2 (see below) |
 
-**Current state:** No hooks configured. `~/.claude/settings.json` has no `hooks` key as of 2026-10-29.
+**Current state:** workspace hooks (`.claude/settings.json`) are written by `agent-bridge init --hooks`; the bridge never writes global config.
 
 ---
 
@@ -103,7 +103,7 @@ process.exit(0);  // nothing pending — stay idle
 
 ### Secondary: `SessionStart` hook (attended wake)
 
-When Martin opens Claude Code (or a session resumes/compacts), `SessionStart` fires. A hook can read the bridge inbox and inject pending messages as model context — Claude starts the session already briefed without Martin needing to re-read the bridge.
+When the owner opens Claude Code (or a session resumes/compacts), `SessionStart` fires. The workspace hook runs `agent-bridge session-start`, which reads the bridge inbox and injects pending messages as model context — Claude starts the session already briefed.
 
 Proposed `SessionStart` hook (not yet configured):
 ```json
@@ -191,7 +191,7 @@ To verify `asyncRewake` once the hook is added:
 - `asyncRewake` requires Claude Code 2.0+ — confirmed available in 2.1.310.
 - The woken session is the **same session** that just stopped. Claude retains context. If a compaction occurred, context may be shorter.
 - Claude Code hooks run with full user permissions; scripts must be reviewed before deployment.
-- `~/.claude/settings.json` changes take effect on the next hook event; no restart needed for `Stop`/`SessionStart` hooks.
+- `.claude/settings.json` (workspace) changes take effect on the next hook event; no restart needed for `Stop`/`SessionStart` hooks.
 - `asyncRewake` background process: if poll script runs indefinitely it must be time-bounded. Recommended: exit 0 after 60 s with no task, rely on next Stop firing another poll cycle.
 
 ---

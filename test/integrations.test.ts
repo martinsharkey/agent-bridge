@@ -1,12 +1,16 @@
 // Host integration bundles (extension/integrations.js): install into a
-// workspace, leave the owner's edits alone, repair what goes missing, append a
-// mode entry, set a missing MCP timeout only. Also the shipped ibm-bob bundle
-// is complete, and the listener delivery only ever starts the agent's loop.
+// workspace, leave the owner's edits alone, RESPECT the owner's deletions
+// (v0.6.6: never reinstall), append a mode entry, set a missing MCP timeout
+// only. Also the shipped ibm-bob bundle is complete, and the listener
+// delivery only ever starts the agent's loop.
+//
+// v0.6.6 (the owner's decisions of 2026-10-30): bundles are opt-in per
+// workspace (.workspace-profile.json), a deletion stays deleted, nothing is
+// written outside the workspace, and YAML is handled by the yaml package.
 import { fileURLToPath } from "node:url";
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 
@@ -15,8 +19,18 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const integ = require(path.join(root, "extension", "integrations.js"));
 const bw = require(path.join(root, "extension", "bob-wake.js"));
 
+// Scratch files under the repo's gitignored tmp/ (v0.6.6 brief).
+const made: string[] = [];
+function scratch(prefix: string): string {
+  const dir = path.join(root, "tmp", `${prefix}-${process.pid}-${Date.now()}-${made.length}-${Math.random().toString(36).slice(2, 8)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  made.push(dir);
+  return dir;
+}
+after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+
 function bundle() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "integ-b-"));
+  const dir = scratch("integ-b");
   const b = path.join(dir, "example-host", "1.0");
   fs.mkdirSync(path.join(b, "assets"), { recursive: true });
   fs.writeFileSync(path.join(b, "assets", "skill.md"), "skill v1\n");
@@ -24,62 +38,78 @@ function bundle() {
   fs.writeFileSync(path.join(b, "install.json"), JSON.stringify({
     files: [{ from: "assets/skill.md", to: ".host/skills/x/SKILL.md" }],
     modes: [{ slug: "example-mode", file: ".host/modes.yaml", entry: "assets/mode.yaml" }],
-    mcpTimeout: { server: "agent-bridge", timeoutMs: 3600000, configs: [".host/mcp.json", "~/.host/mcp.json"] },
+    mcpTimeout: { server: "agent-bridge", timeoutMs: 300000, configs: [".host/mcp.json"] },
   }));
   return { root: dir, dir: b };
 }
-const workspace = () => fs.mkdtempSync(path.join(os.tmpdir(), "integ-ws-"));
+const workspace = () => scratch("integ-ws");
+const optIn = (ws: string) => fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ bundles: ["example-host"] }));
 const results = (r: any) => Object.fromEntries(r.actions.map((a: any) => [a.item, a.result]));
 
 describe("integrations: install bundle", () => {
   it("installs files, the mode and a missing timeout; a second run changes nothing", () => {
-    const b = bundle(); const ws = workspace(); const home = workspace();
+    const b = bundle(); const ws = workspace();
+    optIn(ws);
     fs.mkdirSync(path.join(ws, ".host"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".host", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node" } } }));
-    const r1 = integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home });
+    const r1 = integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
     assert.deepStrictEqual(results(r1), {
       ".host/skills/x/SKILL.md": "installed", ".host/modes.yaml#example-mode": "installed",
-      ".host/mcp.json#timeout": "installed", "~/.host/mcp.json#timeout": "skipped",
+      ".host/mcp.json#timeout": "installed",
     });
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(ws, ".host", "mcp.json"), "utf8")).mcpServers["agent-bridge"].timeout, 3600000);
-    const r2 = integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home });
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(ws, ".host", "mcp.json"), "utf8")).mcpServers["agent-bridge"].timeout, 300000);
+    const r2 = integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
     assert.strictEqual(r2.changed.length, 0);
   });
 
-  it("never overwrites a file the owner edited, but repairs a removed one", () => {
+  it("installs nothing without the workspace's opt-in (.workspace-profile.json)", () => {
     const b = bundle(); const ws = workspace();
-    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws });
+    const r = integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
+    assert.deepStrictEqual(r.actions, []);
+    assert.ok(!fs.existsSync(path.join(ws, ".host")));
+  });
+
+  it("never overwrites a file the owner edited, and a file the owner deleted stays deleted", () => {
+    const b = bundle(); const ws = workspace();
+    optIn(ws);
+    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
     const f = path.join(ws, ".host/skills/x/SKILL.md");
     fs.writeFileSync(f, "owner's version\n");
-    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws }))[".host/skills/x/SKILL.md"], "owner-edited");
+    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" }))[".host/skills/x/SKILL.md"], "owner-edited");
     assert.strictEqual(fs.readFileSync(f, "utf8"), "owner's version\n");
     fs.rmSync(f);
-    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws }))[".host/skills/x/SKILL.md"], "reinstalled");
+    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" }))[".host/skills/x/SKILL.md"], "deleted");
+    assert.ok(!fs.existsSync(f), "a file the owner deleted was reinstalled");
   });
 
   it("updates a file it wrote when the bundle changes", () => {
     const b = bundle(); const ws = workspace();
-    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws });
+    optIn(ws);
+    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
     fs.writeFileSync(path.join(b.dir, "assets", "skill.md"), "skill v2\n");
-    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws }))[".host/skills/x/SKILL.md"], "updated");
+    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" }))[".host/skills/x/SKILL.md"], "updated");
   });
 
-  it("appends the mode to an existing modes file at its indentation, and re-adds it if removed", () => {
+  it("appends the mode to an existing modes file at its indentation; a mode the owner removed stays removed", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     fs.mkdirSync(path.join(ws, ".host"), { recursive: true });
     const modes = path.join(ws, ".host", "modes.yaml");
     fs.writeFileSync(modes, "customModes:\n  - slug: owner-mode\n    name: Owner\n");
-    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws });
+    integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" });
     assert.strictEqual(fs.readFileSync(modes, "utf8"), "customModes:\n  - slug: owner-mode\n    name: Owner\n  - slug: example-mode\n    name: Example\n");
+    // The owner removes the mode by hand: it is reported deleted, not re-added.
     fs.writeFileSync(modes, "customModes:\n  - slug: owner-mode\n    name: Owner\n");
-    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws }))[".host/modes.yaml#example-mode"], "reinstalled");
+    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" }))[".host/modes.yaml#example-mode"], "deleted");
+    assert.strictEqual(fs.readFileSync(modes, "utf8"), "customModes:\n  - slug: owner-mode\n    name: Owner\n");
   });
 
   it("leaves an explicit timeout the owner set", () => {
     const b = bundle(); const ws = workspace();
+    optIn(ws);
     fs.mkdirSync(path.join(ws, ".host"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".host", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { timeout: 600000 } } }));
-    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host", home: ws }))[".host/mcp.json#timeout"], "owner-edited");
+    assert.strictEqual(results(integ.installBundle({ ws, bundleDir: b.dir, host: "example-host" }))[".host/mcp.json#timeout"], "owner-edited");
   });
 
   it("picks the newest bundle not newer than the installed host", () => {
@@ -111,7 +141,7 @@ describe("bob-wake: listener delivery", () => {
       log: () => {}, now: () => t,
       wake: { delivery: "listener", listenerMode: "agent-bridge", listenerPrompt: "Start listening.", quietMs: 1000, confirmMs: 5000 },
       youAre: () => "", instructions: () => "", readAgentState: () => state,
-      focus: async () => {}, pressEnter: async () => ({ ok: true }), userIdleMs: async () => 1e9, notify: () => {},
+      focus: async () => {}, userIdleMs: async () => 1e9, notify: () => {},
     });
     return { bell, calls, advance: (ms: number) => (t += ms) };
   }

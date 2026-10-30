@@ -13,5 +13,8 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "test": "node scripts/run-tests.mjs"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
   }
 }

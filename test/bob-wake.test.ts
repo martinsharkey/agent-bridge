@@ -1,11 +1,13 @@
 // bob-api doorbell (extension/bob-wake.js): idle detection from the host's
-// own log, log selection by extension-host pid, and delivery into the current
-// chat with its fallbacks. Every dependency is injected, so no editor runs.
+// own log, log selection by extension-host pid, and delivery as a new task.
+// v0.6.6 (PR #68 review): the current-chat path and its OS Return press are
+// removed — the press could land on an approval button, and nothing the
+// bridge does may press approve or reject. Every dependency is injected, so
+// no editor runs.
 import { fileURLToPath } from "node:url";
-import { describe, it } from "node:test";
+import { describe, it, after } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 
@@ -13,9 +15,19 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const bw = require(path.join(root, "extension", "bob-wake.js"));
 
+// Scratch files under the repo's gitignored tmp/ (v0.6.6 brief).
+const made: string[] = [];
+function scratch(prefix: string): string {
+  const dir = path.join(root, "tmp", `${prefix}-${process.pid}-${Date.now()}-${made.length}-${Math.random().toString(36).slice(2, 8)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  made.push(dir);
+  return dir;
+}
+after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+
 const line = (ts: string, msg: string, module = "ChatManager") => JSON.stringify({ ts, level: "debug", module, msg });
 
-const WAKE = { delivery: "current-chat", fallback: "prefill", mode: "agent", focusCommand: "x.focus", logsDir: ".x/logs", pollMs: 10, quietMs: 1000, userIdleMs: 5000, confirmMs: 3000, focusSettleMs: 0 };
+const WAKE = { delivery: "new-task", fallback: "new-task", mode: "agent", focusCommand: "x.focus", logsDir: ".x/logs", pollMs: 10, quietMs: 1000, userIdleMs: 5000, confirmMs: 3000, focusSettleMs: 0 };
 
 function fakeMailbox(messages: any[]) {
   const acked = new Set<string>();
@@ -45,7 +57,6 @@ function harness(over: any = {}) {
     youAre: () => "You are bob.", instructions: () => "Act only as bob.",
     readAgentState: () => state,
     focus: async () => calls.push("focus"),
-    pressEnter: async () => { calls.push("enter"); return over.enter ?? { ok: true }; },
     userIdleMs: async () => over.userIdle ?? 60_000,
     notify: (s: string) => calls.push(`notify:${s}`),
   });
@@ -66,21 +77,20 @@ describe("bob-wake: host log", () => {
   });
 
   it("finds the newest log of this extension-host pid only", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bobwake-"));
+    const dir = scratch("bobwake");
     fs.mkdirSync(path.join(dir, "ws-a")); fs.mkdirSync(path.join(dir, "ws-b"));
     fs.writeFileSync(path.join(dir, "ws-a", "bob-ws-a-p42-1.log"), "a");
     fs.writeFileSync(path.join(dir, "ws-b", "bob-ws-b-p7-1.log"), "b");
     assert.strictEqual(bw.findHostLog(dir, 42), path.join(dir, "ws-a", "bob-ws-a-p42-1.log"));
     assert.strictEqual(bw.findHostLog(dir, 999), null);
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 
 describe("bob-wake: delivery", () => {
-  it("delivers into the current chat: fill, focus, Enter, and acks the message", async () => {
+  it("delivers as a new task, never touching the chat input or pressing a key", async () => {
     const h = harness();
     await h.bell.tick();
-    assert.deepStrictEqual(h.calls.filter((c) => !c.startsWith("log:")), ["set:false:Bridge message from claude (id m1).", "focus", "enter"]);
+    assert.deepStrictEqual(h.calls.filter((c) => !c.startsWith("log:")), ["task:agent:Bridge message from claude (id m1)."]);
     assert.ok(h.mb.acked.has("m1"));
   });
 
@@ -91,35 +101,14 @@ describe("bob-wake: delivery", () => {
     assert.strictEqual(h.mb.acked.size, 0);
   });
 
-  it("waits while the owner is using the keyboard or mouse", async () => {
-    const h = harness({ userIdle: 100 });
-    await h.bell.tick();
-    assert.ok(!h.calls.includes("enter"));
-    assert.strictEqual(h.mb.acked.has("m1"), false);
-  });
-
   it("waits for the quiet period after the last log line", async () => {
     const h = harness({ agent: { state: "idle", lastLineAt: 99_500 } });
     await h.bell.tick();
     assert.deepStrictEqual(h.calls, []);
   });
 
-  it("prefill fallback: no key press leaves the text in the current chat and tells the owner", async () => {
-    const h = harness({ enter: { ok: false, error: "not allowed" } });
-    await h.bell.tick();
-    assert.ok(h.calls.some((c) => c.startsWith("notify:")));
-    assert.ok(!h.calls.some((c) => c.startsWith("task:")));
-  });
-
-  it("new-task fallback: no key press clears the input and starts a task instead", async () => {
-    const h = harness({ enter: { ok: false, error: "not allowed" }, wake: { fallback: "new-task" } });
-    await h.bell.tick();
-    assert.ok(h.calls.includes("set:false:"));
-    assert.ok(h.calls.some((c) => c.startsWith("task:agent:Bridge message from claude")));
-  });
-
-  it("a delivery not picked up within confirmMs falls back once", async () => {
-    const h = harness({ wake: { fallback: "new-task" } });
+  it("a delivery not picked up within confirmMs is logged once", async () => {
+    const h = harness();
     await h.bell.tick();
     h.advance(4000);
     await h.bell.tick();
@@ -132,15 +121,14 @@ describe("bob-wake: delivery", () => {
   it("a broadcast is noted, never delivered", async () => {
     const h = harness({ messages: [{ id: "b1", from: "zoo", to: "*", body: "fyi" }] });
     await h.bell.tick();
-    assert.ok(!h.calls.includes("enter"));
+    assert.ok(!h.calls.some((c) => c.startsWith("task:")));
     assert.ok(h.mb.acked.has("b1"));
   });
 
-  it("new-task delivery mode starts a task without touching the input", async () => {
+  it("the chat input is never touched in any delivery mode", async () => {
     const h = harness({ wake: { delivery: "new-task" } });
     await h.bell.tick();
-    assert.ok(h.calls.some((c) => c.startsWith("task:")));
-    assert.ok(!h.calls.some((c) => c.startsWith("set:")));
+    assert.ok(!h.calls.some((c) => c.startsWith("set:")), "the chat input was touched");
   });
 });
 
@@ -190,17 +178,16 @@ describe("bob-wake: OS permission monitor", () => {
 describe("mailbox: seat wake status (#52)", () => {
   it("recordWake is shown by listAgents and audited only on change", async () => {
     const mb = await import("../server/src/mailbox.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "bobwake-ws-"));
+    const ws = scratch("bobwake-ws");
     (await import("../server/src/workspace.js")).writeInitMarker(ws, { hosts: [], via: "init" });
     mb.heartbeat(ws, "bob");
     assert.strictEqual(mb.listAgents(ws).find((a: any) => a.name === "bob")?.wake, undefined);
-    assert.strictEqual(mb.recordWake(ws, "bob", { level: "current-chat", status: "FAILED: Accessibility permission off" }), undefined);
+    assert.strictEqual(mb.recordWake(ws, "bob", { level: "new-task", status: "FAILED: Accessibility permission off" }), undefined);
     const seat = mb.listAgents(ws).find((a: any) => a.name === "bob");
     assert.strictEqual(seat?.wake?.status, "FAILED: Accessibility permission off");
-    mb.recordWake(ws, "bob", { level: "current-chat", status: "FAILED: Accessibility permission off" });
-    mb.recordWake(ws, "bob", { level: "current-chat", status: "confirmed" });
+    mb.recordWake(ws, "bob", { level: "new-task", status: "FAILED: Accessibility permission off" });
+    mb.recordWake(ws, "bob", { level: "new-task", status: "confirmed" });
     const audit = fs.readFileSync(mb.auditFile(ws), "utf8").split("\n").filter((l) => l.includes('"seat-wake"'));
     assert.strictEqual(audit.length, 2);
-    fs.rmSync(ws, { recursive: true, force: true });
   });
 });

@@ -26,6 +26,11 @@ copyFileSync("server/build/journal.js", "extension/journal.mjs");
 copyFileSync("server/build/chain.js", "extension/chain.mjs");
 copyFileSync("server/build/resume.js", "extension/resume.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
+// v0.6.6: the yaml dependency (owner's decision, 2026-10-30) ships with the
+// extension — extension/integrations.js and board-auto-open.js require it.
+rmSync("extension/node_modules/yaml", { recursive: true, force: true });
+cpSync("node_modules/yaml", "extension/node_modules/yaml", { recursive: true });
+copyFileSync("node_modules/yaml/package.json", "extension/node_modules/yaml/package.json");
 // Host integration bundles (modes, rules, skills) ship inside the extension.
 rmSync("extension/integrations", { recursive: true, force: true });
 cpSync("integrations", "extension/integrations", { recursive: true });

@@ -17,7 +17,7 @@ File: `.roo/mcp.json` at the workspace root (per-project).
 
 Variable substitution: `${workspaceFolder}` for the workspace path, `${env:HOME}` for home. `alwaysAllow` array per-server controls auto-approval.
 
-Current rfp-platform entry (example):
+Workspace entry (example, .roo/mcp.json):
 ```json
 {
   "mcpServers": {
@@ -126,7 +126,7 @@ const sock = findZooSocket();
 await sendStartNewTask(sock, text);
 ```
 
-**Authorization gate:** This script is not deployed. It requires GO from Martin before use.
+**Authorization gate:** This script is not deployed. It requires the workspace owner's GO before use.
 
 ---
 
@@ -149,7 +149,7 @@ Zoo signals task completion by calling `mcp__agent-bridge__send` (or `mcp__agent
 
 ## Live test
 
-With Zoo open and idle in rfp-platform:
+With Zoo open and idle in a bridge workspace:
 
 1. Find the socket: `ls /tmp/roo-code-*.sock`
 2. Send a test message:

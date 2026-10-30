@@ -1,8 +1,18 @@
 # Agent-Bridge IDE Integration Library
 
-This directory documents how each VS Code–based AI agent is onboarded onto agent-bridge, including the wake mechanism used to trigger the agent when it is idle.
+This directory holds the integration bundles that ship with the agent-bridge
+extension: per-vendor READMEs (how each agent is onboarded) and, for hosts
+with a bundle, the `install.json` manifest the extension installs into a
+workspace (modes, rules, skills, MCP timeout).
 
-**Documentation only.** Nothing here is active configuration. Active hooks, MCP entries, and settings files live in the agent's own config paths (see each integration README). No implementation should be deployed without an explicit GO from the workspace owner.
+**Opt-in per workspace (v0.6.6, the owner's decision of 2026-10-30).** A bundle
+installs into a workspace only when that workspace's `.workspace-profile.json`
+lists it (`bundles: ["ibm-bob"]`, or `workspace_tools: ["backlog.md"]` for the
+board bundle). A file, mode or config key the owner deletes stays deleted —
+never reinstalled — and `agent-bridge doctor` reports it as WARN. Nothing is
+read or written outside the workspace (one copy per workspace): hooks and
+settings always live in the workspace's own config files, never in global
+(`~/.…`) locations.
 
 ---
 

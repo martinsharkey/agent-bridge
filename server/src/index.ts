@@ -76,6 +76,7 @@ import { toolNote, readJournal } from "./journal.js";
 import { buildResume, readForResume } from "./resume.js";
 import * as fs from "node:fs";
 import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
+import { lookupIntegration } from "./lookup-integration.js";
 
 export * from "./mailbox.js";
 
@@ -512,12 +513,10 @@ server.registerTool(
       "onboarded onto agent-bridge: its MCP config path, hook config path, wake mechanism, " +
       "stop notification pattern, current state, and live test steps. " +
       "Use this to discover how to wake a peer agent or check what is and is not yet configured. " +
-      "vendor: 'zoo-code' | 'claude-code' | 'ibm-bob' | 'codex'. " +
+      "vendor: one of the slugs shipped in integrations/ (e.g. 'zoo-code', 'claude-code', 'ibm-bob', 'codex', 'backlog-md'). " +
       "version: optional major.minor (e.g. '3.83'); omit for the latest documented version.",
     inputSchema: {
-      vendor: z.enum(["zoo-code", "claude-code", "ibm-bob", "codex"]).describe(
-        "Agent vendor slug: 'zoo-code', 'claude-code', 'ibm-bob', or 'codex'"
-      ),
+      vendor: z.string().describe("Agent vendor slug, as shipped under integrations/ (e.g. 'zoo-code', 'claude-code', 'ibm-bob', 'codex')"),
       version: z.string().optional().describe(
         "major.minor version string (e.g. '3.83'). Omit for the latest documented version."
       ),
@@ -525,33 +524,10 @@ server.registerTool(
   },
   async ({ vendor, version }) => {
     try {
-      const integrationsRoot = path.join(os.homedir(), ".agent-bridge", "integrations", vendor);
-      // Resolve version: use the supplied one, or pick the latest folder present
-      let resolvedVersion = version;
-      if (!resolvedVersion) {
-        if (!existsSync(integrationsRoot)) {
-          return fail(new Error(`No integration found for vendor '${vendor}'. Available: zoo-code, claude-code, ibm-bob, codex`));
-        }
-        const { readdirSync } = await import("node:fs");
-        const dirs = readdirSync(integrationsRoot, { withFileTypes: true })
-          .filter(d => d.isDirectory())
-          .map(d => d.name)
-          .sort()
-          .reverse(); // highest version last alphabetically → first after reverse
-        if (!dirs.length) {
-          return fail(new Error(`No version folders found under integrations/${vendor}/`));
-        }
-        resolvedVersion = dirs[0];
-      }
-      const readmePath = path.join(integrationsRoot, resolvedVersion, "README.md");
-      if (!existsSync(readmePath)) {
-        return fail(new Error(
-          `Integration doc not found: integrations/${vendor}/${resolvedVersion}/README.md. ` +
-          `Check the integrations/ folder for available versions.`
-        ));
-      }
-      const content = readFileSync(readmePath, "utf8");
-      return ok({ vendor, version: resolvedVersion, content });
+      // v0.6.6 (one copy per workspace): the bundles that ship with the
+      // extension, never anything read from the home folder.
+      const shippedRoot = path.join(bridgeRoot(workspace), "integrations");
+      return ok(lookupIntegration(shippedRoot, vendor, version));
     } catch (e) {
       return fail(e);
     }
