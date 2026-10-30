@@ -65,7 +65,7 @@ Three layers, each with one owner:
 ## 6. Decisions needed from the owner
 
 - **D1, where `<root>` is.** Proposed: `~/Documents` on macOS and `%USERPROFILE%\Documents` on Windows, where the folders already are.
-- **D2, which existing folders go where.** Proposed: `innovox/`: agent-bridge, Innovox (website and brand), the briefcase. `workspaces/`: agenticsquadtemplate, rfp-platform, ukhsa-response, opstrading, agenticsquad. agenticsquadtemplate currently also holds Innovox product work (the skeleton and the briefcase plans). Should that work move to `innovox/briefcase/` first?
+- **D2, which existing folders go where.** Proposed: `innovox/`: agent-bridge, Innovox (website and brand), the briefcase. `workspaces/`: agenticsquadtemplate, rfp-platform, opstrading, agenticsquad, and each client project folder. agenticsquadtemplate currently also holds Innovox product work (the skeleton and the briefcase plans). Should that work move to `innovox/briefcase/` first?
 - **D3, Bob's registry commit (fc87184).** Keep it on main and correct the docs per §4, or revert it until B2 is approved?
 
 ## 7. Tests (when built)
