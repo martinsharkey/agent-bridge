@@ -424,7 +424,7 @@ async function activate(context) {
       } catch {}
     }
     /** Apply a recorded decision: press the button only while the prompt with
-     * that hash is still the one waiting; never press an owner-only command. */
+     * that hash is still the one waiting; never press a command on the policy's owner-only list. */
     async function applyDecision() {
       let dec;
       try { dec = JSON.parse(fs.readFileSync(decisionFile, "utf8")); } catch { return; }
@@ -446,7 +446,7 @@ async function activate(context) {
         return;
       }
       const pendingText = `${current.pendingApproval.kind}:${current.pendingApproval.detail}`;
-      if (mb.ownerOnly && mb.ownerOnly(pendingText)) {
+      if (mb.ownerOnly && mb.ownerOnly(pendingText, mb.ownerOnlyList(ws))) {
         log(`decision refused: owner-only command pending (${current.pendingApproval.detail.slice(0, 60)})`);
         notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT}'s pending approval is an owner-only command and was not pressed: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
         return;
@@ -677,7 +677,7 @@ async function activate(context) {
             const hash = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
             // v0.6.6: an owner-only command waiting is owner-level news in
             // itself — the bridge will never press it, whoever decides.
-            if (current.pendingApproval && mb.ownerOnly && mb.ownerOnly(`${current.pendingApproval.kind}:${current.pendingApproval.detail}`)) {
+            if (current.pendingApproval && mb.ownerOnly && mb.ownerOnly(`${current.pendingApproval.kind}:${current.pendingApproval.detail}`, mb.ownerOnlyList(ws))) {
               notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT} is waiting on an owner-only command the bridge will not press: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
             }
             const what = current.pendingApproval

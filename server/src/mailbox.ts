@@ -754,8 +754,8 @@ export function decideApproval(
   if (nowHash !== hash) {
     return { applied: false, result: `NOT APPLIED: the prompt waiting now is not the one this decision was for (request ${requestId}); nothing was pressed.`, requestId };
   }
-  // Owner-only commands are never pressed, whoever asks (fixed list, brief §2).
-  if (ownerOnly(pending)) {
+  // Commands on the policy's owner-only list are never pressed, whoever asks.
+  if (ownerOnly(pending, pol?.approvals?.ownerOnly)) {
     appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, approvalHash: hash, reason: "owner-only command" });
     return { applied: false, result: `REFUSED: owner-only: ${pending}`, requestId };
   }
@@ -778,21 +778,27 @@ function pendingText(ws: string, seat: string, requestId: string): string | null
 }
 
 /**
- * v0.6.6 brief §2: commands only the owner may run, so never pressed by the
- * bridge. A fixed list (the owner's approval is recorded in the brief):
- * git push/merge/tag/rebase/reset by first word, and --no-verify anywhere.
- * An equality/prefix check on the exact pending text — no classification.
+ * v0.6.6: is the pending prompt on the owner's never-press list? The list is
+ * policy.json `approvals.ownerOnly`, written by the owner; empty by default,
+ * because the owner delegated approval to the lead (2026-10-30: "I do not want
+ * to constrain Claude from working on my behalf so the rules need to allow
+ * this"). §3 justification for the text check: it is a prefix test of the
+ * exact recorded prompt against strings the owner wrote, not classification;
+ * no library parses a shell command's leading words for us more simply.
  */
-export function ownerOnly(commandText: string): boolean {
+export function ownerOnly(commandText: string, list: readonly string[] = []): boolean {
+  if (!list.length) return false;
   // The recorded prompt is "kind:detail"; the command is the detail after the
   // first colon (a kind never contains one).
   const colon = commandText.indexOf(":");
-  const cmd = colon >= 0 ? commandText.slice(colon + 1) : commandText;
-  const words = cmd.trim().split(/\s+/);
-  const first = words[0]?.toLowerCase() ?? "";
-  const second = words[1]?.toLowerCase() ?? "";
-  if (first === "git" && ["push", "merge", "tag", "rebase", "reset"].includes(second)) return true;
-  return cmd.includes("--no-verify") || cmd.trim().startsWith("--force");
+  const cmd = (colon >= 0 ? commandText.slice(colon + 1) : commandText).trim();
+  return list.some((entry) => entry.startsWith("-") ? cmd.includes(entry) : cmd === entry || cmd.startsWith(`${entry} `));
+}
+
+/** The owner-only list from a workspace's policy (empty when none). */
+export function ownerOnlyList(ws: string): string[] {
+  const policy = loadPolicy(ws);
+  return policy.error ? [] : policy.policy?.approvals?.ownerOnly ?? [];
 }
 
 /** v0.6.6 lease defaults; policy.json `lease` overrides either number. */

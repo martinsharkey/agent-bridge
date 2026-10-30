@@ -458,7 +458,7 @@ server.registerTool(
       "Approve or reject a worker's pending approval prompt (the zoo-approval alert carries its approvalHash). " +
       "Only the request's issuer or the policy lead seat may decide; anything else is refused and audited. " +
       "The decision is applied by the doorbell only when the waiting prompt still matches the hash; a changed or gone prompt gives NOT APPLIED. " +
-      "Owner-only commands (git push/merge/tag/rebase/reset, --no-verify, --force) are never pressed; the owner is notified instead.",
+      "Commands on the policy's approvals.ownerOnly list (empty by default) are never pressed; the owner is notified instead.",
     inputSchema: {
       requestId: z.string().describe("The request message id whose approval is waiting"),
       decision: z.enum(["approve", "reject"]).describe("approve presses the primary (yes) button; reject presses the secondary (no) button"),

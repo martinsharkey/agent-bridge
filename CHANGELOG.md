@@ -8,10 +8,10 @@ The lead approves a worker's waiting prompt through the bridge, and stuck reques
 - The `zoo-approval` alert now carries `approvalHash`: the sha256 of the exact pending prompt (the kind plus the full detail), with the decide command line spelled out in the alert.
 - New `decide` MCP tool and `agent-bridge decide <requestId> approve|reject <hash> [reason]` CLI: only the request's issuer or the policy `lead` seat (or the human seat at the CLI) may decide; anything else is refused and audited (`approval-decide-refused`). An applied decision is audited (`approval-decided`) and journaled as a `decision` entry, and the worker is told who decided and why.
 - The doorbell applies a decision only while the prompt with that hash is still the one waiting — an equality check on the hash, no text matching, no command classification. A changed or gone prompt gives `NOT APPLIED` and nothing is pressed.
-- Owner-only commands are never pressed: a pending command starting with `git push`, `git merge`, `git tag`, `git rebase`, `git reset` or `--force`, or containing `--no-verify`, gives `REFUSED: owner-only` at decide time and raises an owner notification while it waits. Fixed list, per the owner's brief.
+- Owner-only list: commands in policy.json `approvals.ownerOnly` (command prefixes, or flags such as `--no-verify` matched anywhere) are never pressed; they give `REFUSED: owner-only` at decide time and raise an owner notification while they wait. **Empty by default**: the owner delegated approval to the lead, verbatim on 2026-10-30: "So long as Bob or the master is following the oven adlc and the rules in the workspace and they are building to the agreed backlog then I approve delegated control" and "I do not want to constrain Claude from working on my behalf so the rules need to allow this".
 - Lease: a request busy with no new step for N minutes, or waiting on an approval for M minutes, sends the requester one `possibly stuck` message; the next only after progress resumes. Defaults N=30, M=10, configurable in policy.json as `lease.stepMinutes` / `lease.approvalMinutes` (validated; both positive minutes).
 
-Tests: 231/231 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
+Tests: 232/232 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
 
 ## 0.6.5 (2026-10-29)
 

@@ -56,6 +56,13 @@ export interface Policy {
    * requester one "possibly stuck" message. Defaults 30 and 10.
    */
   lease?: { stepMinutes?: number; approvalMinutes?: number };
+  /**
+   * v0.6.6: commands the bridge never presses approve on, whoever decides.
+   * Each entry is a command prefix (or a flag such as "--no-verify", matched
+   * anywhere). Empty by default: the owner delegated approval to the lead
+   * (2026-10-30, "I do not want to constrain Claude from working on my behalf").
+   */
+  approvals?: { ownerOnly?: string[] };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
   /**
@@ -82,7 +89,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "hosts", "initHosts"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -182,6 +189,15 @@ export function validatePolicy(raw: unknown): Policy {
     const approval = minutes("approvalMinutes");
     if (approval !== undefined) lease.approvalMinutes = approval;
     out.lease = lease;
+  }
+  if (p.approvals !== undefined) {
+    if (typeof p.approvals !== "object" || p.approvals === null || Array.isArray(p.approvals)) throw new Error("approvals must be an object with ownerOnly");
+    const a = p.approvals as Record<string, unknown>;
+    for (const key of Object.keys(a)) if (key !== "ownerOnly") throw new Error(`approvals.${key} is not a known policy key (expected ownerOnly)`);
+    if (a.ownerOnly !== undefined && (!Array.isArray(a.ownerOnly) || a.ownerOnly.some((c) => typeof c !== "string" || c.trim() === ""))) {
+      throw new Error("approvals.ownerOnly must be an array of non-empty command prefixes");
+    }
+    out.approvals = a.ownerOnly === undefined ? {} : { ownerOnly: a.ownerOnly as string[] };
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {
