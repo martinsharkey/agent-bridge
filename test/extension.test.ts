@@ -457,7 +457,11 @@ describe("agent-bridge extension (fake Zoo)", () => {
     } finally { ext2.deactivate(); }
   });
 
-  it("replies with the fallback text when Zoo's finished result cannot be read", { timeout: 20000 }, async () => {
+  it("v0.7.0 (#31): a finished-but-unreadable result auto-resumes instead of a fallback reply", { timeout: 20000 }, async () => {
+    // The v0.7.0 stage-1 spec supersedes the v0.6.x fallback-reply contract:
+    // a task whose result cannot be read is treated as unfinished and
+    // restarted once from the journal summary, with a RESUMED note. (The
+    // readable-result case still replies; see the test above.)
     const s1 = await start();
     const req = s1.mb.sendMessage(s1.ws, "claude", "zoo", "unreadable result");
     await until(() => s1.zoo.tasks.length === 1);
@@ -473,13 +477,16 @@ describe("agent-bridge extension (fake Zoo)", () => {
     await ext2.activate({ subscriptions: subs });
     const mb2 = await import(pathToFileURL(mailboxPath).href);
     try {
-      await until(() => mb2.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id));
-      await sleep(300);
-      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id);
-      assert.strictEqual(replies.length, 1, `expected exactly 1 reply, got ${replies.length}`);
-      // Part R: the fallback text uses the product's own name, never a hard-coded one.
-      assert.strictEqual(replies[0].body, "Zoo Code finished task task-1 while the bridge was restarting; result is in the Zoo Code panel.");
-      assert.ok(!fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "inflight file removed after reply");
+      // The unfinished request restarts once from the journal summary.
+      await until(() => s1.zoo.tasks.length === 2, 12000);
+      assert.match(s1.zoo.tasks[1], /You were interrupted; continue from here\./, "the new task begins with the interruption note");
+      await sleep(2500);
+      assert.strictEqual(s1.zoo.tasks.length, 2, "restarted exactly once");
+      const resumed = mb2.transcript(s1.ws, 50).filter((m: any) => m.subject === "resumed");
+      assert.strictEqual(resumed.length, 1, `one RESUMED note (got ${resumed.length})`);
+      assert.match(resumed[0].body, new RegExp(`RESUMED ${req.id}`), "the note names the message id");
+      assert.ok(!mb2.transcript(s1.ws, 50).some((m: any) => m.replyTo === req.id && /finished task task-1 while the bridge was restarting/.test(m.body)), "no fallback reply: the request continues instead");
+      assert.ok(fs.existsSync(path.join(s1.ws, ".agent-bridge", "inflight-zoo.json")), "the resumed task is tracked in-flight");
     } finally { ext2.deactivate(); }
   });
 

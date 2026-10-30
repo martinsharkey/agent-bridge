@@ -135,7 +135,10 @@ describe("init --hosts (part R)", () => {
     assert.match(out, /\.claude\/settings\.json\s+SessionStart hook \(Claude Code\)/);
     const outBob = execFileSync(process.execPath, [cli, "init", tmp("ab-init-out2-"), "--hosts", "ibm-bob"], { encoding: "utf8" });
     assert.match(outBob, /IBM Bob -> agent-bridge \(agent "bob"\)/, "output seats come from the registry");
-    assert.doesNotMatch(outBob, /SessionStart hook/, "no hook written for a host without one");
+    // v0.7.0 Task 3 (#31): Bob gained a hooksPath (.bob/settings.json), so
+    // init arms its hooks too. A host genuinely without a hooksPath still
+    // gets none (the CLI filters on hooksPath, not on the host id).
+    assert.match(outBob, /SessionStart hook \(IBM Bob\)/, "Bob's hooks are written (v0.7.0 registry hooksPath)");
   });
 
   it("init picks up a policy-only host (testfork) with --hosts testfork", () => {

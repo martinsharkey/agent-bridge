@@ -29,6 +29,49 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 
+// #63: the updater may run inside a VS Code extension host, where the process
+// env carries ELECTRON_RUN_AS_NODE and VSCODE_* variables that change how child
+// node processes behave (npm test failed under the host but passed from a plain
+// shell, opstrading/Windows 2026-10-26). Staged build/test steps run with these
+// stripped, on the system node (never the host's bundled electron).
+function cleanEnv(env = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (k === "ELECTRON_RUN_AS_NODE" || k.startsWith("VSCODE_")) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * #63: the name of the failing test from a node:test failure output, or null.
+ * Matches TAP lines ("not ok 3 - <name>") and the spec reporter's failing line.
+ *
+ * Hand-rolled parsing, justified per the owner rules §3: what was checked —
+ * node:test's own structured reporters. `--test-reporter=tap` still emits TAP
+ * the caller would have to re-parse (corpora/vendor/nodejs test-reporter docs),
+ * and the node:test programmatic API (`node:test` run()) cannot be attached to
+ * the updater's own staged `npm test` child without replacing scripts/
+ * run-tests.mjs as the entry point. Why it falls short: no installed reporter
+ * library gives the failing test's NAME as a value from raw output. The
+ * extension of the vendor's own code tried: none to extend — this reads the
+ * runner's own output format (a stable TAP line), the same surface the
+ * workspace's other tests pin (test/run-tests-timeout.test.ts).
+ */
+function failingTestName(output) {
+  const m = /not ok \d+ - (.+)/.exec(String(output));
+  return m ? m[1].trim() : null;
+}
+
+/** The node that runs staged build/tests: the system node from PATH, not the extension host's. */
+function systemNode() {
+  // When the updater itself was started by a plain node (CLI/tests), that node
+  // is the system one. Inside the extension host, process.execPath is electron:
+  // use "node" from PATH instead.
+  if (!process.versions.electron) return process.execPath;
+  return "node";
+}
+
 /** Parse "v1.2.3" or "1.2.3" into [1,2,3]; null if not a plain semver. */
 function parseVersion(v) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(v).trim());
@@ -77,26 +120,58 @@ function installedVersion(home) {
 /**
  * Cross-window lock so only one VS Code window updates a machine at a time.
  * Returns a release function, or null if another live process holds it.
+ *
+ * v0.6.5 (item 11, #54 leftover): the lock file records pid, acquiredAt and the
+ * holder's phase. A lock whose holder pid is gone, or whose holder has been
+ * waiting longer than the defer limit (deferLimit × pollMs — a window stuck in
+ * wait-idle, as seen holding the lock for 3.5 h on 2026-10-26), is stale and is
+ * taken over by the next checker, with the takeover logged and recorded.
+ * Legacy plain-pid lock files are still honoured.
  */
-function acquireLock(lockFile) {
+function acquireLock(lockFile, { staleAfterMs, phase = "check", onTakeover } = {}) {
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const readHolder = () => {
+    try {
+      const raw = fs.readFileSync(lockFile, "utf8").trim();
+      if (!raw) return null;
+      try {
+        const rec = JSON.parse(raw);
+        if (rec && typeof rec.pid === "number") {
+          return { pid: rec.pid, acquiredAt: typeof rec.acquiredAt === "string" ? Date.parse(rec.acquiredAt) : NaN, phase: rec.phase || "unknown", raw: rec };
+        }
+      } catch { /* plain-pid legacy file */ }
+      const pid = Number(raw);
+      return Number.isFinite(pid) ? { pid, acquiredAt: NaN, phase: "unknown", raw: pid } : null;
+    } catch { return null; }
+  };
   try {
-    const held = Number(fs.readFileSync(lockFile, "utf8"));
-    if (held && held !== process.pid && alive(held)) return null;
+    const held = readHolder();
+    if (held && held.pid !== process.pid && alive(held.pid)) {
+      const waitedMs = Number.isFinite(held.acquiredAt) ? Date.now() - held.acquiredAt : NaN;
+      const stale = Number.isFinite(staleAfterMs) && Number.isFinite(waitedMs) && waitedMs > staleAfterMs;
+      if (!stale) return null;
+      onTakeover?.({ ...held, waitedMs });
+    }
   } catch {}
-  fs.writeFileSync(lockFile, String(process.pid));
-  return () => { try { if (Number(fs.readFileSync(lockFile, "utf8")) === process.pid) fs.unlinkSync(lockFile); } catch {} };
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), phase }));
+  return () => {
+    try {
+      const held = readHolder();
+      if (held && held.pid === process.pid) fs.unlinkSync(lockFile);
+    } catch {}
+  };
 }
 
 /** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
-const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating"]);
+const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed"]);
 
 const STATUS_REASON = {
   "staging-failed": "the staged build or its tests failed",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
   "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
-  "another-window-updating": "another window is updating",
+  "another-window-updating": "another window is updating (a normal state, not a failure)",
+  "swapped-not-installed": "the new release is swapped in, but the editor has not loaded its extension yet; the install is retried on every check",
 };
 
 /** Default backoff after a failed or deferred check: 1, 2, 5, 15 minutes, then the normal interval. */
@@ -127,6 +202,16 @@ class Updater {
    */
   constructor(o) {
     Object.assign(this, o);
+   // #54: the v0.6.2 liveness rule — busy seats by name, not just "stack non-empty".
+   this.busySeats = o.busySeats ?? (() => (this.isIdle() ? [] : ["(a doorbell task is open)"]));
+   // #44: what the editor reports as loaded, and the CLI fallback installer.
+   this.loadedVersion = o.loadedVersion ?? (() => installedVersion(this.home));
+   this.installVsixFallback = o.installVsixFallback ?? null;
+   this.repairCommand = o.repairCommand ?? null;
+   // #63: injectable run stand-in for tests.
+   this.runOverride = o.runOverride ?? null;
+   // Item 11: a lock older than the full idle-wait window (deferLimit × pollMs) is stale.
+   this.staleLockAfterMs = o.staleLockAfterMs ?? (o.deferLimit ?? 3600) * (o.pollMs ?? 1000);
     this.staging = `${o.home}-staging`;
     this.previous = `${o.home}-previous`;
     this.lockFile = path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
@@ -203,10 +288,20 @@ class Updater {
       this.writeState({ result: "OK", status: r.status, version: r.to, reason: "" });
       return;
     }
+    if (r.status === "waiting-idle") {
+      // Transient, written by waitIdle itself while it polls; not a failure.
+      return;
+    }
     if (RETRY_STATUS.has(r.status)) {
       this.failCount++;
       const version = r.latest ?? r.current ?? "unknown";
       const reason = r.error ?? STATUS_REASON[r.status] ?? r.status;
+      // Item 11: "another-window-updating" is a normal state — recorded for the
+      // doctor, never broadcast as UPDATE FAILED.
+      if (r.status === "another-window-updating") {
+        this.writeState({ result: "INFO", status: r.status, version, reason });
+        return;
+      }
       const kind = r.status === "deferred-busy" ? "deferred" : "failed";
       const key = `${kind}:${r.status}:${version}`;
       if (!this.alerted.has(key)) {
@@ -229,10 +324,49 @@ class Updater {
   async _check({ force = false } = {}) {
     if (this.busy) return { status: "busy" };
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
-    const release = acquireLock(this.lockFile);
+    // Item 11: the lock records pid/acquiredAt/phase; a stale one is taken over.
+    const release = acquireLock(this.lockFile, {
+      staleAfterMs: this.staleLockAfterMs,
+      phase: "check",
+      onTakeover: (held) => {
+        const why = Number.isFinite(held.waitedMs)
+          ? `held ${Math.round(held.waitedMs / 1000)}s (past the ${Math.round(this.staleLockAfterMs / 1000)}s defer limit) by live pid ${held.pid} in phase ${held.phase}`
+          : `holder pid ${held.pid} is gone`;
+        this.log(`stale update lock taken over: ${this.lockFile} ${why}`);
+        try {
+          fs.appendFileSync(this.takeoverLogFile(), `${new Date().toISOString()} pid ${process.pid} took over from pid ${held.pid}: ${why}\n`);
+        } catch {}
+      },
+    });
     if (!release) return { status: "another-window-updating" };
     this.busy = true;
     try {
+      // #44: a previous swap whose VSIX never installed is retried here, before
+      // anything else — the clone is already at the new version, so "up-to-date"
+      // would otherwise hide a half-applied update forever.
+      // Only when the editor loads an OLDER version than the install: a newer
+      // loaded version (e.g. a dev VSIX) is not a half-applied update.
+      const loaded = this.loadedVersion();
+      const installed = installedVersion(this.home);
+      let older = false;
+      try { older = compareVersions(loaded, installed) < 0; } catch { older = loaded !== installed; }
+      if (older) {
+        this.log(`extension loaded ${loaded} but the install is ${installed}; retrying the VSIX install`);
+        const r = await this.ensureVsixInstalled(`v${installed}`, installed);
+        if (r) return r;
+        // The install caught up: announce, broadcast and reload as after a swap.
+        this.announce(`v${installed}`, loaded);
+        try { this.broadcast?.(`UPDATE APPLIED v${installed}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        if (!this.confirmReload) {
+          this._waitingVersion = `v${installed}`;
+          if (!(await this.waitIdle())) {
+            this.log(`v${installed} installed, but a seat is still busy; window not reloaded yet (reloads on a later check)`);
+            return { status: "updated", from: loaded, to: installed, reload: "deferred-busy" };
+          }
+        }
+        await (this.confirmReload ? this.promptReload(`v${installed}`) : this.reload(`v${installed}`));
+        return { status: "updated", from: loaded, to: installed };
+      }
       // A half-built staging folder left from a deferred or failed run is removed
       // (or renamed aside when locked) before anything else; older renamed-aside
       // copies are swept here too, and never fail the check.
@@ -294,16 +428,57 @@ class Updater {
     }
   }
 
-  /** Wait until isIdle(), polling every pollMs; false after `limit` iterations. */
+  /**
+   * Wait until no seat is busy, polling every pollMs; false after `limit` iterations.
+   * #54 (v0.6.2 liveness rule): "busy" comes from busySeats() — a seat whose
+   * current task has shown no event since activation and is restored-idle by
+   * the host's history is NOT busy, even though its stack is non-empty. While
+   * waiting, the state file records `waiting-idle` with the busy seats' names
+   * (shown by doctor and the status command).
+   */
   waitIdle(limit = this.deferLimit) {
     return new Promise((resolve) => {
       const step = () => {
-        if (this.isIdle()) return resolve(true);
+        const busy = this.busySeats();
+        if (busy.length === 0) return resolve(true);
         if (limit-- <= 0) return resolve(false);
+        this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for busy seat(s): ${busy.join(", ")}` });
         this.sleep(this.pollMs).then(step);
       };
       step();
     });
+  }
+
+  /** #44: install the VSIX by the command API, falling back to the editor CLI; retry until the loaded version matches. */
+  /** #44: install the VSIX by the command API, falling back to the editor CLI; retry until the loaded version matches. */
+  async ensureVsixInstalled(tag, version) {
+    const vsix = path.join(this.home, "extension", "agent-bridge.vsix");
+    const attempts = [];
+    try {
+      await this.installVsix(vsix);
+      attempts.push("command-api");
+    } catch (e) {
+      this.log(`VSIX install via the command API failed: ${e.message}`);
+      attempts.push(`command-api failed: ${e.message}`);
+      if (this.installVsixFallback) {
+        try {
+          await this.installVsixFallback(vsix);
+          attempts.push("editor-cli");
+        } catch (e2) {
+          attempts.push(`editor-cli failed: ${e2.message}`);
+        }
+      }
+    }
+    // Retry until the editor reports the new version loaded.
+    if (this.loadedVersion() === version) return null; // installed and loaded
+    const reason = `swapped to ${version} but the editor still loads ${this.loadedVersion()} (${attempts.join("; ")})`;
+    this.log(reason);
+    return { status: "swapped-not-installed", current: version, latest: tag, error: reason };
+  }
+
+  /** Item 11: where stale-lock takeovers are recorded, next to the state file. */
+  takeoverLogFile() {
+    return path.join(path.dirname(this.stateFile), `${path.basename(this.stateFile, ".json")}-takeovers.log`);
   }
 
   async apply(tag, current) {
@@ -341,16 +516,29 @@ class Updater {
       this.cleanDir(this.staging);
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
+    // #63: staged build/tests run with a clean env (no ELECTRON_RUN_AS_NODE or
+    // VSCODE_*, which make tests fail only under the extension host) and on the
+    // system node. A failing run's output is saved next to the state file and
+    // the failing test is named in the broadcast and the state record.
     try {
-      for (const [cmd, args] of this.build) await run(cmd, args, { cwd: this.staging });
+      for (const [cmd, args] of this.build) {
+        const realCmd = cmd === "node" ? systemNode() : cmd;
+        if (this.runOverride) await this.runOverride(realCmd, args, { cwd: this.staging, env: cleanEnv() });
+        else await run(realCmd, args, { cwd: this.staging, env: cleanEnv() });
+      }
     } catch (e) {
       this.cleanDir(this.staging);
-      this.log(`${tag} failed build/tests in staging; staying on ${current}`);
-      return { status: "staging-failed", current, latest: tag, error: e.message };
+      const failing = failingTestName(e.message);
+      const outFile = path.join(path.dirname(this.stateFile), `staging-run-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, e.message ?? ""); } catch {}
+      this.log(`${tag} failed build/tests in staging; staying on ${current}${failing ? ` (failing test: ${failing})` : ""}; output saved to ${outFile}`);
+      const reason = failing ? `staged tests failed: ${failing} (full output: ${outFile})` : `staged build/tests failed (full output: ${outFile})`;
+      return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile };
     }
-    // Never swap mid-task: wait until every doorbell host is idle.
+    // Never swap mid-task: wait until no seat is busy under the v0.6.2 liveness rule.
+    this._waitingVersion = tag;
     if (!(await this.waitIdle())) {
-      this.log(`deferring ${tag}: a doorbell task is still open`);
+      this.log(`deferring ${tag}: a seat is still busy`);
       return { status: "deferred-busy", current, latest: tag };
     }
     // Keep local untracked state (e.g. vrag data) by carrying over gitignored data dirs.
@@ -362,13 +550,20 @@ class Updater {
     fs.renameSync(this.home, this.previous);
     fs.renameSync(this.staging, this.home);
     this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
+    // #44: post-swap repair, not plain init — session-start runs the v0.6.2
+    // self-heal (recorded hosts only, bridge-owned entries only), so an update
+    // can never add MCP configs the owner never chose. Runs on the system node
+    // with a clean env, never the extension host's electron.
     for (const ws of this.workspaces?.() ?? []) {
       try {
-        await run(process.execPath, [path.join(this.home, "cli", "agent-bridge.mjs"), "init", ws], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
-        this.log(`re-initialised ${ws}`);
-      } catch (e) { this.log(`re-init of ${ws} failed: ${e.message}`); }
+        if (this.repairCommand) await this.repairCommand(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws]);
+        else await run(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws], { env: cleanEnv() });
+        this.log(`repaired ${ws} (self-heal)`);
+      } catch (e) { this.log(`post-swap repair of ${ws} failed: ${e.message}`); }
     }
-    await this.installVsix(path.join(this.home, "extension", "agent-bridge.vsix"));
+    // #44: install with the CLI fallback, retry until the loaded version matches.
+    const notInstalled = await this.ensureVsixInstalled(tag, staged);
+    if (notInstalled) return notInstalled;
     this.announce(tag, current);
     // #31 interim: broadcast, then reload without a prompt when idle; wait for an
     // open task to end first. The prompt stays behind confirmReload.
@@ -387,7 +582,7 @@ class Updater {
 
   async rollback() {
     if (!fs.existsSync(this.previous)) return { status: "nothing-to-roll-back" };
-    const release = acquireLock(this.lockFile);
+    const release = acquireLock(this.lockFile, { staleAfterMs: this.staleLockAfterMs, phase: "rollback" });
     if (!release) return { status: "another-window-updating" };
     try {
       const from = installedVersion(this.home);
@@ -411,6 +606,9 @@ module.exports = {
   latestReleaseTag,
   installedVersion,
   acquireLock,
+  cleanEnv,
+  systemNode,
+  failingTestName,
   RETRY_STATUS,
   defaultHome: () => path.join(os.homedir(), ".agent-bridge"),
 };

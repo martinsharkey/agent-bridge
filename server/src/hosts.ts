@@ -15,6 +15,9 @@
  *   - "claude-code-hooks": woken through its hooks (SessionStart/Stop);
  *   - "mcp-only": an MCP client that can run the stdio server; it can send
  *     and receive, but nothing can wake it from outside.
+ *   - "bob-api": an editor extension exporting setChatContent/startTask
+ *     (IBM Bob IDE); the doorbell wakes it through extension/bob-wake.js using
+ *     the entry's `wake` settings.
  * and how its MCP config is written (`mcpConfig`: path, format, variable
  * syntax, alwaysAllow key). Formats are grounded in vendored vendor docs
  * (see each entry's `source`).
@@ -39,6 +42,13 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "cancel",
   "list_agents",
   "transcript",
+  // v0.7.0 stage 1 (issue #31): the journal tools. A tool joins this list
+  // when it is REGISTERED (the end-to-end test deep-equals the server's tool
+  // list against this one): note in Task 2, resume in Task 5, recall in
+  // stage 2 (its runtime needs the owner's approval first).
+  "note",
+  "resume",
+  "lookup_integration",
 ];
 
 /** The tool list as a mutable array (callers must not mutate the shared one). */
@@ -46,7 +56,7 @@ export function toolsList(): string[] {
   return [...BRIDGE_TOOLS];
 }
 
-export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only";
+export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only" | "bob-api";
 
 export interface McpConfigSpec {
   /** Workspace-relative config path, e.g. ".roo/mcp.json". */
@@ -67,8 +77,35 @@ export interface HostEntry {
   match: { extensionIds?: string[]; clientNames?: string[] };
   defaultSeat: string;
   api: HostApi;
+  /** bob-api hosts: how the doorbell delivers a message (see extension/bob-wake.js). */
+  wake?: {
+    delivery: "current-chat" | "new-task" | "listener";
+    fallback: "prefill" | "new-task";
+    mode: string;
+    focusCommand: string;
+    logsDir: string;
+    pollMs: number;
+    quietMs: number;
+    userIdleMs: number;
+    confirmMs: number;
+    focusSettleMs: number;
+    /** How often the OS permission for the key press is re-checked. */
+    permissionCheckMs: number;
+    /** Where the owner grants it (macOS: the Accessibility settings pane URL). */
+    permissionPane: string;
+    /** listener delivery: the mode and opening prompt that start the agent's own listen loop. */
+    listenerMode?: string;
+    listenerPrompt?: string;
+    /** How often the host's integration bundle is re-checked and repaired. */
+    integrationCheckMs?: number;
+  };
   /** Settings file holding the host's hooks (claude-code-hooks api), workspace-relative. */
   hooksPath?: string;
+  /**
+   * Folders this host installs user extensions into, `~`-relative (expanded
+   * with os.homedir()); doctor's VSIX lookup searches every one (#43).
+   */
+  extensionsDirs?: string[];
   mcpConfig: McpConfigSpec;
   /** Where the entry's facts came from (vendored docs / observation). */
   source?: string;

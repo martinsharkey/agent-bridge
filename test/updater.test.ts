@@ -236,6 +236,56 @@ describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
     assert.ok(!events.some((e) => e.startsWith("prompt")), "no prompt when idle");
   });
 
+  // G (v0.6.2, opstrading/Windows 2026-10-26): a handle inside VS Code's own
+  // process tree survives a window reload, so rmSync fails with EPERM on EVERY
+  // call inside VS Code, while renameSync still succeeds and a plain Node
+  // outside VS Code can delete the folder. The updater must complete the
+  // update via rename-aside anyway, and later checks must keep logging the
+  // undeletable aside folders without ever failing or blocking.
+  it("rmSync EPERM on every call (VS Code holds the handle): the update completes via rename-aside, and later checks only log, never fail", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    // A staging folder from the previous run, held by a handle inside VS Code's
+    // own process tree that survived the window reload (opstrading, Windows).
+    fs.mkdirSync(f.home + "-staging", { recursive: true });
+    fs.writeFileSync(path.join(f.home + "-staging", "locked-by-vscode.txt"), "x");
+    const eperm = Object.assign(new Error("EPERM: operation not permitted, unlink"), { code: "EPERM" });
+    let rmCalls = 0;
+    const rm = (dir: string, opts: object) => {
+      rmCalls++; // EVERY rmSync call throws, as inside VS Code on Windows.
+      throw eperm;
+    };
+    const logs: string[] = [];
+    const events: string[] = [];
+    const u = new Updater({
+      home: f.home,
+      build: ok,
+      log: (m: string) => logs.push(m),
+      isIdle: () => true,
+      rm,
+      installVsix: async (v: string) => { events.push(`install ${fs.readFileSync(v, "utf8")}`); },
+      promptReload: async (v: string) => { events.push(`prompt ${v}`); },
+      reload: async (v: string) => { events.push(`reload ${v}`); },
+      announce: () => {},
+      broadcast: () => {},
+    } as any);
+    const r1 = await u.check();
+    assert.strictEqual(r1.status, "updated", JSON.stringify(r1));
+    assert.ok(rmCalls > 0, "the injected rmSync threw EPERM on every call");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0", "the swap happened anyway (rename still works)");
+    // rename-aside was used for what rmSync could not delete: aside folders exist.
+    let asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
+    assert.ok(asides.length >= 1, `expected renamed-aside folder(s), got ${asides.join(", ")}`);
+    // The update reported itself and the window reloaded (idle) despite EPERM.
+    assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
+    // Later checks keep logging the undeletable aside folders, never failing.
+    const r2 = await u.check();
+    assert.notStrictEqual(r2.status, "error", JSON.stringify(r2));
+    asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
+    assert.ok(asides.length >= 1, "the aside folders are still there (rmSync always EPERM)");
+    assert.ok(logs.some((m) => /renamed aside/.test(m)), "each attempt logs the rename-aside");
+  });
+
   it("retries follow the injected backoff, then the normal interval", async () => {
     const f = fixture();
     const backoffMs = [10, 20, 40];

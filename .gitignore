@@ -11,3 +11,4 @@ extension/hosts.mjs
 extension/workspace.mjs
 extension/registry.json
 tmp/
+extension/integrations/

@@ -43,6 +43,34 @@ let updaterRef; // the self-updater, stopped by deactivate()
 let out;
 /** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
 const doorbellDisposers = [];
+// #55: owner-level events already raised as editor notifications this life.
+// Keyed by event kind + identity so each event notifies once, never per tick.
+const ownerNotified = new Set();
+/** #55: which owner-level event (if any) an updater broadcast represents.
+ * "another-window-updating" is a normal state (item 11), never an alert. */
+function classifyUpdateBroadcast(text) {
+  if (/\bUPDATE FAILED\b/.test(text)) return "update-failed";
+  if (/\bDEFERRED\b/.test(text) && !/another window/i.test(text)) return "update-deferred";
+  if (/\bwaiting-idle\b/i.test(text)) return "update-waiting";
+  return null;
+}
+
+/** #55: one editor notification per owner-level event, with one action each.
+ * Grounded in corpora/vendor/vscode/vscode-api.d.ts.md:11288-11306
+ * (showInformationMessage(message, ...items) -> Thenable<item|undefined> on
+ * dismissal) and the showWarningMessage overloads at :11311+. */
+function notifyOwner(kind, text, action, command) {
+  const key = `${kind}:${text}`;
+  if (ownerNotified.has(key)) return;
+  ownerNotified.add(key);
+  try {
+    const warn = kind === "update-failed" || kind === "update-deferred" || kind === "update-waiting" || kind === "seat-stale";
+    const show = warn ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+    Promise.resolve(show(text, action)).then((pick) => {
+      if (pick === action && command) { try { vscode.commands.executeCommand(command); } catch {} }
+    }).catch(() => {});
+  } catch {}
+}
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
@@ -98,9 +126,164 @@ async function activate(context) {
     return;
   }
   if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
+
+  // --- C (#32): self-heal on activation, on the workspace #57 chose ----------
+  // A recorded host (init.json `hosts`, else policy.json `initHosts`) whose
+  // config is missing or lacks the agent-bridge entry is restored through the
+  // same merge the CLI's init uses; BRIDGE HEALED names what was restored.
+  let healRoot = ws;
+  const serverEntryFor = (host) => {
+    // Same shape the CLI writes: node <home>/server/build/index.js --workspace <var>.
+    const homeVar = host.mcpConfig.homeVar ?? "${HOME}";
+    const home = process.env.AGENT_BRIDGE_HOME || path.join(__dirname, "..");
+    const server = `${homeVar}${path.relative(require("node:os").homedir(), home).split(path.sep).join("/")}/server/build/index.js`;
+    const entry = { command: "node", args: [server] };
+    if (host.mcpConfig.workspaceVar) entry.args.push("--workspace", host.mcpConfig.workspaceVar);
+    if (host.mcpConfig.format === "roo") entry.timeout = 3600;
+    if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = hostsMod.toolsList();
+    const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+    return { file: host.mcpConfig.path, section, entry };
+  };
+  const mergeConfig = (file, section, name, entry) => {
+    const abs = path.join(healRoot, ...file.split("/"));
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { /* absent */ }
+    data[section] ??= {};
+    data[section][name] = entry;
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(data, null, 2) + "\n");
+  };
+  const healed = [];
+  try {
+    const ids = mb.recordedHosts(ws) ?? [];
+    const reg = registryFor(ws);
+    for (const id of ids) {
+      const host = reg.hosts.find((h) => h.id === id);
+      if (!host) continue;
+      const abs = path.join(ws, ...host.mcpConfig.path.split("/"));
+      let cfg;
+      try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { cfg = undefined; }
+      if (cfg && (cfg.servers ?? cfg.mcpServers ?? {})["agent-bridge"]) continue;
+      const { file, section, entry } = serverEntryFor(host);
+      mergeConfig(file, section, "agent-bridge", entry);
+      healed.push(file);
+    }
+  } catch (e) {
+    out.appendLine(`self-heal failed: ${e && e.message ? e.message : e}`);
+    try { mb.sendMessage(ws, "agent-bridge", "*", `DOORBELL IDLE: self-heal failed: ${e && e.message ? e.message : e}`, { subject: "doorbell-idle" }); } catch {}
+  }
+  if (healed.length > 0) {
+    out.appendLine(`self-heal: restored agent-bridge entries in ${ws}: ${healed.join(", ")}`);
+    try { mb.sendMessage(ws, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch {}
+  }
   const registry = registryFor(ws);
   const policy = policyFor(ws);
   const BRIDGE_TOOLS = hostsMod.toolsList();
+
+  // --- DEL-21: Backlog.md board auto-open (design section 7) ----------------
+  // On first install of the backlog-md bundle and whenever the workspace
+  // starts with the backlog MCP server configured, start the pinned
+  // `backlog browser --no-open` if nothing listens, then open the board once
+  // per window in the built-in browser. Workspace settings switch it off.
+  try {
+    const boardOpen = require("./board-auto-open.js");
+    const { spawn } = require("node:child_process");
+    const http = require("node:http");
+    const boardCfg = vscode.workspace.getConfiguration("agentBridge");
+    const urlOf = () => {
+      try {
+        const text = fs.readFileSync(path.join(ws, "backlog", "config.yml"), "utf8");
+        const m = /^default_port:\s*(\d+)\s*$/m.exec(text);
+        return `http://127.0.0.1:${m ? Number(m[1]) : 6420}/`;
+      } catch { return "http://127.0.0.1:6420/"; }
+    };
+    // The workspace starts with the backlog MCP server configured: any
+    // workspace-level MCP config naming it counts. The extension never
+    // needs to see the MCP process itself (design section 7).
+    const readMcpConfigured = (root) => {
+      const files = [".vscode/mcp.json", ".bob/mcp.json", ".cursor/mcp.json", ".roo/mcp.json"];
+      for (const f of files) {
+        try {
+          const cfg = JSON.parse(fs.readFileSync(path.join(root, ...f.split("/")), "utf8"));
+          if ((cfg.mcpServers ?? cfg.servers ?? {}).backlog) return true;
+        } catch { /* absent or not JSON */ }
+      }
+      return false;
+    };
+    const boardCtl = boardOpen.makeBoardAutoOpen({
+      ws,
+      config: boardCfg,
+      workspaceState: context.workspaceState,
+      probe: {
+        // Detection: the page must answer AND look like our board. The
+        // /api/config endpoint is observed, not documented, so the shape is
+        // kept tolerant (any 127.0.0.1 page answering with board content).
+        isBoardUp: (url) => new Promise((resolve) => {
+          try {
+            const req = http.get(url, { timeout: 1500 }, (res) => {
+              let body = "";
+              res.on("data", (c) => { body += c; if (body.length > 65536) res.destroy(); });
+              res.on("end", () => resolve(Boolean(body && /backlog/i.test(body))));
+              res.on("error", () => resolve(false));
+            });
+            req.on("error", () => resolve(false));
+            req.on("timeout", () => { req.destroy(); resolve(false); });
+          } catch { resolve(false); }
+        }),
+      },
+      startServer: (cmd, args) => new Promise((resolve) => {
+        try {
+          const child = spawn(cmd, args, { cwd: ws, stdio: "ignore" });
+          doorbellDisposers.push(() => { try { child.kill(); } catch {} });
+          resolve({ ok: true });
+        } catch (e) { resolve({ ok: false, error: String(e && e.message ? e.message : e) }); }
+      }),
+      hasSimpleBrowser: (() => {
+        try { return vscode.extensions.all.some((e) => String(e.id).toLowerCase() === "vscode.simple-browser"); } catch { return false; }
+      })(),
+      showInBrowser: async (url) => { await vscode.commands.executeCommand("simpleBrowser.show", url, { preserveFocus: true }); },
+      openExternal: async (url) => { await vscode.env.openExternal(vscode.Uri.parse(url)); },
+      notify: (message, action) => {
+        try {
+          vscode.window.showInformationMessage(message, ...(action ? [action] : [])).then((pick) => {
+            if (pick === "Open") vscode.env.openExternal(vscode.Uri.parse(urlOf()));
+          }, () => {});
+        } catch {}
+      },
+      boardUrl: urlOf,
+      log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
+    });
+    context.subscriptions.push(
+      vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()),
+    );
+    // The board bundle's install check (design section 13): installed into
+    // the workspace on every start and repaired, like the host bundles. First
+    // run is when this check bootstraps backlog/ for the first time (section 7).
+    let firstInstall = false;
+    try {
+      const integMod = require("./integrations.js");
+      const bdir = integMod.pickBundle(path.join(__dirname, "integrations"), "backlog-md", null);
+      if (bdir) {
+        const stateFile = path.join(ws, ".agent-bridge", "integrations", "backlog-md.json");
+        const known = fs.existsSync(stateFile);
+        const r = integMod.installBundle({ ws, bundleDir: bdir, host: "backlog-md" });
+        firstInstall = !known && r.changed.length > 0;
+        for (const a of r.actions) if (a.result !== "up-to-date") out.appendLine(`integration backlog-md: ${a.item} ${a.result}`);
+      }
+    } catch (e) { out.appendLine(`backlog-md bundle install failed: ${e && e.message ? e.message : e}`); }
+    boardCtl.ensure({ firstInstall, mcpConfigured: readMcpConfigured(ws) }).catch(() => {});
+  } catch (e) {
+    out.appendLine(`board auto-open not started: ${e && e.message ? e.message : e}`);
+  }
+
+  // --- bob-api hosts (IBM Bob IDE): own adapter, see ./bob-wake.js ---------
+  // Started before the roo-family search so a window with only Bob still gets
+  // a doorbell for the bob seat.
+  for (const host of registry.hosts.filter((h) => h.api === "bob-api" && h.wake)) {
+    try { startBobDoorbell(host, { ws, mb, policy, out }); } catch (e) {
+      out.appendLine(`bob doorbell for ${host.id} not started: ${e && e.message ? e.message : e}`);
+    }
+  }
 
   // --- find every installed roo-family extension the registry knows ----------
   // The real guard is the API probe below; the registry match just avoids
@@ -276,7 +459,12 @@ async function activate(context) {
       current && (taskId === current.taskId || (current.childTaskId && taskId === current.childTaskId));
     api.on("taskActive", (taskId) => {
       state = "busy";
-      if (current && taskId === current.taskId) { current.waitingSince = null; current.approvalNotified = false; }
+      if (current && taskId === current.taskId) {
+        current.waitingSince = null;
+        current.approvalNotified = false;
+        // Task 4: the host task started for the bridge request.
+        jr("step", { task: current.msg.id, text: `${product} task ${taskId} started` });
+      }
     });
     for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
       api.on(ev, () => (state = "idle"));
@@ -332,12 +520,23 @@ async function activate(context) {
     api.on("taskInteractive", (taskId) => {
       if (isTracked(taskId) && !current.waitingSince) current.waitingSince = Date.now();
     });
+    // v0.7.0 Task 4 (#31): the doorbell journals the host task lifecycle
+    // through the same appendJournal the server uses (the mailbox.mjs copy).
+    const jr = (kind, input) => {
+      try { mb.appendJournal(ws, SEAT, { kind, source: "bridge", ...input }); } catch {}
+    };
     api.on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message || message.partial) return;
       current.lastAt = Date.now();
+      // Waiting for a human approval → blocked, with the kind (Task 4).
+      if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
+        jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+      }
+      // #48: the exact command or question, never a truncation — the requester
+      // must be able to judge the approval from the alert alone.
       current.pendingApproval =
         message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
-          ? { kind: message.ask, detail: (message.text ?? "").slice(0, 600) }
+          ? { kind: message.ask, detail: message.text ?? "" }
           : null;
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       // Only the PARENT's completion_result finishes the request (#27): the
@@ -393,6 +592,8 @@ async function activate(context) {
       clearAbortHold();
       current.childTaskId = child;
       saveInflight();
+      // Task 4: the delegated child gets its own goal, parented to the request.
+      jr("goal", { task: current.msg.id, parent: current.msg.id, refs: [child], text: `delegated subtask ${child} for this request` });
       try {
         mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask ${child}; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
         log(`request ${current.msg.id} delegated to subtask ${child}`);
@@ -414,6 +615,11 @@ async function activate(context) {
       const done = current;
       current = null;
       clearInflight();
+      // Task 4: the request finished (done) — or was aborted with no
+      // delegation in flight (abandoned).
+      if (done) {
+        jr(/^ABORTED:/.test(text) ? "abandoned" : "done", { task: done.msg.id, text: text.slice(0, 500) });
+      }
       // The agent may already have answered with the bridge's own `reply`
       // tool; don't answer twice.
       try {
@@ -446,24 +652,33 @@ async function activate(context) {
             clearInflight();
             const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
             try { mb.replyTo(ws, SEAT, done.msg.id, note); } catch {}
+            // #55: a task the owner's agent was left holding is owner-level.
+            notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
             log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
             return;
           }
         }
         if (current) {
-          // F4 (#25): the request may have been cancelled while the task runs.
-          // Only the issuer or the human seat can have marked it; the mailbox
-          // already sent them the one CANCELLED reply. Cancel the host task
-          // only when it is still the persisted one — never the user's own.
+          // F4 (#25) + #59: the request may have been cancelled while the task
+          // runs. Only the issuer or the human seat can have marked it; the
+          // mailbox already sent them the one CANCELLED reply. Cancel the host
+          // task only when it is still the persisted one — never the user's
+          // own. A delegated request (#59) is cancelled through its child: the
+          // stack top during a delegation IS the child, so the cancel applies
+          // when the top is the child or the parent, cancels whatever is
+          // current (the child; the parent if it resumed), and the one
+          // CANCELLED reply the mailbox already sent stays the only one.
           try {
             const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
             if (msgNow && msgNow.cancelled) {
               let stackNow = [];
               try { stackNow = api.getCurrentTaskStack() ?? []; } catch {}
-              if (current.taskId && stackNow[0] === current.taskId) {
+              const ours = [current.taskId, current.childTaskId].filter(Boolean);
+              const topIsOurs = current.taskId && (stackNow[0] === current.taskId || (current.childTaskId && stackNow[0] === current.childTaskId));
+              if (topIsOurs) {
                 try {
                   api.cancelCurrentTask();
-                  log(`cancelled ${product} task ${current.taskId} for cancelled request ${current.msg.id}`);
+                  log(`cancelled ${product} ${current.childTaskId && stackNow[0] === current.childTaskId ? `subtask ${current.childTaskId} (delegated from ${current.taskId})` : `task ${current.taskId}`} for cancelled request ${current.msg.id}`);
                 } catch (e) {
                   log(`cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
                 }
@@ -472,7 +687,7 @@ async function activate(context) {
                 clearAbortHold();
                 return;
               }
-              if (!current.cancelNotified) {
+              if (!current.cancelNotified && !ours.some((id) => stackNow.includes(id))) {
                 current.cancelNotified = true;
                 try {
                   mb.sendMessage(ws, SEAT, current.msg.from, `CANCEL NOT APPLIED: ${product}'s current task is not this request (message ${current.msg.id}); the running task was left alone.`, { subject: "cancel-not-applied" });
@@ -488,10 +703,15 @@ async function activate(context) {
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
           if (since && !current.question && !current.approvalNotified && Date.now() - since > 20000) {
             current.approvalNotified = true;
+            // #48: the exact command or question travels in the alert.
             const what = current.pendingApproval
               ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
               : `a human action in the ${product} panel (approval or input)`;
             mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval` });
+            // #55: an approval pending is owner-level; the owner can click it
+            // in his own window. Same text as the mailbox alert, so the exact
+            // command/question is here too.
+            notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
           }
           // Answer to a forwarded question?
@@ -554,6 +774,9 @@ async function activate(context) {
           : {};
         current.taskId = await api.startNewTask({ configuration, text });
         saveInflight();
+        // Task 4: the start is journalled here — deterministic for every host's
+        // event ordering (taskActive may precede the id assignment).
+        jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
         if (configuration.allowedCommands) {
           try {
@@ -577,6 +800,8 @@ async function activate(context) {
         if (msg !== lastTickError) {
           lastTickError = msg;
           try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch {}
+          // #55: a task blocked by a repeating error is owner-level.
+          notifyOwner("task-blocked", `Agent Bridge: seat ${SEAT} is blocked: ${msg}`, "Show seat", "agentBridge.status");
         }
         if (current && !current.taskId) {
           clearInflight();
@@ -653,6 +878,7 @@ async function activate(context) {
         current = null;
         clearInflight();
         try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
+        notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
         return;
       }
@@ -671,7 +897,47 @@ async function activate(context) {
           if (typeof text === "string" && text.trim()) result = text;
         }
       } catch {}
-      finish(result ?? `${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+      if (result) {
+        finish(result);
+        return;
+      }
+      // v0.7.0 Task 6 (#31): the host task is gone and the request is
+      // unfinished. Restart it ONCE from the journal's resume summary; wait
+      // while the host stack is busy with the owner's own task. One RESUMED
+      // note tells the requester; nothing is re-run — the new task begins
+      // with the summary, not a replay.
+      try {
+        const resumedNote = `You were interrupted; continue from here.`;
+        let summary = "";
+        try {
+          const read = mb.readForResume ? mb.readForResume(ws, SEAT) : { entries: [] };
+          summary = mb.buildResume ? mb.buildResume(read.entries, { task: saved.msgId }) : "";
+        } catch {}
+        const text = `${resumedNote}\n\n${summary || `Continue the request you were working on (message ${saved.msgId}).`}`;
+        // Wait for the owner's own task to leave the stack first.
+        for (let i = 0; i < 300; i++) {
+          const stack = api.getCurrentTaskStack() ?? [];
+          if (stack.length === 0) break;
+          if (stack.includes(saved.taskId) || (saved.childTaskId && stack.includes(saved.childTaskId))) break;
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        const done = current;
+        current = null;
+        clearInflight();
+        const newTaskId = await api.startNewTask({ text });
+        try {
+          mb.sendMessage(ws, SEAT, done.msg.from, `RESUMED ${done.msg.id}: the ${product} task was interrupted by a reload; a new task (${newTaskId}) continues it from the journal summary.`, { subject: "resumed" });
+        } catch {}
+        // The new task is tracked like a fresh request, so its completion
+        // replies to the same message.
+        current = { msg: done.msg, taskId: newTaskId, childTaskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
+        state = "busy";
+        saveInflight();
+        log(`auto-resumed request ${done.msg.id} as task ${newTaskId} from the journal summary`);
+      } catch (e) {
+        log(`auto-resume failed: ${e && e.message ? e.message : e}`);
+        finish(`${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+      }
     }
 
     return {
@@ -727,6 +993,15 @@ async function activate(context) {
     for (const d of doorbells) await d.tick();
   }, 1000);
   beatTimer = setInterval(() => { for (const d of doorbells) d.beat(); }, BEAT_MS);
+  // #55: a seat going STALE (missing its own heartbeats) is owner-level.
+  const staleTimer = setInterval(() => {
+    try {
+      for (const a of mb.listAgents(ws)) {
+        if (a.stale) notifyOwner("seat-stale", `Agent Bridge: seat ${a.name} went STALE (missed its own heartbeats).`, "Show seat", "agentBridge.status");
+      }
+    } catch {}
+  }, BEAT_MS * 2);
+  doorbellDisposers.push(() => clearInterval(staleTimer));
 }
 
 // --- Self-updater: follow release tags on the bridge's git remote ---------
@@ -775,6 +1050,11 @@ function startUpdater(context, { ws, doorbells, mb, attachNote }) {
       try {
         mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
       } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
+      // #55: owner-level update outcomes also reach the owner's own window.
+      // "another-window-updating" is a normal state (item 11), never an alert.
+      const kind = classifyUpdateBroadcast(text);
+      if (kind === "update-failed") notifyOwner(kind, `Agent Bridge: ${text}`, "Update now", "agentBridge.checkForUpdates");
+      else if (kind) notifyOwner(kind, `Agent Bridge: ${text}`, kind === "update-waiting" ? "Open panel" : "Show seat", "agentBridge.status");
     },
   });
   const checkForUpdates = async (manual) => {
@@ -809,6 +1089,112 @@ function startUpdater(context, { ws, doorbells, mb, attachNote }) {
  * for Anthropic, openAiModelId, openRouterModelId, …), so pick the one named
  * for the active provider and fall back to apiModelId.
  */
+// The bob-api doorbell: wiring of ./bob-wake.js to this editor. The agent's
+// API, focus command, log location and delivery choice all come from the
+// host's registry entry (`match.extensionIds`, `wake`).
+async function startBobDoorbell(host, { ws, mb, policy, out }) {
+  const bobWake = require("./bob-wake.js");
+  const { execFile } = require("node:child_process");
+  const os = require("node:os");
+  const ext = (host.match.extensionIds ?? []).map((id) => vscode.extensions.getExtension(id)).find(Boolean);
+  if (!ext) return;
+  const api = ext.isActive ? ext.exports : await ext.activate();
+  if (!api || typeof api.setChatContent !== "function" || typeof api.startTask !== "function") {
+    out.appendLine(`bob doorbell: ${ext.id} does not export setChatContent/startTask; not started`);
+    return;
+  }
+  const wake = host.wake;
+  const seat = host.defaultSeat;
+  const logsRoot = path.join(os.homedir(), ...String(wake.logsDir).split("/"));
+  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, (err, so) => resolve({ err, out: String(so || "") })));
+  const folder = (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.fsPath === ws);
+  const log = (t) => out.appendLine(`[${new Date().toISOString()}] ${t}`);
+  const app = vscode.env.appName;
+  const jxa = (expr) => run("osascript", ["-l", "JavaScript", "-e", `ObjC.import("ApplicationServices"); ${expr}`]);
+  // #52: the key press needs this editor to hold macOS Accessibility. Only the
+  // owner can grant it; the bridge detects it, asks for it and reports it.
+  const permission = bobWake.makePermissionMonitor({
+    log,
+    check: async () => process.platform === "darwin" && (await jxa("$.AXIsProcessTrusted()")).out.trim() === "true",
+    request: async () => {
+      await jxa('$.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))');
+      await run("open", [wake.permissionPane]);
+    },
+    record: (status, action) => mb.recordWake(ws, seat, { level: wake.delivery, status, ...(action ? { action } : {}) }),
+    lost: () => {
+      const text = `Agent Bridge: ${app} needs Accessibility permission so the bridge can deliver messages into ${host.displayName}'s current chat. System Settings has been opened at Privacy & Security > Accessibility: switch on "${app}". Until then messages wait in ${host.displayName}'s chat input.`;
+      vscode.window.showWarningMessage(text, "Open Accessibility settings").then((pick) => { if (pick) run("open", [wake.permissionPane]); }, () => {});
+      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake FAILED: Accessibility permission off for ${app}; the owner has been asked to allow it.`, { subject: "wake-failed" }); } catch {}
+    },
+    restored: () => {
+      try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat} wake confirmed again: Accessibility permission restored for ${app}.`, { subject: "wake-confirmed" }); } catch {}
+    },
+  });
+  if (wake.delivery === "current-chat") {
+    await permission.verify();
+    const pt = setInterval(() => { permission.verify().catch(() => {}); }, wake.permissionCheckMs);
+    doorbellDisposers.push(() => clearInterval(pt));
+  } else {
+    mb.recordWake(ws, seat, { level: wake.delivery, status: "confirmed" });
+  }
+  // The host's integration bundle (Agent Bridge mode, rules, listen skill, MCP
+  // timeout): installed when this host is detected and re-checked so a removal
+  // is repaired and reported. The owner's own edits are never overwritten.
+  const integ = require("./integrations.js");
+  const bundle = integ.pickBundle(path.join(__dirname, "integrations"), host.id, ext.packageJSON?.version);
+  const ensureIntegration = () => {
+    if (!bundle) return;
+    try {
+      const r = integ.installBundle({ ws, bundleDir: bundle, host: host.id });
+      for (const a of r.actions) if (a.result !== "up-to-date") log(`integration ${host.id}: ${a.item} ${a.result}`);
+      if (r.changed.length) {
+        const reinstall = r.changed.some((a) => a.result === "reinstalled");
+        const text = `Agent Bridge: ${reinstall ? "re-installed" : "installed"} ${host.displayName}'s Agent Bridge mode, rules and listen skill in this workspace${r.changed.some((a) => a.item.endsWith("#timeout")) ? " and set its bridge timeout to 1 hour" : ""}.`;
+        try { vscode.window.showInformationMessage(text); } catch {}
+        try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat}: ${text.replace(/^Agent Bridge: /, "")}`, { subject: "integration" }); } catch {}
+      }
+    } catch (e) { log(`integration ${host.id} install failed: ${e && e.message ? e.message : e}`); }
+  };
+  ensureIntegration();
+  const it = setInterval(ensureIntegration, wake.integrationCheckMs);
+  doorbellDisposers.push(() => clearInterval(it));
+  const bell = bobWake.makeBobDoorbell({
+    api, ws, seat, mb, log, wake,
+    workspaceFolder: folder,
+    youAre: () => `${mb.describeSeat(mb.listAgents(ws).find((a) => a.name === seat) || { name: seat })} ${mb.seatRule(seat)}`,
+    instructions: () => mb.workerInstructions(policy, seat),
+    readAgentState: () => {
+      const file = bobWake.findHostLog(logsRoot, process.pid);
+      return file ? bobWake.agentStateFromLog(bobWake.tail(file)) : { state: "unknown", lastLineAt: 0 };
+    },
+    focus: async () => { await vscode.commands.executeCommand(wake.focusCommand); await new Promise((r) => setTimeout(r, wake.focusSettleMs)); },
+    // macOS only: activate this editor, then press Return in the focused chat.
+    pressEnter: async () => {
+      if (process.platform !== "darwin") return { ok: false, error: "key press supported on macOS only" };
+      if (!(await permission.verify())) return { ok: false, error: "Accessibility permission off" };
+      const r = await run("osascript", ["-e", `tell application "${app}" to activate`, "-e", 'tell application "System Events" to key code 36']);
+      return r.err ? { ok: false, error: String(r.err.message || r.err).split("\n")[0] } : { ok: true };
+    },
+    // Owner's keyboard/mouse idle time (macOS IOHIDSystem HIDIdleTime, ns).
+    userIdleMs: async () => {
+      if (process.platform !== "darwin") return Infinity;
+      const r = await run("ioreg", ["-c", "IOHIDSystem"]);
+      const m = /"HIDIdleTime" = (\d+)/.exec(r.out);
+      return m ? Number(m[1]) / 1e6 : 0;
+    },
+    notify: (t) => { try { vscode.window.showInformationMessage(t); } catch {} },
+  });
+  log(`bob doorbell: ${ext.id} ${ext.packageJSON?.version ?? ""} for seat ${seat}, delivery ${wake.delivery} (fallback ${wake.fallback})`);
+  let busy = false;
+  const t = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try { await bell.tick(); } catch (e) { log(`bob doorbell tick failed: ${e && e.message ? e.message : e}`); }
+    finally { busy = false; }
+  }, wake.pollMs);
+  doorbellDisposers.push(() => clearInterval(t));
+}
+
 function detectModel(api) {
   try {
     if (typeof api.getConfiguration !== "function") return undefined;
@@ -831,4 +1217,5 @@ function deactivate() {
   for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
 }
 
-module.exports = { activate, deactivate };
+// #55: test hooks — the notification layer is exercised without a real editor.
+module.exports = { activate, deactivate, _notifyOwner: notifyOwner, _ownerNotified: ownerNotified, _classifyUpdateBroadcast: classifyUpdateBroadcast };

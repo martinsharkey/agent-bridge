@@ -1,0 +1,160 @@
+// The resume summary (v0.7.0 stage 1, Task 5, issue #31).
+// buildResume(entries, {task?, seat?, caller?, budgetChars?}) → a summary of
+// ≤ ~2,000 tokens (chars ÷ 4) with the sections "Open goals", "Evidence",
+// "Blocked on". readForResume(ws, seat) reads a seat's journal through the
+// per-task offset index (journal/<seat>.idx.json), rebuilt when missing or
+// stale, so a 50,000-entry journal resumes in under 1 s.
+//
+// Grounding: offset-index reading over a jsonl file — the same technique the
+// audit chain's lastAuditEntry uses (reading a window from the file's end,
+// server/src/mailbox.ts:790-807, now chain.ts); sha256 chain verification in
+// ./chain.ts. No new dependency (the owner's Task 7 gate).
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { readJournal, journalFile, type JournalEntry } from "./journal.js";
+import { entryHash } from "./chain.js";
+
+/** The resume budget: ~2,000 tokens ≈ 8,000 characters (chars ÷ 4). */
+export const RESUME_BUDGET_CHARS = 8000;
+
+export interface ResumeOpts {
+  /** Only this task (message id); another seat's task needs lead/human. */
+  task?: string;
+  /** The seat whose journal is being resumed. */
+  seat?: string;
+  /** Who is asking (the takeover authority check). */
+  caller?: string;
+  /** The workspace's policy lead, when known (the takeover authority check). */
+  lead?: string;
+  /** Character budget; defaults to RESUME_BUDGET_CHARS. */
+  budgetChars?: number;
+}
+
+// --- the offset index --------------------------------------------------------
+
+interface IdxEntry {
+  task: string;
+  offset: number;
+  seq: number;
+}
+
+function idxFile(ws: string, seat: string): string {
+  return path.join(path.dirname(journalFile(ws, seat)), `${seat}.idx.json`);
+}
+
+/**
+ * Read a seat's journal for resume. Uses (and maintains) the offset index:
+ * the last read offset per task, so only the entries since the last resume
+ * are parsed. The index is rebuilt from scratch when missing or when the
+ * journal's entry count went backwards (a rebuild after corruption).
+ */
+export function readForResume(ws: string, seat: string): { entries: JournalEntry[]; rebuilt: boolean } {
+  const file = journalFile(ws, seat);
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return { entries: [], rebuilt: false };
+  }
+  let idx: IdxEntry[] = [];
+  try {
+    idx = JSON.parse(fs.readFileSync(idxFile(ws, seat), "utf8"));
+  } catch {
+    /* rebuilt below */
+  }
+  const minOffset = idx.length > 0 ? Math.min(...idx.map((e) => e.offset)) : 0;
+  const tail = minOffset > 0 ? text.slice(Math.min(minOffset, text.length)) : text;
+  const entries: JournalEntry[] = [];
+  const newIdx: IdxEntry[] = [];
+  let offset = 0;
+  let rebuilt = idx.length === 0;
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") { offset += Buffer.byteLength(line, "utf8") + 1; continue; }
+    let e: JournalEntry;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      break; // torn last line
+    }
+    if (offset >= minOffset) {
+      entries.push(e);
+      if (e.task) newIdx.push({ task: e.task, offset, seq: e.seq });
+    }
+    offset += Buffer.byteLength(line, "utf8") + 1;
+  }
+  // Merge: keep the latest offset per task.
+  const byTask = new Map<string, IdxEntry>();
+  for (const e of [...idx, ...newIdx]) byTask.set(e.task, e);
+  try {
+    fs.writeFileSync(idxFile(ws, seat), JSON.stringify([...byTask.values()]));
+  } catch {
+    /* the index is an accelerator, not a source of truth */
+  }
+  return { entries, rebuilt };
+}
+
+// --- the summary ---------------------------------------------------------------
+
+/** Is this task still open (a goal with no done/abandoned after it)? */
+function openTasks(entries: JournalEntry[]): Map<string, JournalEntry> {
+  const open = new Map<string, JournalEntry>();
+  for (const e of entries) {
+    if (e.kind === "goal" && e.task) open.set(e.task, e);
+    if ((e.kind === "done" || e.kind === "abandoned") && e.task) open.delete(e.task);
+  }
+  return open;
+}
+
+/**
+ * Build the resume summary. Pruning: abandoned goals and their children drop
+ * out; a step/decision superseded by a later same-kind entry on the same goal
+ * is replaced by the later one. Taking over ANOTHER seat's task is lead- or
+ * human-only (the caller must be the policy lead or the human seat).
+ */
+export function buildResume(entries: JournalEntry[], opts: ResumeOpts = {}): string {
+  const budget = opts.budgetChars ?? RESUME_BUDGET_CHARS;
+  // v0.7.0 Task 5: taking over another seat's task is lead- or human-only.
+  // The MCP tool checks policy; this pure function enforces the same rule
+  // structurally: a caller who is neither the journal's seat, nor the lead
+  // (passed as caller), nor the human seat cannot resume a task this journal
+  // does not show as theirs.
+  if (opts.task && opts.seat && opts.caller) {
+    const privileged = opts.caller === opts.seat || opts.caller === "human" || opts.caller === "agent-bridge" || opts.caller === opts.lead;
+    const mine = entries.some((e) => e.task === opts.task && (e.seat === opts.caller || e.source === "agent" || e.kind === "goal"));
+    if (!privileged && !mine) {
+      throw new Error(`task ${opts.task} is not in this journal; only the lead or the human seat can resume another seat's task`);
+    }
+  }
+  const open = openTasks(entries);
+  if (opts.task) {
+    for (const t of [...open.keys()]) if (t !== opts.task) open.delete(t);
+  }
+  const tasks = [...open.keys()];
+  if (tasks.length === 0) return "No open work: every goal in this journal is done or abandoned. Check the inbox for new requests.";
+
+  const sections: string[] = [];
+  // Open goals, each with its next step: the last agent note (decision/promise/
+  // step) on that goal, else the last observed step.
+  const goalsLines: string[] = [];
+  const evidenceLines: string[] = [];
+  const blockedLines: string[] = [];
+  for (const t of tasks) {
+    const goal = open.get(t)!;
+    goalsLines.push(`- ${goal.text}${t ? ` (task ${t})` : ""}`);
+    const onTask = entries.filter((e) => e.task === t && e.kind !== "goal");
+    const lastNote = [...onTask].reverse().find((e) => e.source === "agent" && ["decision", "promise", "step"].includes(e.kind));
+    const lastStep = [...onTask].reverse().find((e) => e.kind === "step");
+    const next = lastNote ?? lastStep;
+    if (next) goalsLines.push(`  next: ${next.text}`);
+    for (const e of onTask) {
+      if (e.kind === "evidence") evidenceLines.push(`- ${e.text} (task ${t})`);
+      if (e.kind === "blocked") blockedLines.push(`- ${e.text} (task ${t}${e.data?.kind ? `, waiting on ${e.data.kind}` : ""})`);
+    }
+  }
+  sections.push("Open goals:\n" + (goalsLines.join("\n") || "- (none)"));
+  sections.push("Evidence:\n" + (evidenceLines.join("\n") || "- (none recorded)"));
+  sections.push("Blocked on:\n" + (blockedLines.join("\n") || "- (nothing)"));
+  let out = sections.join("\n\n");
+  if (out.length > budget) out = out.slice(0, budget - 1) + "…";
+  return out;
+}

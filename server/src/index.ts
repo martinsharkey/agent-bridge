@@ -42,6 +42,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as path from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { loadPolicy } from "./policy.js";
 import {
   assertName,
@@ -68,6 +69,10 @@ import {
   type SeatMeta,
 } from "./mailbox.js";
 import * as os from "node:os";
+// v0.7.0 stage 1 (issue #31): the journal and its note tool, and resume.
+import { toolNote, readJournal } from "./journal.js";
+import { buildResume, readForResume } from "./resume.js";
+import * as fs from "node:fs";
 import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
 
 export * from "./mailbox.js";
@@ -158,8 +163,21 @@ const fail = (e: unknown) => ({
   content: [{ type: "text" as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }],
   isError: true as const,
 });
+// v0.7.0 Task 2 (#31): the server's version comes from its own package.json,
+// never a literal that drifts.
+const SERVER_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version;
+  } catch {
+    return "0.0.0";
+  }
+})();
+/** The version this server reports (from server/package.json). */
+export function serverVersion(): string {
+  return SERVER_VERSION;
+}
 const server = new McpServer(
-  { name: "mcp-agent-bridge", version: "0.5.0" },
+  { name: "mcp-agent-bridge", version: SERVER_VERSION },
   {
     instructions:
       "agent-bridge connects the agents working in this workspace. Call 'whoami' to learn which seat, " +
@@ -194,6 +212,67 @@ server.registerTool(
       // A rename retires the seat this process held, rather than leaving it listed as alive.
       if (previous !== "" && previous !== name) retireSeat(workspace, previous);
       return ok({ registered: info, host: hostId, workspace, agents: listAgents(workspace) });
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.0 Task 2 (#31): the note tool's core (toolNote) lives in journal.ts —
+// pure, shared with tests and the doorbell — imported above.
+
+server.registerTool(
+  "note",
+  {
+    description:
+      "Record an intent note in your seat's journal (v0.7.0, issue #31): what you decided, promised, " +
+      "are about to do, or are blocked on. Notes survive reloads, restarts and handovers, and feed the " +
+      "resume summary another seat or your future self reads. With no task, the note attaches to your " +
+      "most recent open goal.",
+    inputSchema: {
+      kind: z.enum(["decision", "promise", "step", "blocked"]).describe("The note's kind."),
+      text: z.string().describe("The note (capped at 4,096 chars)."),
+      task: z.string().optional().describe("The task (message id) this note belongs to; defaults to your latest open goal."),
+      refs: z.array(z.string()).optional().describe("Optional ids this note references."),
+    },
+  },
+  async ({ kind, text, task, refs }) => {
+    try {
+      const me = requireSeat();
+      return ok(toolNote(workspace, me, { kind, text, ...(task ? { task } : {}), ...(refs ? { refs } : {}) }));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.0 Task 5 (#31): the resume tool. Taking over ANOTHER seat's task is
+// lead- or human-only; the caller's authority is checked against policy here.
+server.registerTool(
+  "resume",
+  {
+    description:
+      "Read a resume summary of your journal (v0.7.0, issue #31): your open goals with their next steps, the evidence so far, and what is blocked. " +
+      "Use it after any reload, restart or handover to continue where you left off instead of starting over. " +
+      "With a task id, only that task is summarised; another seat's task only for the workspace lead.",
+    inputSchema: {
+      task: z.string().optional().describe("Only this task (message id). Defaults to all your open goals."),
+      seat: z.string().optional().describe("Another seat whose journal to resume (lead or human seat only)."),
+    },
+  },
+  async ({ task, seat }) => {
+    try {
+      const me = requireSeat();
+      const target = seat ?? me;
+      const pr = loadPolicy(workspace);
+      const pol = pr.error ? undefined : pr.policy;
+      const lead = pol?.lead;
+      if (target !== me && me !== lead && me !== "human") {
+        return fail(new Error(`only the workspace lead${lead ? ` (${lead})` : ""} or the human seat can resume another seat's journal`));
+      }
+      const read = readForResume(workspace, target);
+      const summary = buildResume(read.entries, { ...(task ? { task } : {}), seat: target, caller: me, ...(lead ? { lead } : {}) });
+      return ok({ seat: target, summary });
     } catch (e) {
       return fail(e);
     }
@@ -389,6 +468,60 @@ server.registerTool(
   async ({ limit }) => {
     try {
       return ok(transcript(workspace, limit ?? 50));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "lookup_integration",
+  {
+    description:
+      "Return the integration README for a named agent vendor, describing how that agent is " +
+      "onboarded onto agent-bridge: its MCP config path, hook config path, wake mechanism, " +
+      "stop notification pattern, current state, and live test steps. " +
+      "Use this to discover how to wake a peer agent or check what is and is not yet configured. " +
+      "vendor: 'zoo-code' | 'claude-code' | 'ibm-bob' | 'codex'. " +
+      "version: optional major.minor (e.g. '3.83'); omit for the latest documented version.",
+    inputSchema: {
+      vendor: z.enum(["zoo-code", "claude-code", "ibm-bob", "codex"]).describe(
+        "Agent vendor slug: 'zoo-code', 'claude-code', 'ibm-bob', or 'codex'"
+      ),
+      version: z.string().optional().describe(
+        "major.minor version string (e.g. '3.83'). Omit for the latest documented version."
+      ),
+    },
+  },
+  async ({ vendor, version }) => {
+    try {
+      const integrationsRoot = path.join(os.homedir(), ".agent-bridge", "integrations", vendor);
+      // Resolve version: use the supplied one, or pick the latest folder present
+      let resolvedVersion = version;
+      if (!resolvedVersion) {
+        if (!existsSync(integrationsRoot)) {
+          return fail(new Error(`No integration found for vendor '${vendor}'. Available: zoo-code, claude-code, ibm-bob, codex`));
+        }
+        const { readdirSync } = await import("node:fs");
+        const dirs = readdirSync(integrationsRoot, { withFileTypes: true })
+          .filter(d => d.isDirectory())
+          .map(d => d.name)
+          .sort()
+          .reverse(); // highest version last alphabetically → first after reverse
+        if (!dirs.length) {
+          return fail(new Error(`No version folders found under integrations/${vendor}/`));
+        }
+        resolvedVersion = dirs[0];
+      }
+      const readmePath = path.join(integrationsRoot, resolvedVersion, "README.md");
+      if (!existsSync(readmePath)) {
+        return fail(new Error(
+          `Integration doc not found: integrations/${vendor}/${resolvedVersion}/README.md. ` +
+          `Check the integrations/ folder for available versions.`
+        ));
+      }
+      const content = readFileSync(readmePath, "utf8");
+      return ok({ vendor, version: resolvedVersion, content });
     } catch (e) {
       return fail(e);
     }

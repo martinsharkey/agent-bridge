@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.5 (2026-10-29)
+
+v0.6.5 finish (three worktrees merged) plus v0.7.0 stage 1:
+
+- K/#44: a VSIX install that fails after the swap records `swapped-not-installed` and is retried on every later check; the editor-CLI install is the fallback; `UPDATE FAILED` is broadcast once per failure.
+- 7/#54: `waitIdle` uses the v0.6.2 liveness rule — busy comes from `busySeats()` by name, not from the stack being non-empty; while it polls, the state file records `waiting-idle` with the busy seats' names (shown by doctor and the status command).
+- Item 11: the update lock records pid/acquiredAt/phase; a lock whose holder pid is gone, or held past the defer limit by a live pid in `wait-idle`, is taken over with the takeover logged and recorded; legacy plain-pid locks still work; `another-window-updating` is never an `UPDATE FAILED` broadcast.
+- #63: staged build/tests run with a clean env (no `ELECTRON_RUN_AS_NODE` or `VSCODE_*`) on the system node; a failing run's output is saved next to the state file and the failing test is named in the broadcast and state record.
+- #50: `${HOME}` in MCP configs resolves with `USERPROFILE` rules when only that is set (Windows), each host keeps its own syntax (`${env:HOME}` for roo, `${HOME}` for claude-code), and `checkMcpConfigs` FAILs on a literal `${` left after expansion (Windows behaviour to be verified on Windows by opstrading).
+- O/I+#43: duplicate config files are de-duplicated into one entry per file; the registry covers VS Code stable and Insiders `extensionsDirs`, including Bob's.
+- #51: session-start takes the Claude seat from `policy.json` or the host registry (`defaultSeat`), with the #51 fallbackSeat when no name is given; the watcher hint names the policy lead's seat.
+- #48: an approval alert carries the exact command or question text, not a truncation; the owner notification for the same approval carries it too (#55).
+- #59: a cancel during a delegation cancels the subtask (the stack top), and the requester gets exactly one `CANCELLED` reply.
+- #55: one editor notification per owner-level event kind (update failed/deferred/waiting, seat stale, blocked, interrupted, approval pending); repeat ticks raise none; `another-window-updating` raises none.
+
+v0.7.0 stage 1 (#31):
+
+- Journal: per-seat hash-chained journal at `.agent-bridge/journal/<seat>.jsonl` — append-only, sha256-chained via the shared chain helper (moved out of `mailbox.ts`'s audit trail), kinds goal|step|evidence|decision|promise|blocked|done|abandoned, sources bridge|host|hook|agent; entry text capped at 4,096 chars; secrets (AWS access-key ids, bearer tokens, `sk-` keys) are redacted before anything is written; torn last lines from a crash are skipped by readers.
+- Bridge journaling and the `note` tool: the bridge writes journal entries for its own events, and agents add intent entries through the `note` MCP tool (in the shared tool list).
+- Hook journaling: host hooks (Claude Code and Bob `PostToolUse`/`UserPromptSubmit`/`Stop`) journal their events; hooks are never written without `--hooks` (owner-only rule §9).
+- Doorbell journaling: the doorbell journals the host task lifecycle, including the `blocked` event.
+- Resume tools: `buildResume` produces a summary of ≤ ~2,000 tokens (8,000 chars) with the sections "Open goals", "Evidence", "Blocked on"; `readForResume` reads a seat's journal through the per-task offset index (rebuilt when missing or stale), so a 50,000-entry journal resumes in under 1 s.
+- Auto-resume: on a reload with the host task gone and the request unfinished, exactly one new task is started whose text begins with the resume summary plus "You were interrupted; continue from here.", one `RESUMED <message id>` note is sent, nothing is re-run; session-start prints the seat's open goal from its journal (the resume note, kept alongside the #51 fallbackSeat in the merged CLI).
+- #31 interim: after a swap the window reloads without a prompt when idle; an open doorbell task defers the reload (never reloads mid-task).
+
+Tests: 222/222 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v065-gate-node24.txt` and `tmp/v065-gate-node20.txt`.
+
 ## 0.6.4 (2026-10-26)
 - #62: the owner's approved command lists reach roo-family hosts. Owner's words: "that will mean i am a bottleneck". `policy.json` `workers.commands {allow, deny}` is validated (single-line prefixes, at most 500 each). The doorbell applies the lists with the next task it starts, through the task's own configuration: in Zoo 3.91, startNewTask → createTask → contextProxy.setValues plus the global setting. That never touches the provider (API) profile, which `setConfiguration` would re-save. The lists are applied only when they change, and every application is recorded in the audit trail and broadcast (`COMMAND POLICY APPLIED`). doctor's new `command-policy` check shows any seat still pending. Zoo reads `allowedCommands` from settings only once, so editing settings.json alone had no effect.
 
@@ -23,6 +50,14 @@
 
 ## 0.6.1 (2026-10-26)
 - Hotfix: one installed Zoo produced two doorbells in each window, because extension ids were compared case-sensitively (registry `zoocodeorganization.zoo-code`, VS Code `ZooCodeOrganization.zoo-code`); two doorbells polling one inbox could start a request twice. Ids are now compared case-insensitively, and one window never runs two doorbells for the same seat. Owner's instruction: fix urgently.
+## 0.6.2 (2026-10-26)
+
+- #32 (A): `init` records the host ids it configured in `.agent-bridge/policy.json` `initHosts` (merged, never overwriting other keys); repairs restore exactly that set, and a workspace with no recorded hosts restores nothing and WARNs to run `agent-bridge init`.
+- #32 (B): `doctor --fix` repairs bridge-owned files only, through the same functions `init` uses (mergeJson, the `.gitignore` append): the agent-bridge entry in each recorded host's MCP config (other servers untouched), the `.agent-bridge/` line in `.gitignore`, and `alwaysAllow` for the bridge tools in roo-format configs. One line per repair, `BRIDGE HEALED <what>` broadcast to the workspace's seats. Hooks are never written without `--hooks` (owner-only, rules §9); the Claude Code project-server approval, stale seats, another-branch host configs and the session-wide IPC variables stay WARN with the exact fix.
+- #32 (C): automatic healing — the doorbell repairs a workspace whose recorded host config is missing or lacks agent-bridge on activation, then registers as usual and broadcasts `BRIDGE HEALED`; when it cannot, it broadcasts `DOORBELL IDLE <reason>`. The `session-start` CLI command (Claude Code SessionStart hook) runs `doctor --fix` without `--hooks`: fast, always exits 0, one summary line.
+- #32 (D): two new doctor WARNs — a workspace with `.agent-bridge/` but no live doorbell seat for an installed roo-family host, and session-wide `ZOO_CODE_IPC_SOCKET_PATH`/`ROO_CODE_IPC_SOCKET_PATH` (launchctl getenv on macOS, process environment elsewhere).
+- zod security upgrade (GHSA-mrhx-c7xc-m3w5): the server now depends on `zod ^4.6.7` (MIT); official zod v4 docs fetched into the workspace corpus with golden queries; invalid tool input still returns `isError`, not a crash; `npm audit` shows no high or critical advisories in `server/`.
+- G (opstrading, Windows): a staging handle inside VS Code's own process tree that survives a window reload makes `rmSync` fail with EPERM on every call while `renameSync` still succeeds — the updater completes the update via rename-aside and later checks keep logging the undeletable aside folders without ever failing or blocking.
 
 ## 0.6.0 (2026-10-25)
 - #2 (F1): a release tag is cut only after `npm run setup && npm test` passes on macOS and Windows against the exact commit, with each run recorded in the release claim (hosted CI is not available: owner's ruling 2026-10-25).

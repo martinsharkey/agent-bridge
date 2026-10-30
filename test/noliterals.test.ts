@@ -16,10 +16,12 @@ const ALLOW: Array<[string, string]> = [
   // cli/agent-bridge.mjs
   ["cli/agent-bridge.mjs", 'const DEFAULT_INIT_HOSTS = ["claude-code", "zoo"];'],
   ["cli/agent-bridge.mjs", "CLAUDE_PROJECT_DIR"], // documented Claude Code env var (corpora/vendor/claude-code/mcp.md), not a seat
+  ["cli/agent-bridge.mjs", 'x.api === "claude-code-hooks"'], // v0.7.0: registry api schema value, not a seat (journal-hook's seat lookup)
   ["cli/agent-bridge.mjs", "serverFor(host.mcpConfig.homeVar ?? \"${HOME}\")"],
   ["cli/agent-bridge.mjs", "const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);"],
   ["cli/agent-bridge.mjs", "const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;"],
   ["cli/agent-bridge.mjs", "const roo = reg.hosts.find((h) => h.api === \"roo-family\");"],
+  ["cli/agent-bridge.mjs", "const hooks = reg.hosts.find((h) => h.api === \"claude-code-hooks\");"], // #51: registry api schema value, not a seat
   // server/src/mailbox.ts seat conventions (defaults, overridable via hosts.json)
   ["server/src/mailbox.ts", '"claude-code": "claude"'],
   ["server/src/mailbox.ts", "claude: \"claude\""],
@@ -34,7 +36,12 @@ const ALLOW: Array<[string, string]> = [
   ["server/src/mailbox.ts", "ibm-bob→bob"],
   // server/src/doctor.ts default preamble seat
   ["server/src/doctor.ts", 'workerInstructions(p, p.lead ?? "zoo")'],
+  ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
+  ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
   ["server/src/doctor.ts", "checkAlwaysAllowDefault"],
+  // server/src/doctor.ts documented IPC env vars (#32), not seats
+  ["server/src/doctor.ts", 'for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {'],
+  ["server/src/doctor.ts", 'return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");'],
   // server/src/index.ts comment about seat conventions
   ["server/src/index.ts", "mapped through hosts.json / DEFAULT_HOSTS"],
   ["server/src/index.ts", "Claude Code becomes `claude`"],
