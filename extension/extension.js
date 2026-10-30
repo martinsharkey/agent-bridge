@@ -527,6 +527,17 @@ async function activate(context) {
       const top = topTask();
       return restoredIdle(top) ? "attached" : `waiting: host task ${top ?? "?"} open`;
     }
+    // #76: the in-flight request id and its age in minutes, for the heartbeat.
+    // The age is read from the persisted inflight file's startedAt (the moment
+    // the task started), not from this doorbell's memory: `agents` must show
+    // the same age before and after a reload.
+    function inflightInfo() {
+      let saved;
+      try { saved = JSON.parse(fs.readFileSync(inflightFile, "utf8")); } catch { return undefined; }
+      if (!saved || !saved.msgId || !saved.taskId) return undefined;
+      const ageMinutes = typeof saved.startedAt === "number" ? Math.max(0, Math.round((Date.now() - saved.startedAt) / 60000)) : undefined;
+      return { requestId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}) };
+    }
     // v0.6.6: the pending-approval hash (sha256 of kind:detail, computed by the
     // mailbox copy), the recorded decision the issuer/lead made, and the lease
     // (one "possibly stuck" message per stall). See brief v066.
@@ -994,6 +1005,36 @@ async function activate(context) {
         return undefined; // cannot tell from the API
       };
       const known = await inHistory();
+      // #76: the host no longer knows the task at all (not in the stack, not in
+      // history). If the journal shows the seat never got into the work (no
+      // agent-sourced entry for this request), the in-flight marker is stale:
+      // clear it, audit the clear and tell the requester, so the queue moves
+      // instead of auto-resuming work that never started. With agent work on
+      // record, the v0.7.0 auto-resume below still applies.
+      if (known === false) {
+        let workStarted = false;
+        try {
+          const entries = (await import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)).readJournal(ws, SEAT).entries;
+          // The goal entry is written by sendMessage on delivery; the first
+          // step ("${product} task <id> started") is written when the doorbell
+          // actually starts the host task. Anything beyond the goal means the
+          // request got into its work.
+          workStarted = entries.some((e) => e.task === saved.msgId && e.kind !== "goal");
+        } catch {}
+        if (!workStarted) {
+          current = null;
+          clearInflight();
+          const ageMinutes = typeof saved.startedAt === "number" ? Math.max(0, Math.round((Date.now() - saved.startedAt) / 60000)) : undefined;
+          try {
+            mb.appendAudit(ws, { event: "inflight-cleared-stale", seat: SEAT, pid: process.pid, messageId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}) });
+          } catch {}
+          try {
+            mb.replyTo(ws, SEAT, msg.id, `CLEARED STALE: the in-flight marker for your request ${msg.id} (${product} task ${saved.taskId}${ageMinutes !== undefined ? `, ${ageMinutes} min old` : ""}) pointed at a host task that no longer exists, and no work was ever started on it. The marker was cleared so the queue can move; re-send the request to run it.`);
+          } catch {}
+          log(`cleared stale in-flight request ${msg.id} (task ${saved.taskId} gone, no agent work)`);
+          return;
+        }
+      }
       // #45: the API cannot tell, and the task is not open in the host: nothing
       // will ever arrive for it. Free the seat and tell the requester, rather
       // than hold the seat busy for good.
@@ -1073,12 +1114,14 @@ async function activate(context) {
       // #45: the heartbeat has its own timer, independent of tick(), and says
       // how often it beats and what the inbox loop is doing.
       beat: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); }
+        // #76: the heartbeat carries the in-flight request id and its age, so
+        // `agents` shows what each seat holds and for how long.
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); }
         catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
       },
       inboxState,
       announce: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); } catch {}
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); } catch {}
         try {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }

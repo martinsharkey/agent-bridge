@@ -133,6 +133,12 @@ export interface AgentInfo {
    * "waiting: host task <id> open", or "idle: …". Reported by the seat.
    */
   inbox?: string;
+  /**
+   * The seat's in-flight request, if any (#76): the request id, the host task
+   * id, and the age in minutes since the task started. Reported by the seat's
+   * heartbeat from its persisted inflight file; never persisted itself.
+   */
+  inflight?: { requestId: string; taskId: string; ageMinutes?: number };
   /** Computed by listAgents from lastSeen and beatEveryMs; never persisted. */
   stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
@@ -157,9 +163,12 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight">
 >;
+// `inflight` is carried on the seat record for `agents` (#76) but is NOT part
+// of the identity digest: it changes every heartbeat by design.
 const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox"] as const;
+const SEAT_EXTRA_KEYS = ["inflight"] as const;
 
 /** A seat that has missed this many of its own declared beats is shown as stale (#45). */
 export const STALE_AFTER_MISSED_BEATS = 3;
@@ -379,6 +388,12 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
   for (const key of IDENTITY_KEYS) {
     const value = meta[key] ?? prev[key];
     if (value) (info as unknown as Record<string, unknown>)[key] = value;
+  }
+  // #76: `inflight` follows the seat's live report — set while a request is in
+  // flight, dropped the moment the seat stops reporting one. Never inherited
+  // from the previous record.
+  for (const key of SEAT_EXTRA_KEYS) {
+    if (meta[key]) (info as unknown as Record<string, unknown>)[key] = meta[key];
   }
   // A weaker source never replaces a stronger one: an agent's guess about its
   // own model must not overwrite what the bridge read from its host.

@@ -448,7 +448,7 @@ else if (cmd === "watch") {
   } catch { /* no journal yet: nothing to resume */ }
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}`).join("; ") || "none yet";
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})]` : ""}`).join("; ") || "none yet";
   // #51: the Claude seat comes from policy or the registry, never a guess.
   // With no AGENT_BRIDGE_NAME: policy lead, else the claude-code-hooks host's
   // defaultSeat, else the first roo-family defaultSeat, else "<seat>".
