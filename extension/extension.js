@@ -256,12 +256,21 @@ async function activate(context) {
     context.subscriptions.push(
       vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()),
     );
-    // First run is detected when the install check bootstrapped backlog/.
+    // The board bundle's install check (design section 13): installed into
+    // the workspace on every start and repaired, like the host bundles. First
+    // run is when this check bootstraps backlog/ for the first time (section 7).
     let firstInstall = false;
     try {
-      const st = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "integrations", "backlog-md.json"), "utf8"));
-      firstInstall = Boolean(st && st.configKeys && Object.keys(st.configKeys).length);
-    } catch { /* never installed here */ }
+      const integMod = require("./integrations.js");
+      const bdir = integMod.pickBundle(path.join(__dirname, "integrations"), "backlog-md", null);
+      if (bdir) {
+        const stateFile = path.join(ws, ".agent-bridge", "integrations", "backlog-md.json");
+        const known = fs.existsSync(stateFile);
+        const r = integMod.installBundle({ ws, bundleDir: bdir, host: "backlog-md" });
+        firstInstall = !known && r.changed.length > 0;
+        for (const a of r.actions) if (a.result !== "up-to-date") out.appendLine(`integration backlog-md: ${a.item} ${a.result}`);
+      }
+    } catch (e) { out.appendLine(`backlog-md bundle install failed: ${e && e.message ? e.message : e}`); }
     boardCtl.ensure({ firstInstall, mcpConfigured: readMcpConfigured(ws) }).catch(() => {});
   } catch (e) {
     out.appendLine(`board auto-open not started: ${e && e.message ? e.message : e}`);
