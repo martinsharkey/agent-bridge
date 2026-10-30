@@ -1,6 +1,7 @@
 // v0.6.6 brief: the lead approves a worker's waiting prompt through the
 // bridge (MCP `decide` + CLI `agent-bridge decide` + doorbell button press,
-// guarded by an approval hash), owner-only commands are never pressed, and a
+// guarded by an approval hash), commands on the policy's owner-only list are
+// never pressed (none by default), and a
 // stalled request gets one `possibly stuck` lease message.
 // Fake-host harness following test/v065-doorbell.test.ts.
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -222,8 +223,21 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
     } finally { h.ext.deactivate(); }
   });
 
-  it("an owner-only command is refused and the owner is notified", { timeout: 30000 }, async () => {
+  it("with no owner-only list the lead may approve any command, git push included (owner, 2026-10-30)", { timeout: 30000 }, async () => {
     const h = await start({ lead: "claude" });
+    try {
+      const req = await arrive(h, "run the suite");
+      h.zoo.ask("task-1", "command", "git push origin main");
+      await until(() => msg(h, "zoo-approval").length === 1, 30000);
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", sha256("command:git push origin main"), "on the agreed backlog");
+      assert.strictEqual(r.applied, true, r.result);
+      await until(() => h.zoo.primaryPresses === 1);
+      assert.ok(!shown.some((s) => /owner-only/.test(s.text)), "no owner-only notice without a list");
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("a command on the policy's owner-only list is refused and the owner is notified", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude", approvals: { ownerOnly: ["git push", "--no-verify"] } });
     try {
       const req = await arrive(h, "run the suite");
       h.zoo.ask("task-1", "command", "git push origin main");
@@ -238,7 +252,7 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
       assert.ok(owner, "the owner notification is sent");
       const refused = auditLines(h.ws).filter((e: any) => e.event === "approval-decide-refused");
       assert.ok(refused.some((e: any) => String(e.reason || "").includes("owner-only")), "the refusal is audited");
-      // --no-verify is owner-only even on an innocent command.
+      // A listed flag is owner-only anywhere in the command.
       h.zoo.ask("task-1", "command", "git commit -m x --no-verify");
       await sleep(200);
       const r2 = h.mb.decideApproval(h.ws, "claude", req.id, "approve", sha256("command:git commit -m x --no-verify"), "ship it");
