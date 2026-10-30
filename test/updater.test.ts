@@ -119,27 +119,34 @@ describe("updater against a real git origin", () => {
 
   // --- F2: the updater keeps a real clone ---
 
-  it("refuses to update a live clone with uncommitted changes", async () => {
+  // #69 (v0.6.7) supersedes the F2 refusal: a diverged live install is
+  // corrected — archived to archive/live-<ts>, reset, updated — not refused.
+  // The full contract is covered by test/v067-diverged-install.test.ts; these
+  // two keep the F2 fixture coverage of the divergence detection itself.
+  it("archives a live clone with uncommitted changes and updates anyway (#69)", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
     fs.writeFileSync(path.join(f.home, "local-edit.txt"), "dirty");
     const r = await f.mk(ok).check();
-    assert.strictEqual(r.status, "local-changes");
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.1.0");
-    assert.ok(!fs.existsSync(f.home + "-staging"));
-    assert.deepStrictEqual(f.events, []);
+    assert.strictEqual(r.status, "updated");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0");
+    const branches = git(f.home, "branch", "--list", "archive/live-*").trim().split("\n").filter(Boolean);
+    assert.strictEqual(branches.length, 1, `one archive branch, got ${branches.join(", ")}`);
+    assert.strictEqual(git(f.home, "show", `${branches[0]}:local-edit.txt`).trim(), "dirty");
   });
 
-  it("refuses to update a live clone with local commits not on origin/main", async () => {
+  it("archives a live clone with local commits not on origin/main and updates anyway (#69)", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
     fs.writeFileSync(path.join(f.home, "local.txt"), "local commit");
     git(f.home, "add", "-A");
     git(f.home, "commit", "-qm", "local work");
     const r = await f.mk(ok).check();
-    assert.strictEqual(r.status, "local-changes");
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.1.0");
-    assert.deepStrictEqual(f.events, []);
+    assert.strictEqual(r.status, "updated");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0");
+    const branches = git(f.home, "branch", "--list", "archive/live-*").trim().split("\n").filter(Boolean);
+    assert.strictEqual(branches.length, 1, `one archive branch, got ${branches.join(", ")}`);
+    assert.strictEqual(git(f.home, "show", `${branches[0]}:local.txt`).trim(), "local commit");
   });
 
   it("refuses a tag whose commit is not on origin/main", async () => {

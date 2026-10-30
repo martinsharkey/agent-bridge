@@ -909,6 +909,8 @@ export interface UpdaterState {
   status?: string;
   version?: string;
   reason?: string;
+  /** #69: the branch a diverged install's local changes were archived on. */
+  archiveBranch?: string;
 }
 
 /**
@@ -932,6 +934,15 @@ export function checkUpdaterState(file: string): CheckResult {
   }
   const when = st.at ? ` at ${st.at}` : "";
   if (st.result === "OK") {
+    // #69: an update that archived a diverged live install still WARNs, naming
+    // the archive branch the local changes are kept on (never deleted).
+    if (st.archiveBranch) {
+      return warn(
+        "updater",
+        `last check: ${st.status}${st.version ? ` to ${st.version}` : ""}${when}: the live install had local changes; they were archived on branch ${st.archiveBranch} and the install was reset`,
+        `the archived work is on branch ${st.archiveBranch} in the live clone; it is never deleted. Re-apply anything still needed by hand`,
+      );
+    }
     return ok("updater", `last check: ${st.status}${st.version ? ` to ${st.version}` : ""}${when}`);
   }
   const reason = st.reason || st.status;

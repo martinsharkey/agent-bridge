@@ -285,7 +285,9 @@ class Updater {
     if (r.status === "updated") {
       this.failCount = 0;
       this.alerted.clear();
-      this.writeState({ result: "OK", status: r.status, version: r.to, reason: "" });
+      // #69: an update that archived a diverged install is a success with a
+      // warning attached: doctor reports the archive branch.
+      this.writeState({ result: "OK", status: r.status, version: r.to, reason: "", ...(this._archiveBranch ? { archiveBranch: this._archiveBranch } : {}) });
       return;
     }
     if (r.status === "waiting-idle") {
@@ -481,19 +483,55 @@ class Updater {
     return path.join(path.dirname(this.stateFile), `${path.basename(this.stateFile, ".json")}-takeovers.log`);
   }
 
+  /** #69: where diverged-install corrections are audited, next to the state file. */
+  archiveLogFile() {
+    return path.join(path.dirname(this.stateFile), `${path.basename(this.stateFile, ".json")}-archive.log`);
+  }
+
+  /**
+   * #69: the live install's local main has diverged (local commits and/or
+   * uncommitted edits). Instead of refusing forever, archive the divergence to
+   * the branch `archive/live-<timestamp>` (committing any edits first so
+   * nothing is lost), then reset --hard to the release tag. The branch is
+   * never deleted. Returns the archive branch name, or null when nothing
+   * needed archiving.
+   */
+  async correctDivergedInstall(tag) {
+    const dirty = (await run("git", ["-C", this.home, "status", "--porcelain"])).trim();
+    const unpushed = (await run("git", ["-C", this.home, "rev-list", "origin/main..HEAD"])).trim();
+    if (!dirty && !unpushed) return null;
+    // Uncommitted edits must be committed on a branch to be archived: commit
+    // them first on the current state, then branch. Nothing is pushed; the
+    // branch stays local to the install.
+    if (dirty) {
+      await run("git", ["-C", this.home, "add", "-A"]);
+      await run("git", ["-C", this.home, "-c", "user.name=agent-bridge", "-c", "user.email=agent-bridge@local", "commit", "-qm", "archive: uncommitted edits from the live install"]);
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const branch = `archive/live-${stamp}`;
+    await run("git", ["-C", this.home, "branch", branch]);
+    // Reset the working tree to the release tag so the update can proceed.
+    await run("git", ["-C", this.home, "reset", "--hard", tag]);
+    const what = [unpushed ? `${unpushed.split("\n").filter(Boolean).length} local commit(s)` : null, dirty ? "uncommitted edits" : null].filter(Boolean).join(" and ");
+    const line = `${new Date().toISOString()} diverged install corrected before ${tag}: ${what} archived on branch ${branch} (never deleted)\n`;
+    this.log(`diverged live install: ${what} archived on ${branch}; reset to ${tag}`);
+    try {
+      fs.mkdirSync(path.dirname(this.archiveLogFile()), { recursive: true });
+      fs.appendFileSync(this.archiveLogFile(), line);
+    } catch (e) { this.log(`archive log write failed: ${e.message}`); }
+    return branch;
+  }
+
   async apply(tag, current) {
     const origin = (await run("git", ["-C", this.home, "remote", "get-url", "origin"])).trim();
-    // F2: the live clone is someone's working copy. Refuse to touch it when it has
-    // uncommitted changes, or local commits that origin/main does not have.
-    const dirty = (await run("git", ["-C", this.home, "status", "--porcelain"])).trim();
-    if (dirty) {
-      this.log(`refusing to update ${this.home}: uncommitted changes:\n${dirty}`);
-      return { status: "local-changes", current, latest: tag };
-    }
-    const unpushed = (await run("git", ["-C", this.home, "rev-list", "origin/main..HEAD"])).trim();
-    if (unpushed) {
-      this.log(`refusing to update ${this.home}: local commits not on origin/main:\n${unpushed}`);
-      return { status: "local-changes", current, latest: tag };
+    // #69: a diverged live install (local commits or edits) is corrected, not
+    // refused: the divergence is archived to archive/live-<timestamp> (never
+    // deleted), the tree is reset to the release tag, and the correction is
+    // audited. doctor reports a WARN naming the archive branch.
+    const archiveBranch = await this.correctDivergedInstall(tag);
+    if (archiveBranch) {
+      this._archiveBranch = archiveBranch;
+      try { this.broadcast?.(`UPDATE CORRECTED ${tag}: the live install had local changes; archived on branch ${archiveBranch} (never deleted) and reset to ${tag}.`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
     }
     // F2: refuse a tag whose commit is not on origin/main (e.g. an orphan tag).
     try {
@@ -534,6 +572,25 @@ class Updater {
       this.log(`${tag} failed build/tests in staging; staying on ${current}${failing ? ` (failing test: ${failing})` : ""}; output saved to ${outFile}`);
       const reason = failing ? `staged tests failed: ${failing} (full output: ${outFile})` : `staged build/tests failed (full output: ${outFile})`;
       return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile };
+    }
+    // #69: carry every archive/live-* branch (this run's and any older one)
+    // into the staged clone so it survives the swap and stays reachable in the
+    // new live install. Never deleted by any later sweep or update.
+    {
+      let archiveBranches = [];
+      try {
+        archiveBranches = (await run("git", ["-C", this.home, "branch", "--list", "archive/live-*"]))
+          .split("\n").map((l) => l.trim().replace(/^\* /, "")).filter(Boolean);
+      } catch {}
+      for (const b of archiveBranches) {
+        try {
+          const bundle = path.join(this.staging, "..", `${path.basename(this.home)}-archive.bundle`);
+          await run("git", ["-C", this.home, "bundle", "create", bundle, b]);
+          await run("git", ["-C", this.staging, "fetch", "--quiet", bundle, `${b}:${b}`]);
+          try { fs.unlinkSync(bundle); } catch {}
+          this.log(`carried archive branch ${b} into the staged clone`);
+        } catch (e) { this.log(`carrying archive branch ${b} into staging failed: ${e.message}`); }
+      }
     }
     // Never swap mid-task: wait until no seat is busy under the v0.6.2 liveness rule.
     this._waitingVersion = tag;
