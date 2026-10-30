@@ -7,7 +7,8 @@
 1. "I asked Bob to look at a model whereby the develop folder structure is separate from the the project being developed. The agent-bridge is an Innovox tool so I I need two primary folders." Names chosen: `innovox/` and `workspaces/` (#67).
 2. On where tools live: "It needs to be in the workspace with the ability to communicate within and then without with a later change." (#53)
 3. On tool config: "If it is part of the agent bridge deployment and part of the developer tools which should be separate from the project that's built using the developer tools then it should be checked into GitHub and pulled from there on agent bridge setup". (#53)
-4. Still in force: workspace isolation (#53, 2026-10-26; spec 2026-10-25 §11), no hard-coding, and no manual steps for the owner.
+4. Final ruling, 2026-10-30: "I keep saying that it's one copy per workspace because the Bob brief case is project specific and the roles are local to the workspace and not global." This supersedes the 2026-10-29 architecture plan wherever it installs the bridge once at `~/.agent-bridge` or commits `.mcp.json` pointing at `${HOME}`.
+5. Still in force: workspace isolation (#53, 2026-10-26; spec 2026-10-25 §11), no hard-coding, and no manual steps for the owner.
 
 ## 2. The layout
 
