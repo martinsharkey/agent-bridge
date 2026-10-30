@@ -474,6 +474,13 @@ async function activate(context) {
     api.on("taskActive", (taskId) => {
       state = "busy";
       if (current && taskId === current.taskId) {
+        // #29: the task going active again means the host answered the ask
+        // itself (auto-approved command): nothing is pending any more.
+        if (current.pendingApproval) {
+          current.pendingApproval = null;
+          current.approvalSince = null;
+          recordPendingApproval();
+        }
         current.waitingSince = null;
         current.approvalNotified = false;
         // Task 4: the host task started for the bridge request.
@@ -609,7 +616,22 @@ async function activate(context) {
       try { mb.appendJournal(ws, SEAT, { kind, source: "bridge", ...input }); } catch {}
     };
     api.on("message", ({ taskId, message }) => {
-      if (!current || !isTracked(taskId) || !message || message.partial) return;
+      if (!current || !isTracked(taskId) || !message) return;
+      // #29: a partial message is streaming output from a command the host is
+      // already running — proof the ask was answered (auto-approved), never a
+      // pending approval. Liveness is updated before the early return.
+      if (message.partial) {
+        current.lastAt = Date.now();
+        if (current.pendingApproval) {
+          current.pendingApproval = null;
+          current.approvalSince = null;
+          current.waitingSince = null;
+          current.approvalNotified = false;
+          recordPendingApproval();
+          log(`pending approval cleared: task ${taskId} is streaming output (host answered the ask itself)`);
+        }
+        return;
+      }
       current.lastAt = Date.now();
       // v0.6.6 lease: any new step resumes the stall clock immediately (the
       // tick would otherwise only notice on its next pass).
