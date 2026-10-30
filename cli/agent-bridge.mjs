@@ -309,6 +309,20 @@ else if (cmd === "cancel") {
   out(mb.cancelRequest(ws, seat, a1, a2 || "cancelled by requester"));
   process.exit(0);
 }
+// v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
+// agent-bridge decide <requestId> approve|reject <hash> [reason]
+else if (cmd === "decide") {
+  const seat = me || mb.HUMAN_SEAT;
+  const decision = a2;
+  const hash = a3;
+  const reason = argv.slice(5).join(" ");
+  if (decision !== "approve" && decision !== "reject") {
+    console.error("agent-bridge: decide takes approve|reject as its second argument");
+    process.exit(64);
+  }
+  out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
+  process.exit(0);
+}
 else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
@@ -502,6 +516,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

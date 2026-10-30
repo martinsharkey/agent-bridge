@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.6 (2026-10-30)
+
+The lead approves a worker's waiting prompt through the bridge, and stuck requests are flagged (brief v066; owner's words: "i also asked for a way to allow you to click the run request on zoo"). Zoo waited 17 hours on one `npm test` approval.
+
+- Zoo 3.93 read log first: `pressPrimaryButton`/`pressSecondaryButton` are webview invokes on the extension's exported API (`approveCurrentAsk` also exists); `tool`/`command`/`use_mcp_server` asks are answered by the primary button (corpora/vendor/zoo-code/observed/approve-buttons-3.93.md).
+- The `zoo-approval` alert now carries `approvalHash`: the sha256 of the exact pending prompt (the kind plus the full detail), with the decide command line spelled out in the alert.
+- New `decide` MCP tool and `agent-bridge decide <requestId> approve|reject <hash> [reason]` CLI: only the request's issuer or the policy `lead` seat (or the human seat at the CLI) may decide; anything else is refused and audited (`approval-decide-refused`). An applied decision is audited (`approval-decided`) and journaled as a `decision` entry, and the worker is told who decided and why.
+- The doorbell applies a decision only while the prompt with that hash is still the one waiting — an equality check on the hash, no text matching, no command classification. A changed or gone prompt gives `NOT APPLIED` and nothing is pressed.
+- Owner-only commands are never pressed: a pending command starting with `git push`, `git merge`, `git tag`, `git rebase`, `git reset` or `--force`, or containing `--no-verify`, gives `REFUSED: owner-only` at decide time and raises an owner notification while it waits. Fixed list, per the owner's brief.
+- Lease: a request busy with no new step for N minutes, or waiting on an approval for M minutes, sends the requester one `possibly stuck` message; the next only after progress resumes. Defaults N=30, M=10, configurable in policy.json as `lease.stepMinutes` / `lease.approvalMinutes` (validated; both positive minutes).
+
+Tests: 231/231 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
+
 ## 0.6.5 (2026-10-29)
 
 v0.6.5 finish (three worktrees merged) plus v0.7.0 stage 1:

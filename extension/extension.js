@@ -408,6 +408,64 @@ async function activate(context) {
       const top = topTask();
       return restoredIdle(top) ? "attached" : `waiting: host task ${top ?? "?"} open`;
     }
+    // v0.6.6: the pending-approval hash (sha256 of kind:detail, computed by the
+    // mailbox copy), the recorded decision the issuer/lead made, and the lease
+    // (one "possibly stuck" message per stall). See brief v066.
+    const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
+    const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
+    function recordPendingApproval() {
+      if (!current || !current.pendingApproval) { try { fs.unlinkSync(approvalFile); } catch {} return; }
+      try {
+        fs.writeFileSync(approvalFile, JSON.stringify({
+          requestId: current.msg.id,
+          kind: current.pendingApproval.kind,
+          text: `${current.pendingApproval.kind}:${current.pendingApproval.detail}`,
+        }));
+      } catch {}
+    }
+    /** Apply a recorded decision: press the button only while the prompt with
+     * that hash is still the one waiting; never press an owner-only command. */
+    async function applyDecision() {
+      let dec;
+      try { dec = JSON.parse(fs.readFileSync(decisionFile, "utf8")); } catch { return; }
+      try { fs.unlinkSync(decisionFile); } catch {}
+      if (!current || !dec || dec.requestId !== current.msg.id || !current.pendingApproval) {
+        log(`decision not applied: no matching pending approval for request ${dec && dec.requestId}`);
+        try {
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}, hash ${String(dec.hash).slice(0, 12)}); nothing was pressed.`, { subject: "decision-not-applied" });
+        } catch {}
+        return;
+      }
+      const hash = String(dec.hash);
+      const nowHash = mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail);
+      if (hash !== nowHash) {
+        log(`decision not applied: prompt changed (had ${hash.slice(0, 12)}, now ${nowHash.slice(0, 12)})`);
+        try {
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}); nothing was pressed.`, { subject: "decision-not-applied" });
+        } catch {}
+        return;
+      }
+      const pendingText = `${current.pendingApproval.kind}:${current.pendingApproval.detail}`;
+      if (mb.ownerOnly && mb.ownerOnly(pendingText)) {
+        log(`decision refused: owner-only command pending (${current.pendingApproval.detail.slice(0, 60)})`);
+        notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT}'s pending approval is an owner-only command and was not pressed: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
+        return;
+      }
+      try {
+        if (dec.decision === "approve") await api.pressPrimaryButton();
+        else await api.pressSecondaryButton();
+        log(`pressed ${dec.decision} for request ${dec.requestId} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
+        current.pendingApproval = null;
+        current.approvalPressedAt = Date.now();
+        current.approvalNotified = false;
+        recordPendingApproval();
+        try {
+          mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT}: your pending approval was ${dec.decision === "approve" ? "APPROVED" : "REJECTED"} by ${dec.by}${dec.reason ? ` (${dec.reason})` : ""}; the task continues.`, { subject: "approval-decided" });
+        } catch {}
+      } catch (e) {
+        log(`pressing ${dec.decision} failed: ${e && e.message ? e.message : e}`);
+      }
+    }
     let lastTickError = null;
     // A task that becomes interactive is waiting for the user: an approval
     // click, a follow-up question, or (when finished) result acceptance. Start
@@ -423,16 +481,25 @@ async function activate(context) {
     api.on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message || message.partial) return;
       current.lastAt = Date.now();
+      // v0.6.6 lease: any new step resumes the stall clock immediately (the
+      // tick would otherwise only notice on its next pass).
+      current.stallNotified = false;
       // Waiting for a human approval → blocked, with the kind (Task 4).
       if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
       // #48: the exact command or question, never a truncation — the requester
       // must be able to judge the approval from the alert alone.
+      const wasPending = Boolean(current.pendingApproval);
       current.pendingApproval =
         message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
           ? { kind: message.ask, detail: message.text ?? "" }
           : null;
+      // v0.6.6 lease: the clock for an approval-wait stall starts when the
+      // pending approval appears, not at the last step.
+      if (current.pendingApproval && !wasPending) current.approvalSince = Date.now();
+      if (!current.pendingApproval) current.approvalSince = null;
+      recordPendingApproval();
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       // Only the PARENT's completion_result finishes the request (#27): the
       // child's own completion_result precedes the parent being resumed.
@@ -593,21 +660,64 @@ async function activate(context) {
               }
             }
           } catch {}
+          // v0.6.6: apply a recorded decision before anything else; it may
+          // clear the pending approval this tick would otherwise report on.
+          await applyDecision();
           // The agent waiting on a human for >20 s (and not a forwarded
-          // question)? Tell the requester once.
+          // question)? Tell the requester once. (The delay is overridable for
+          // tests, like AGENT_BRIDGE_ABORT_GRACE_MS.)
+          const APPROVAL_NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
-          if (since && !current.question && !current.approvalNotified && Date.now() - since > 20000) {
+          if (since && !current.question && !current.approvalNotified && Date.now() - since > APPROVAL_NOTIFY_MS) {
             current.approvalNotified = true;
             // #48: the exact command or question travels in the alert.
+            // v0.6.6: the alert also carries approvalHash, the sha256 of the
+            // exact pending prompt (kind:detail), so the issuer/lead can decide
+            // through the bridge and the doorbell can verify what it presses.
+            const hash = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
+            // v0.6.6: an owner-only command waiting is owner-level news in
+            // itself — the bridge will never press it, whoever decides.
+            if (current.pendingApproval && mb.ownerOnly && mb.ownerOnly(`${current.pendingApproval.kind}:${current.pendingApproval.detail}`)) {
+              notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT} is waiting on an owner-only command the bridge will not press: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
+            }
             const what = current.pendingApproval
               ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
               : `a human action in the ${product} panel (approval or input)`;
-            mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval` });
+            const decideHow = hash ? `\n\nTo decide it through the bridge (issuer or lead only): the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject ${hash} [reason]\`.` : "";
+            mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
             // #55: an approval pending is owner-level; the owner can click it
             // in his own window. Same text as the mailbox alert, so the exact
             // command/question is here too.
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
+          }
+          // v0.6.6 lease: busy with no new step for N minutes, or waiting on an
+          // approval for M minutes, sends the requester ONE "possibly stuck"
+          // message per stall; the next one only after progress resumes.
+          // Defaults from mb.leaseDefaults(); policy.json `lease` overrides.
+          {
+            const defaults = mb.leaseDefaults();
+            const leasePol = (policyFor(ws) || {}).lease || {};
+            const stepMs = (leasePol.stepMinutes ?? defaults.stepMinutes) * 60_000;
+            const approvalMs = (leasePol.approvalMinutes ?? defaults.approvalMinutes) * 60_000;
+            const stepIdleMs = Date.now() - (current.lastAt ?? Date.now());
+            const approvalIdleMs = current.pendingApproval && current.approvalSince ? Date.now() - current.approvalSince : 0;
+            const stalled = (!current.pendingApproval && stepIdleMs > stepMs) || (current.pendingApproval && approvalIdleMs > approvalMs);
+            if (stalled && !current.question) {
+              if (!current.stallNotified) {
+                current.stallNotified = true;
+                const why = current.pendingApproval
+                  ? `still waiting for a human approval after ${Math.round(approvalIdleMs / 60000)} min`
+                  : `no new step for ${Math.round(stepIdleMs / 60000)} min`;
+                try {
+                  mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} is possibly stuck on your request ${current.msg.id}: ${why}. If it should be moving, check on it or cancel it.`, { subject: `${SEAT}-lease` });
+                  log(`lease: possibly stuck note sent for ${current.msg.id} (${why})`);
+                } catch {}
+              }
+            } else if (!stalled) {
+              // Progress resumed: the next stall may tell the requester again.
+              current.stallNotified = false;
+            }
           }
           // Answer to a forwarded question?
           if (current.question) {

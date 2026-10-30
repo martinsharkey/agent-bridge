@@ -55,6 +55,8 @@ import {
   replyTo,
   transcript,
   cancelRequest,
+  decideApproval,
+  approvalHash,
   discoverWorkspace,
   readAgentName,
   writeAgentName,
@@ -440,6 +442,34 @@ server.registerTool(
     try {
       const identity = requireSeat();
       return ok(cancelRequest(workspace, identity, messageId, reason));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.6.6: the issuer or the policy lead decides a worker's waiting approval
+// through the bridge. The doorbell applies the decision only while the prompt
+// with the given approvalHash is still the one waiting (brief v066 §1).
+server.registerTool(
+  "decide",
+  {
+    description:
+      "Approve or reject a worker's pending approval prompt (the zoo-approval alert carries its approvalHash). " +
+      "Only the request's issuer or the policy lead seat may decide; anything else is refused and audited. " +
+      "The decision is applied by the doorbell only when the waiting prompt still matches the hash; a changed or gone prompt gives NOT APPLIED. " +
+      "Owner-only commands (git push/merge/tag/rebase/reset, --no-verify, --force) are never pressed; the owner is notified instead.",
+    inputSchema: {
+      requestId: z.string().describe("The request message id whose approval is waiting"),
+      decision: z.enum(["approve", "reject"]).describe("approve presses the primary (yes) button; reject presses the secondary (no) button"),
+      reason: z.string().optional().describe("Why (given to the worker and journaled)"),
+      approvalHash: z.string().length(64).describe("The sha256 from the zoo-approval alert, of the exact pending prompt"),
+    },
+  },
+  async ({ requestId, decision, reason, approvalHash }) => {
+    try {
+      const identity = requireSeat();
+      return ok(decideApproval(workspace, identity, requestId, decision, approvalHash, reason));
     } catch (e) {
       return fail(e);
     }

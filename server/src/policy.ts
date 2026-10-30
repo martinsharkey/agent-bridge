@@ -18,6 +18,7 @@
  *     "handles": { "<seat>": "<estate-unique handle>" },
  *     "workers": { "git": "none" | "commit-only" | "full", "shell": "plain-only" | "any" },
  *     "lead": "<seat>",    // push and merge are lead-only
+ *     "lease": { "stepMinutes": 30, "approvalMinutes": 10 },  // v0.6.6: stuck-request lease
  *     "hosts": [ { ...host adapter entry... } ]  // part R: registry overrides
  *   }
  *
@@ -49,6 +50,12 @@ export interface Policy {
   };
   /** The seat that may push and merge. */
   lead?: string;
+  /**
+   * v0.6.6: the stuck-request lease. A request busy with no new step for
+   * `stepMinutes`, or waiting on an approval for `approvalMinutes`, gets the
+   * requester one "possibly stuck" message. Defaults 30 and 10.
+   */
+  lease?: { stepMinutes?: number; approvalMinutes?: number };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
   /**
@@ -75,7 +82,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "hosts", "initHosts"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "hosts", "initHosts"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -158,6 +165,23 @@ export function validatePolicy(raw: unknown): Policy {
       if (!e.mcpConfig || typeof e.mcpConfig !== "object" || typeof (e.mcpConfig as any).path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig with a path`);
     }
     out.hosts = p.hosts;
+  }
+  if (p.lease !== undefined) {
+    if (typeof p.lease !== "object" || p.lease === null || Array.isArray(p.lease)) throw new Error("lease must be an object with stepMinutes and/or approvalMinutes");
+    const l = p.lease as Record<string, unknown>;
+    for (const key of Object.keys(l)) if (key !== "stepMinutes" && key !== "approvalMinutes") throw new Error(`lease.${key} is not a known policy key (expected stepMinutes or approvalMinutes)`);
+    const minutes = (name: "stepMinutes" | "approvalMinutes"): number | undefined => {
+      if (l[name] === undefined) return undefined;
+      const v = l[name];
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error(`lease.${name} must be a positive number of minutes`);
+      return v;
+    };
+    const lease: NonNullable<Policy["lease"]> = {};
+    const step = minutes("stepMinutes");
+    if (step !== undefined) lease.stepMinutes = step;
+    const approval = minutes("approvalMinutes");
+    if (approval !== undefined) lease.approvalMinutes = approval;
+    out.lease = lease;
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {

@@ -35,6 +35,8 @@ export interface Message {
   from: string;
   to: string; // agent name or "*" for broadcast
   subject?: string;
+  /** v0.6.6: on a zoo-approval alert, the sha256 of the exact pending prompt (kind:detail). */
+  approvalHash?: string;
   body: string;
   replyTo?: string;
   /** F4: true once the request was cancelled; never delivered as new work again. */
@@ -433,7 +435,7 @@ export function sendMessage(
   from: string,
   to: string,
   body: string,
-  opts: { subject?: string; replyTo?: string; needs?: string[] } = {}
+  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string } = {}
 ): Message {
   assertName(from, "sender");
   if (to !== "*") assertName(to, "recipient");
@@ -483,6 +485,7 @@ export function sendMessage(
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     ...(fromHandle ? { fromHandle } : {}),
     ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
+    ...(opts.approvalHash ? { approvalHash: opts.approvalHash } : {}),
   };
   const sent = publish(ws, msg);
   heartbeat(ws, from);
@@ -686,6 +689,115 @@ export function cancelRequest(ws: string, by: string, messageId: string, reason 
     appendJournal(ws, msg.to, { kind: "abandoned", task: msg.id, text: `cancelled by ${by}: ${reason}`.slice(0, 500), source: "bridge", refs: [msg.id] });
   }
   return { cancelled: true, message: cancelled, reply };
+}
+
+// --- v0.6.6: the lead decides a worker's waiting approval -------------------
+//
+// The doorbell alerts the requester (and the lead) with the sha256 of the
+// exact pending prompt (kind + full detail). decideApproval authorises the
+// decision: only the request's issuer or the policy `lead` seat may decide;
+// the doorbell applies it only while the prompt with that hash is still the
+// one waiting. Every attempt — applied or refused — is audited.
+
+/** The sha256 of the exact pending prompt: the kind plus the full detail. */
+export function approvalHash(kind: string, detail: string): string {
+  return crypto.createHash("sha256").update(`${kind}:${detail}`, "utf8").digest("hex");
+}
+
+export interface ApprovalResult {
+  /** True when the doorbell pressed a button for this decision. */
+  applied: boolean;
+  /** "APPROVED …", "REJECTED …", "NOT APPLIED …" or "REFUSED: owner-only". */
+  result: string;
+  /** The requester's message id the decision was made for. */
+  requestId: string;
+}
+
+/**
+ * Record a decision on a request's pending approval and write the doorbell's
+ * instruction. Authority: the issuer or the policy lead (the owner acts from
+ * his own window; the human seat may decide too, as with cancel). The
+ * instruction is a file the doorbell consumes on its next tick: the doorbell
+ * owns the host API, this side only owns the mailbox and the audit.
+ */
+export function decideApproval(
+  ws: string,
+  by: string,
+  requestId: string,
+  decision: "approve" | "reject",
+  hash: string,
+  reason = ""
+): ApprovalResult {
+  assertName(by, "decider");
+  ensureDirs(ws);
+  const msg = allMessages(ws).find((m) => m.id === requestId);
+  if (!msg) throw new Error(`no message with id ${requestId}`);
+  const policy = loadPolicy(ws);
+  const pol = policy.error ? undefined : policy.policy;
+  const lead = pol?.lead;
+  const issuer = msg.from;
+  const authorised = by === issuer || by === lead || isHumanSeat(by);
+  if (!authorised) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, issuer, lead, approvalHash: hash, reason: "not the issuer or the lead" });
+    throw new Error(`only the request's issuer (${issuer}) or the policy lead${lead ? ` (${lead})` : ""} can decide message ${requestId}`);
+  }
+  if (decision !== "approve" && decision !== "reject") throw new Error(`decision must be "approve" or "reject", not "${decision}"`);
+  if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) throw new Error("approvalHash must be the sha256 from the approval alert");
+  // The exact prompt the doorbell records while it waits. No record, or a
+  // record whose hash differs, means the prompt has changed or gone: NOT
+  // APPLIED, and nothing is pressed (an equality check on the hash).
+  const pending = pendingText(ws, msg.to, requestId);
+  if (pending === null) {
+    return { applied: false, result: `NOT APPLIED: no pending approval is recorded for request ${requestId}; nothing was pressed.`, requestId };
+  }
+  const nowHash = crypto.createHash("sha256").update(pending, "utf8").digest("hex");
+  if (nowHash !== hash) {
+    return { applied: false, result: `NOT APPLIED: the prompt waiting now is not the one this decision was for (request ${requestId}); nothing was pressed.`, requestId };
+  }
+  // Owner-only commands are never pressed, whoever asks (fixed list, brief §2).
+  if (ownerOnly(pending)) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, approvalHash: hash, reason: "owner-only command" });
+    return { applied: false, result: `REFUSED: owner-only: ${pending}`, requestId };
+  }
+  // The doorbell's instruction, consumed on its next tick.
+  const decisionFile = path.join(bridgeRoot(ws), `decision-${msg.to}.json`);
+  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: reason.slice(0, 500), by, at: new Date().toISOString() }));
+  const what = decision === "approve" ? "APPROVED" : "REJECTED";
+  appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, messageId: requestId, decision, approvalHash: hash, reason: reason.slice(0, 500) });
+  appendJournal(ws, msg.to, { kind: "decision", task: requestId, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by } });
+  return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
+}
+
+/** The exact pending prompt text the doorbell recorded for a seat's request. */
+function pendingText(ws: string, seat: string, requestId: string): string | null {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    if (rec && rec.requestId === requestId && typeof rec.text === "string") return rec.text;
+  } catch { /* not recorded */ }
+  return null;
+}
+
+/**
+ * v0.6.6 brief §2: commands only the owner may run, so never pressed by the
+ * bridge. A fixed list (the owner's approval is recorded in the brief):
+ * git push/merge/tag/rebase/reset by first word, and --no-verify anywhere.
+ * An equality/prefix check on the exact pending text — no classification.
+ */
+export function ownerOnly(commandText: string): boolean {
+  // The recorded prompt is "kind:detail"; the command is the detail after the
+  // first colon (a kind never contains one).
+  const colon = commandText.indexOf(":");
+  const cmd = colon >= 0 ? commandText.slice(colon + 1) : commandText;
+  const words = cmd.trim().split(/\s+/);
+  const first = words[0]?.toLowerCase() ?? "";
+  const second = words[1]?.toLowerCase() ?? "";
+  if (first === "git" && ["push", "merge", "tag", "rebase", "reset"].includes(second)) return true;
+  return cmd.includes("--no-verify") || cmd.trim().startsWith("--force");
+}
+
+/** v0.6.6 lease defaults; policy.json `lease` overrides either number. */
+export function leaseDefaults(): { stepMinutes: number; approvalMinutes: number } {
+  return { stepMinutes: 30, approvalMinutes: 10 };
 }
 
 export function transcript(ws: string, limit: number): Message[] {

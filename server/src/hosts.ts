@@ -45,6 +45,8 @@ export const BRIDGE_TOOLS: readonly string[] = [
   // stage 2 (its runtime needs the owner's approval first).
   "note",
   "resume",
+  // v0.6.6: the lead decides a worker's pending approval (hash-guarded).
+  "decide",
 ];
 
 /** The tool list as a mutable array (callers must not mutate the shared one). */
