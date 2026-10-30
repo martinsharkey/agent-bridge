@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic hash embeddings for vRAG (hash-v1)."""
+"""Deterministic hash embeddings for session-memory (hash-v1)."""
 
 from __future__ import annotations
 
