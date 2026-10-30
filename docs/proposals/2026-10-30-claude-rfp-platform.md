@@ -162,3 +162,43 @@ Each step is a separate PR with the owner's approval at the plan gate.
 - Where should the network host allow-list live: the workspace layer only, or also the sector overlay?
 - Bob: is there a supported approve and reject path, or does Bob stay advise-only?
 - Is "the stricter tier wins" enough, or does the owner need an explicit per-rule override with a reason?
+
+## Amendment 1 (2026-10-30): changes accepted from the Bob Briefcase review
+
+The review is on PR #70, from claude, lead for agenticsquadtemplate. Every change it asked for is accepted. Where this section conflicts with the text above, this section wins.
+
+**Scope (owner ruling of 2026-10-30, #53: "it's one copy per workspace").** Profiles install into `<workspace>/.agent-bridge/`. Host settings are written only at workspace scope: `.bob/settings.json`, `.claude/settings.json`, and Zoo's workspace configuration. Nothing is written to user-level files. Tool paths in allow entries, such as the Backlog CLI, come from the workspace runtime registry and are never hard-coded.
+
+**Bob (vendored docs at 2.2.3; nothing read for 2.3 yet).**
+- No approve or reject call is documented, so Bob stays advise-only for the `lead` and `owner` tiers.
+- `deny` is enforced natively by a workspace `PreToolUse` hook that exits with code 2.
+- `allow` can only be granted per tool group, so Execute auto-approve stays off.
+- The org-level `DisabledAutoApprovalGroups` policy is documented as an option; the bridge doesn't write it.
+- Before C4 is built for Bob, the Bob 2.3 docs must be added to the corpus and read in full.
+
+**Packaging.**
+- `base` ships with the agent-bridge release.
+- Each sector overlay ships with the briefcase that needs it, in `products/<briefcase>/profiles/`, selected by the workspace profile.
+- `installBundle` may apply an update that tightens rules on its own. An update that loosens any rule stops for the owner.
+- Doctor reports a layer whose sha256 doesn't match the release.
+- Where an action belongs to a persona's artefact, the `owner` tier routes to that persona's named `accountableHuman`.
+
+**Tier changes.**
+| Entry | Now |
+|---|---|
+| `cat`, `head`, `tail`, `grep`, `rg` | `allow` only on hosts that check paths (Claude Code's sandbox, a Bob `PreToolUse` hook); `lead` elsewhere. Prefix matching can't see `.env` or `~`. |
+| `npm test`, `pytest` | `allow`, plus deny `rule:edit-test-or-package-scripts-then-run` without review |
+| `git push` | `lead` for the seat's own feature branch; `owner` for main, tags or other people's branches |
+| `gh pr comment`, `gh pr review` on the owner's private repos | `lead`, signed with the seat; publishing anywhere else stays `owner` |
+| `rm -rf` | deny, except `rule:delete-inside-own-tmp` (allow) |
+| `rule:image-input-to-text-only-model` | moves to the base `deny` list |
+| `rule:read-one-bid-and-write-another…` | moves to the base `deny` list as `rule:cross-workspace-read-or-write` |
+| `git reset --hard` | deny for agents; the bridge's own updater (#69) is explicitly exempt |
+
+**C1 and C3.**
+- C1 is built on the v0.7.0 per-seat journal (the `jr` events and resume), not alongside it.
+- Before C1 relies on the A2A states, the A2A spec is added to the corpus with a test query that must return it.
+- C3 requires #29 (false approval waits) to be fixed first or in the same release. The command-hash check stays mandatory.
+- Approving this proposal counts as the owner's approval of text matching that drives a decision. It is to be recorded in the owner's words, with the date.
+
+**Sequencing (replaces "Build order").** This follows the owner's rule of one bundled release, tested once. C1 and C3 (Zoo only) go into the v0.6.6/v0.7.0 bundle with #29 and #59. C2 and C4 follow once the Claude Code and Bob permission docs have been read in full at their installed versions.
