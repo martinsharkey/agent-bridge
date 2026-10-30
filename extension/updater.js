@@ -524,11 +524,37 @@ class Updater {
 
   async apply(tag, current) {
     const origin = (await run("git", ["-C", this.home, "remote", "get-url", "origin"])).trim();
+    // v0.6.7: vrag data dirs (vrag/data, vrag/.chroma, vrag/.chromadb) are
+    // STATE, not divergence. Set them aside outside the clone so the diverged
+    // -install correction below never archives or resets them away, then
+    // restore them into the live clone for the keep-loop and the migration.
+    const vragSetAside = path.join(path.dirname(this.home), `${path.basename(this.home)}-vrag-keep`);
+    const vragDirs = [];
+    for (const d of ["data", ".chroma", ".chromadb"]) {
+      const src = path.join(this.home, "vrag", d);
+      if (fs.existsSync(src)) {
+        const keep = path.join(vragSetAside, d);
+        fs.mkdirSync(vragSetAside, { recursive: true });
+        fs.renameSync(src, keep);
+        vragDirs.push({ keep, src });
+      }
+    }
+    const restoreVrag = () => {
+      for (const { keep, src } of vragDirs) {
+        try { fs.mkdirSync(path.dirname(src), { recursive: true }); fs.renameSync(keep, src); } catch (e) { this.log(`vrag data restore failed: ${e.message}`); }
+      }
+      try { if (fs.existsSync(vragSetAside) && fs.readdirSync(vragSetAside).length === 0) fs.rmdirSync(vragSetAside); } catch {}
+    };
     // #69: a diverged live install (local commits or edits) is corrected, not
     // refused: the divergence is archived to archive/live-<timestamp> (never
     // deleted), the tree is reset to the release tag, and the correction is
     // audited. doctor reports a WARN naming the archive branch.
-    const archiveBranch = await this.correctDivergedInstall(tag);
+    let archiveBranch = null;
+    try {
+      archiveBranch = await this.correctDivergedInstall(tag);
+    } finally {
+      restoreVrag();
+    }
     if (archiveBranch) {
       this._archiveBranch = archiveBranch;
       try { this.broadcast?.(`UPDATE CORRECTED ${tag}: the live install had local changes; archived on branch ${archiveBranch} (never deleted) and reset to ${tag}.`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
@@ -598,25 +624,26 @@ class Updater {
       this.log(`deferring ${tag}: a seat is still busy`);
       return { status: "deferred-busy", current, latest: tag };
     }
-    // Keep local untracked state (e.g. vrag data) by carrying over gitignored data dirs.
+    // v0.6.7 (#69 follow-up, data-loss defect): keep local untracked state by
+    // carrying over gitignored data dirs — and record the install's vrag data
+    // so migrateVragData() can move it into each workspace after the swap.
     for (const keep of ["vrag/data", "vrag/.chroma"]) {
       const src = path.join(this.home, keep);
       if (fs.existsSync(src)) fs.cpSync(src, path.join(this.staging, keep), { recursive: true });
     }
+    this._installVragDirs = ["vrag/data", "vrag/.chroma"].filter((d) => fs.existsSync(path.join(this.home, d)));
     this.cleanDir(this.previous);
     fs.renameSync(this.home, this.previous);
     fs.renameSync(this.staging, this.home);
     this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
-    // #44: post-swap repair, not plain init — session-start runs the v0.6.2
-    // self-heal (recorded hosts only, bridge-owned entries only), so an update
-    // can never add MCP configs the owner never chose. Runs on the system node
-    // with a clean env, never the extension host's electron.
+    // #44: post-swap repair, then the v0.6.7 vrag → session-memory migration.
     for (const ws of this.workspaces?.() ?? []) {
       try {
         if (this.repairCommand) await this.repairCommand(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws]);
         else await run(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws], { env: cleanEnv() });
         this.log(`repaired ${ws} (self-heal)`);
       } catch (e) { this.log(`post-swap repair of ${ws} failed: ${e.message}`); }
+      try { this.migrateVragData(ws); } catch (e) { this.log(`vrag data migration for ${ws} failed: ${e.message}`); }
     }
     // #44: install with the CLI fallback, retry until the loaded version matches.
     const notInstalled = await this.ensureVsixInstalled(tag, staged);
@@ -635,6 +662,75 @@ class Updater {
       await this.reload(tag);
     }
     return { status: "updated", from: current, to: tag };
+  }
+
+  /** Total bytes of all files under dir (0 when absent). #69 follow-up. */
+  byteCountOf(dir) {
+    let n = 0;
+    const walk = (d) => {
+      let entries;
+      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else { try { n += fs.statSync(p).size; } catch {} }
+      }
+    };
+    walk(dir);
+    return n;
+  }
+
+  /**
+   * v0.6.7 (data-loss defect found in review): vrag moved to
+   * registry/session-memory and reads <workspace>/.agent-bridge/session-memory/.
+   * Old data at <workspace>/.agent-bridge/vrag/{data,.chroma} and at the
+   * install root (vrag/{data,.chroma}, recorded in _installVragDirs) is moved
+   * there. The source is never deleted until the copy is verified (byte
+   * counts match); the move is audited in the archive log.
+   */
+  migrateVragData(ws) {
+    const sources = [];
+    // Workspace-level old layout.
+    for (const d of ["data", ".chroma"]) {
+      const src = path.join(ws, ".agent-bridge", "vrag", d);
+      if (fs.existsSync(src)) sources.push({ src, kind: d });
+    }
+    // Install-level old layout, carried through the swap.
+    for (const d of this._installVragDirs ?? []) {
+      const src = path.join(this.home, d);
+      if (fs.existsSync(src)) sources.push({ src, kind: path.basename(d) });
+    }
+    if (sources.length === 0) return;
+    const destRoot = path.join(ws, ".agent-bridge", "session-memory");
+    for (const { src, kind } of sources) {
+      const dest = path.join(destRoot, kind);
+      try {
+        const before = this.byteCountOf(src);
+        fs.cpSync(src, dest, { recursive: true });
+        const after = this.byteCountOf(dest);
+        // Verified copy: the destination holds at least the source's bytes.
+        // Never delete the source otherwise (data-loss defect).
+        if (after < before) {
+          this.log(`vrag ${kind} migration to ${dest} not verified (source ${before} bytes, destination ${after}); source kept`);
+          continue;
+        }
+        fs.rmSync(src, { recursive: true, force: true });
+        this.log(`vrag ${kind} moved to ${dest} (verified, ${before} bytes)`);
+        try {
+          fs.mkdirSync(path.dirname(this.archiveLogFile()), { recursive: true });
+          fs.appendFileSync(this.archiveLogFile(), `${new Date().toISOString()} vrag data migrated: ${src} -> ${dest} (${before} bytes, verified)\n`);
+        } catch {}
+      } catch (e) {
+        this.log(`vrag ${kind} migration failed: ${e.message}; source kept`);
+      }
+    }
+    // Remove the emptied old dir when both children are gone.
+    const oldDir = path.join(ws, ".agent-bridge", "vrag");
+    try { if (fs.existsSync(oldDir) && fs.readdirSync(oldDir).length === 0) fs.rmdirSync(oldDir); } catch {}
+    for (const d of this._installVragDirs ?? []) {
+      const p = path.join(this.home, d);
+      try { if (fs.existsSync(path.dirname(p)) && path.basename(path.dirname(p)) === "vrag" && fs.readdirSync(path.dirname(p)).length === 0) fs.rmdirSync(path.dirname(p)); } catch {}
+    }
   }
 
   async rollback() {
