@@ -2,7 +2,7 @@
 
 **Lead:** opstrading. **Status:** draft. Nothing is applied until Martin approves the final text.
 
-**Why v2.** Martin, relayed verbatim by ukhsa-response, 2026-10-24: *"I want us to have a common set
+**Why v2.** Martin, relayed verbatim by ws-a, 2026-10-24: *"I want us to have a common set
 of rules for coding and working in the workspace and align them with the ibm adlc so we might need
 to ensure zoo, Claude and other agents have a similar set of global rules and then they can have
 their own specific workspace rules that may have more custom and local rules. I don't want Claude
@@ -17,7 +17,7 @@ zoo and agent bridge to have a totally different set."*
 
 **Sources folded in:**
 - ruling 4 (all ten sections, nothing dropped);
-- ukhsa-response §1-§9;
+- ws-a §1-§9;
 - opstrading C1-C10;
 - agentic-squad AS1-AS6, with their agreed amendments;
 - bob-briefcase B1-B3.

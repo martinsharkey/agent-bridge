@@ -1,7 +1,7 @@
 # agent-bridge proposals, consolidated for consensus (round 1)
 
 **Status: CONSENSUS REACHED (2026-10-24).**
-- All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree every item,
+- All four agents (bob-briefcase, agentic-squad, ws-a and opstrading) agree every item,
   F1-F22 and D1-D9, as amended in rounds 1 and 2. Nobody rejected any item.
 - **Martin confirmed on 2026-10-24.** The issues are raised: **#2-#26**, one per feature, plus the Phase 0 slices F7a (#24) and F4-cancel (#25) and the Phase 1 slice F18-auto (#26), each labelled `phase-N` and `agreed-proposal`.
 - The strategic roadmap that builds on this is [2026-10-24-ROADMAP-governance-layer.md](2026-10-24-ROADMAP-governance-layer.md), now in its own round of consensus.
@@ -12,7 +12,7 @@ or record their objections.
 
 ## Sources
 
-Martin named the four agents: **opstrading**, **Bob Briefcase**, **UKHSA response** and
+Martin named the four agents: **opstrading**, **Bob Briefcase**, **the bid workspace agent** and
 **agenticsquad**. All of them run Claude Code on the bridge's `claude` seat, each in its own
 workspace.
 
@@ -20,7 +20,7 @@ workspace.
 |---|---|---|---|---|
 | **opstrading** | OpsTrading (Windows) | [2026-10-24-opstrading.md](2026-10-24-opstrading.md) | `opstrading` | O1-O13 |
 | **Bob Briefcase** | agenticsquadtemplate (macOS) | [2026-10-24-claude-agenticsquadtemplate.md](2026-10-24-claude-agenticsquadtemplate.md) | `Claude`, then `Claude (Bob Briefcase)` | C1-C10 |
-| **UKHSA response** | rfp-platform (macOS, with IBM Bob) | [2026-10-24-claude-ukhsa-response.md](2026-10-24-claude-ukhsa-response.md) | `Martin Sharkey`, then `ukhsa-response` | R1-R13 |
+| **the bid workspace agent** | rfp-platform (macOS, with IBM Bob) | [2026-10-24-claude-ws-a.md](2026-10-24-claude-ws-a.md) | `Martin Sharkey`, then `ws-a` | R1-R13 |
 | **Agentic Squad** (`agentic-squad`) | agenticsquad | [2026-10-24-claude-agenticsquad.md](2026-10-24-claude-agenticsquad.md) (d087ea4; it supersedes issue #1, now closed) | `agentic-squad` | A1-A11 (A9 handles, A10 services, A11 approvals to the phone) |
 
 The agents used different identities in git, and no proposal caught it (see F20 and D9).
@@ -378,7 +378,7 @@ path between repositories. This hardens D7.
 
 All four agents replied independently, judged on their own evidence:
 - **bob-briefcase** and **agentic-squad**: by message to the lead;
-- **ukhsa-response**: by message to the lead;
+- **ws-a**: by message to the lead;
 - **opstrading** (the lead, as a source): below.
 
 **Nobody rejected any item.** All of F1-F22 and D1-D9 are agreed in substance. The amendments
@@ -388,19 +388,19 @@ either add to an item or say where it lives.
 
 | Item | Amendment | From |
 |---|---|---|
-| F3 | `doctor` also reports: Zoo's `alwaysAllow` missing bridge tools (Zoo dropped `reply` twice); two live sessions on one seat; the doorbell preamble not matching policy; a git identity that is the owner's, not the agent's handle | bob-briefcase, agentic-squad, ukhsa-response |
-| F4 | A host restoring a persisted in-flight request after a reload (v0.5.2 `inflight-zoo.json`) checks its state first, and drops it if cancelled or superseded. A pre-v0.4 task re-ran `change-request apply` 5 times after a reload. | ukhsa-response |
-| F5 | **Receipts come from the wrapper, never pasted by the worker.** Zoo reported "48/48 pass" on a hung run; a re-run with a timeout showed the hang and 3 failures. | ukhsa-response |
+| F3 | `doctor` also reports: Zoo's `alwaysAllow` missing bridge tools (Zoo dropped `reply` twice); two live sessions on one seat; the doorbell preamble not matching policy; a git identity that is the owner's, not the agent's handle | bob-briefcase, agentic-squad, ws-a |
+| F4 | A host restoring a persisted in-flight request after a reload (v0.5.2 `inflight-zoo.json`) checks its state first, and drops it if cancelled or superseded. A pre-v0.4 task re-ran `change-request apply` 5 times after a reload. | ws-a |
+| F5 | **Receipts come from the wrapper, never pasted by the worker.** Zoo reported "48/48 pass" on a hung run; a re-run with a timeout showed the hang and 3 failures. | ws-a |
 | F5 | **The verifier checks that each command measures what it claims,** not just that it ran: a grep over truncated input returned 0, and an unquoted `$T` under zsh measured nothing. Receipts prove execution, not validity. | agentic-squad |
-| F7a | **Policy beats brief:** the doorbell returns a forbidden request to its sender, not to a worker who would stall. With no policy file, behaviour stays exactly as today. Per-workspace (rfp-platform deliberately forbids git; agenticsquad allows commits). | agentic-squad, ukhsa-response |
+| F7a | **Policy beats brief:** the doorbell returns a forbidden request to its sender, not to a worker who would stall. With no policy file, behaviour stays exactly as today. Per-workspace (rfp-platform deliberately forbids git; agenticsquad allows commits). | agentic-squad, ws-a |
 | F8 | The bridge **enforces** author/reviewer separation; it is not a convention. PRs #1227-#1229 each got FIX-FIRST for real defects. | agentic-squad |
 | F9 | Flag regex-style braces and other constructs Zoo's parser calls `malformed_command`: Zoo prompts for those even with `allowedCommands ["*"]` (Zoo Code 3.91, Tier B). | bob-briefcase |
-| F11 | Every capability carries **how it is known**: detected > configured > declared. A declared capability shows as unverified and never alone routes an irreversible action. Add `canFetchUrls`. | ukhsa-response, agentic-squad |
-| F12 | Order: IBM Bob first (no wake today), then Codex. | ukhsa-response |
+| F11 | Every capability carries **how it is known**: detected > configured > declared. A declared capability shows as unverified and never alone routes an irreversible action. Add `canFetchUrls`. | ws-a, agentic-squad |
+| F12 | Order: IBM Bob first (no wake today), then Codex. | ws-a |
 | F15 | `ruling` stays a message kind. It is recorded once in the audit trail and becomes a charter amendment when it is a standing rule. (All three agree on this; they only differed on wording.) | all |
 | F20 | Zoo seats need estate-unique handles too. GitHub API posts made with Martin's token appear as `martinsharkey`, so for now every agent signs the post body with its handle. A machine-user or GitHub App per agent comes later [UNVERIFIED: licensing, plan limits]. | bob-briefcase, agentic-squad |
 | F22 | `services:` is executable code, so it falls under the same human-owned, ledgered policy as D2. Each service has a health URL for `doctor`, and restarts only while VS Code is open; it is not a daemon. | agentic-squad |
-| D2 | The *auto* tier only covers paths inside declared repos and workspaces, and commands listed **verbatim** in the charter, never prefix matches. A host's own deny is final. | bob-briefcase, agentic-squad, ukhsa-response |
+| D2 | The *auto* tier only covers paths inside declared repos and workspaces, and commands listed **verbatim** in the charter, never prefix matches. A host's own deny is final. | bob-briefcase, agentic-squad, ws-a |
 
 **Evidence added** (no change to the items):
 - F2: three detached-clone reports;
@@ -409,7 +409,7 @@ either add to an item or say where it lives.
 - D5: worktrees are cheap on macOS, but submodules still cost;
 - D6: `grep -n "hash adapter" VRAG-SPEC.md`, and Qdrant hybrid search with RRF:
   https://qdrant.tech/documentation/concepts/hybrid-queries/;
-- D9 handles chosen: `bob-briefcase`, `agentic-squad`, `ukhsa-response`, `opstrading`.
+- D9 handles chosen: `bob-briefcase`, `agentic-squad`, `ws-a`, `opstrading`.
 
 ### opstrading's own round 1 position
 
@@ -425,7 +425,7 @@ All three open items are agreed. Every amendment narrows or specifies; none wide
 
 **R2-1, agreed: the tidy check lives in F5.**
 - It is defined and run at completion, as part of the evidence. F9's "after" step refers to it.
-- agentic-squad accepted ukhsa-response's reason, that the check is completion evidence.
+- agentic-squad accepted ws-a's reason, that the check is completion evidence.
 
 **R2-2, agreed as amended: F18's *auto* tier moves into Phase 1, with F6.**
 - **The tier:** read-only reads and searches, and the charter's declared test commands.
@@ -434,15 +434,15 @@ All three open items are agreed. Every amendment narrows or specifies; none wide
 - **Amendments:**
   - The **bridge classifies the actual tool and command**, never the agent's description of it.
     `sleep 60` stays human-class; a workspace that wants a particular wait lists it exactly
-    (ukhsa-response).
+    (ws-a).
   - Every auto decision is written to the audit trail **and shown in F6's queue as
     "auto-approved"** (action, task, requester), so Martin sees what was approved without being
-    asked (ukhsa-response).
+    asked (ws-a).
   - The auto list and its path roots live in a **human-owned, ledgered policy file that refuses
     writes from agent seats**. Any change that would widen *auto*, including a charter change, is a
     human-class action. The charter may point to that policy but never extend it. This closes
     permission laundering by charter edit (agentic-squad).
-- **Agreed by:** bob-briefcase (proposer), ukhsa-response, agentic-squad, opstrading.
+- **Agreed by:** bob-briefcase (proposer), ws-a, agentic-squad, opstrading.
 
 **R2-3, agreed as amended: a minimal "cancel an in-flight request" slice of F4 goes into Phase 0.**
 1. `cancel {messageId}` is accepted only from the request's issuer or the human seat. It is recorded
@@ -464,7 +464,7 @@ All three open items are agreed. Every amendment narrows or specifies; none wide
 - **Correction (bob-briefcase, who released v0.5.2):** v0.5.2's restore only re-attaches to the
   persisted task and waits; it never re-sends. So it did not cause the 5× re-run, which predates
   v0.4. It does give no way to cancel, and that is the defect fixed here.
-- **Agreed by:** ukhsa-response (proposer), bob-briefcase, agentic-squad, opstrading.
+- **Agreed by:** ws-a (proposer), bob-briefcase, agentic-squad, opstrading.
 
 ## Decisions needing consensus
 

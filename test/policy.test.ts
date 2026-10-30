@@ -125,7 +125,7 @@ describe("workspace policy file (F7a/F20)", () => {
     const ws = tmpWs();
     writePolicy(ws, {
       workspace: "rfp-platform",
-      handles: { claude: "ukhsa-response", zoo: "ukhsa-response/zoo" },
+      handles: { claude: "ws-a", zoo: "ws-a/zoo" },
       workers: { git: "none", shell: "plain-only" },
       lead: "claude",
     });
@@ -175,10 +175,10 @@ describe("workspace policy file (F7a/F20)", () => {
     assert.deepStrictEqual(p.handles, { claude: "bob-briefcase", zoo: "bob-briefcase/zoo" });
     p.owner = "Martin Sharkey";
     fs.writeFileSync(policyFile(ws), JSON.stringify(p, null, 2));
-    execFileSync(process.execPath, [cli, "init", ws, "--handle", "bob=ukhsa-response"]);
+    execFileSync(process.execPath, [cli, "init", ws, "--handle", "bob=ws-a"]);
     p = JSON.parse(fs.readFileSync(policyFile(ws), "utf8"));
     assert.strictEqual(p.owner, "Martin Sharkey", "other keys are never overwritten");
-    assert.strictEqual(p.handles.bob, "ukhsa-response", "handles merge");
+    assert.strictEqual(p.handles.bob, "ws-a", "handles merge");
     assert.strictEqual(p.handles.zoo, "bob-briefcase/zoo");
     let failed = false;
     try {

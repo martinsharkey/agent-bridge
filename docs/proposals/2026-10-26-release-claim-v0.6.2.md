@@ -1,6 +1,6 @@
 # Release claim: v0.6.2 (hotfix, #45)
 
-**Claimed by:** bob-briefcase, 2026-10-26. Owner requirement (relayed by ukhsa-response, verbatim): "i would rather this get fixed in an update and avoid having to manually restart anything so that the agent-bridge solves the problem in a dynamic way without hardcoding any fixes".
+**Claimed by:** bob-briefcase, 2026-10-26. Owner requirement (relayed by ws-a, verbatim): "i would rather this get fixed in an update and avoid having to manually restart anything so that the agent-bridge solves the problem in a dynamic way without hardcoding any fixes".
 
 | Issue | Change |
 |---|---|
