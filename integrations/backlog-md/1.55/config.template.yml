@@ -1,0 +1,18 @@
+# Board-model config template shipped by the agent-bridge Backlog.md bundle.
+# Only the keys listed in install.json `configKeys.keys` are merged into the
+# workspace's backlog/config.yml. Per-workspace keys (project_name,
+# task_prefix, default_port, ...) are never touched.
+statuses: ["Backlog", "To Do", "In Progress", "In Review", "Done"]
+labels: ["gate", "blocked", "needs-approval", "adlc-plan", "adlc-build", "adlc-test-release", "adlc-deploy", "adlc-operate", "adlc-monitor", "resolution-wont-do", "resolution-duplicate"]
+types: ["task", "feature", "bug", "enhancement", "chore", "docs", "spike", "epic"]
+definition_of_done:
+  - "Acceptance criteria have linked observed evidence; unverified claims are labelled."
+  - "An independent reviewer has checked the owned changes and recorded findings."
+  - "Relevant tests and user-facing evidence are linked to the exact candidate."
+  - "Migration, rollback and residual risks are documented where applicable."
+  - "Required owner approval is recorded; task status alone grants no authority."
+# Safe defaults for a single-user workspace (design section 13).
+auto_open_browser: false
+remote_operations: false
+auto_commit: false
+check_active_branches: false

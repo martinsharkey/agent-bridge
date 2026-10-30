@@ -29,6 +29,10 @@
       {
         "command": "agentBridge.rollback",
         "title": "Agent Bridge: Roll back to previous version"
+      },
+      {
+        "command": "agentBridge.openBoard",
+        "title": "Agent Bridge: Open delivery board"
       }
     ],
     "configuration": {
@@ -38,6 +42,16 @@
           "type": "boolean",
           "default": false,
           "description": "Ask before reloading the window after a self-update. When false (default), the bridge reloads by itself once every doorbell host is idle."
+        },
+        "agentBridge.board.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the Backlog.md delivery board in the IDE's built-in browser on first install and when the workspace starts with the backlog MCP server configured (once per window)."
+        },
+        "agentBridge.board.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the workspace's pinned 'backlog browser --no-open' when nothing listens on the configured port. The board is never opened in the system browser unasked."
         }
       }
     }

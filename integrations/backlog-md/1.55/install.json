@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "host": "backlog-md",
+  "minVersion": "1.55.0",
+  "configKeys": {
+    "file": "backlog/config.yml",
+    "template": "config.template.yml",
+    "keys": ["statuses", "labels", "types", "definition_of_done", "auto_open_browser", "remote_operations", "auto_commit", "check_active_branches"]
+  },
+  "documents": [
+    { "from": "assets/documents/doc-1 - How-this-board-works.md", "to": "backlog/docs/guides/board/doc-1 - How-this-board-works.md" },
+    { "from": "assets/documents/doc-2 - ADR-template.md", "to": "backlog/docs/guides/board/doc-2 - ADR-template.md" }
+  ]
+}
