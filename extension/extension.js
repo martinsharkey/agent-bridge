@@ -180,6 +180,93 @@ async function activate(context) {
   const policy = policyFor(ws);
   const BRIDGE_TOOLS = hostsMod.toolsList();
 
+  // --- DEL-21: Backlog.md board auto-open (design section 7) ----------------
+  // On first install of the backlog-md bundle and whenever the workspace
+  // starts with the backlog MCP server configured, start the pinned
+  // `backlog browser --no-open` if nothing listens, then open the board once
+  // per window in the built-in browser. Workspace settings switch it off.
+  try {
+    const boardOpen = require("./board-auto-open.js");
+    const { spawn } = require("node:child_process");
+    const http = require("node:http");
+    const boardCfg = vscode.workspace.getConfiguration("agentBridge");
+    const urlOf = () => {
+      try {
+        const text = fs.readFileSync(path.join(ws, "backlog", "config.yml"), "utf8");
+        const m = /^default_port:\s*(\d+)\s*$/m.exec(text);
+        return `http://127.0.0.1:${m ? Number(m[1]) : 6420}/`;
+      } catch { return "http://127.0.0.1:6420/"; }
+    };
+    // The workspace starts with the backlog MCP server configured: any
+    // workspace-level MCP config naming it counts. The extension never
+    // needs to see the MCP process itself (design section 7).
+    const readMcpConfigured = (root) => {
+      const files = [".vscode/mcp.json", ".bob/mcp.json", ".cursor/mcp.json", ".roo/mcp.json"];
+      for (const f of files) {
+        try {
+          const cfg = JSON.parse(fs.readFileSync(path.join(root, ...f.split("/")), "utf8"));
+          if ((cfg.mcpServers ?? cfg.servers ?? {}).backlog) return true;
+        } catch { /* absent or not JSON */ }
+      }
+      return false;
+    };
+    const boardCtl = boardOpen.makeBoardAutoOpen({
+      ws,
+      config: boardCfg,
+      workspaceState: context.workspaceState,
+      probe: {
+        // Detection: the page must answer AND look like our board. The
+        // /api/config endpoint is observed, not documented, so the shape is
+        // kept tolerant (any 127.0.0.1 page answering with board content).
+        isBoardUp: (url) => new Promise((resolve) => {
+          try {
+            const req = http.get(url, { timeout: 1500 }, (res) => {
+              let body = "";
+              res.on("data", (c) => { body += c; if (body.length > 65536) res.destroy(); });
+              res.on("end", () => resolve(Boolean(body && /backlog/i.test(body))));
+              res.on("error", () => resolve(false));
+            });
+            req.on("error", () => resolve(false));
+            req.on("timeout", () => { req.destroy(); resolve(false); });
+          } catch { resolve(false); }
+        }),
+      },
+      startServer: (cmd, args) => new Promise((resolve) => {
+        try {
+          const child = spawn(cmd, args, { cwd: ws, stdio: "ignore" });
+          doorbellDisposers.push(() => { try { child.kill(); } catch {} });
+          resolve({ ok: true });
+        } catch (e) { resolve({ ok: false, error: String(e && e.message ? e.message : e) }); }
+      }),
+      hasSimpleBrowser: (() => {
+        try { return vscode.extensions.all.some((e) => String(e.id).toLowerCase() === "vscode.simple-browser"); } catch { return false; }
+      })(),
+      showInBrowser: async (url) => { await vscode.commands.executeCommand("simpleBrowser.show", url, { preserveFocus: true }); },
+      openExternal: async (url) => { await vscode.env.openExternal(vscode.Uri.parse(url)); },
+      notify: (message, action) => {
+        try {
+          vscode.window.showInformationMessage(message, ...(action ? [action] : [])).then((pick) => {
+            if (pick === "Open") vscode.env.openExternal(vscode.Uri.parse(urlOf()));
+          }, () => {});
+        } catch {}
+      },
+      boardUrl: urlOf,
+      log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
+    });
+    context.subscriptions.push(
+      vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()),
+    );
+    // First run is detected when the install check bootstrapped backlog/.
+    let firstInstall = false;
+    try {
+      const st = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "integrations", "backlog-md.json"), "utf8"));
+      firstInstall = Boolean(st && st.configKeys && Object.keys(st.configKeys).length);
+    } catch { /* never installed here */ }
+    boardCtl.ensure({ firstInstall, mcpConfigured: readMcpConfigured(ws) }).catch(() => {});
+  } catch (e) {
+    out.appendLine(`board auto-open not started: ${e && e.message ? e.message : e}`);
+  }
+
   // --- bob-api hosts (IBM Bob IDE): own adapter, see ./bob-wake.js ---------
   // Started before the roo-family search so a window with only Bob still gets
   // a doorbell for the bob seat.
