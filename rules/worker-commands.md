@@ -84,7 +84,7 @@ Compound commands (pipes, `&&`, `;`, `2>&1`) are never allow-listed. Workers spl
 
 ## 8. Each workspace
 - The effective allow list is this shared list plus the workspace's own additions in its `policy.json`, such as a document build or its own test scripts. A workspace that doesn't list a shared command has not forbidden it.
-- A workspace may forbid more than these rules, never less. No workspace allow entry may begin with a §2 entry. The exception is the bare-command entries (bare `git`, `python`, `powershell` and `node`), which forbid only the command with no arguments. So `git push origin x` and `rm tmp/` are refused, while `git grep` and `node scripts/x.js` are allowed. doctor FAILs a policy that has a refused entry, and the bundle `policyKeys` merge refuses it. Its tests cover both cases.
+- A workspace may forbid more than these rules, never less. No workspace allow entry may begin with a §2 entry. The exception is the bare-command entries (bare `git`, `python`, `powershell` and `node`), which forbid only the command with no arguments. So `git push origin x` and `rm tmp/` are refused, while `git grep` and `node scripts/x.js` are allowed. Prefixes are compared word by word, not character by character, so `python3 -m pytest` does not begin with `python`. doctor FAILs a policy that has a refused entry, and the bundle `policyKeys` merge refuses it. Its tests cover both cases.
 - doctor reports any drift between the policy and the worker's live list.
 - An exception to these rules goes to the owner.
 
