@@ -20,6 +20,14 @@
 - A spawn `error` is reported as `{ok:false}` and logged; it is not silent.
 - The tool id and version come from the registry.
 - Every timer stops with the doorbell's `stop()`, so a hot swap leaves no orphan watchdog.
+- Cross-check against the reference workspace's supervisor tests, received 2026-10-31. Cover the cases that apply to the extension:
+  - a board already up is left alone;
+  - a board that is down is started once, then waited for until it answers;
+  - a started server that never answers is killed and retried on the next pass;
+  - a board that goes down later is recovered with a second start;
+  - the server command is the pinned CLI, `browser --no-open --port P`, local only, with the workspace root as `cwd`;
+  - the port comes from the backlog config, defaulting to 6420.
+- Their `tasks.json` and `folderOpen` cases don't apply, because the extension's own activation replaces them.
 
 ## Rules
 - **Worktree:** `dev/ab-wt-v067`, `feat/v067`.
