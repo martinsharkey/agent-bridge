@@ -23,6 +23,40 @@ const OUTPUT_INLINE_CAP = 512;
 export function journalFile(ws, seat) {
     return path.join(bridgeRoot(ws), "journal", `${seat}.jsonl`);
 }
+/**
+ * v0.6.9 Part 1 (#31, brief v069-stage1-gaps): the journal write-failure
+ * record, `<workspace>/.agent-bridge/journal/write-failures.jsonl`. Spec §8:
+ * "Journal write fails | The action proceeds; the failure is audited and
+ * shown by doctor; never blocks the agent." One JSON line per failure:
+ * {ts, seat, error}. Plain appendFileSync (best effort; never throws).
+ */
+export function journalWriteFailuresFile(ws) {
+    return path.join(journalDir(ws), "write-failures.jsonl");
+}
+/** Record a journal write failure (v0.6.9 Part 1). Best effort: never throws. */
+export function recordJournalWriteFailure(ws, seat, error) {
+    try {
+        const message = error instanceof Error ? `${error.message}` : String(error);
+        fs.mkdirSync(journalDir(ws), { recursive: true });
+        fs.appendFileSync(journalWriteFailuresFile(ws), `${JSON.stringify({ ts: new Date().toISOString(), seat, error: message })}\n`);
+    }
+    catch {
+        // Recording the failure must never break the caller (spec §8).
+    }
+}
+/** Read the recorded journal write failures (v0.6.9 Part 1); empty when none. */
+export function readJournalWriteFailures(ws) {
+    try {
+        return fs
+            .readFileSync(journalWriteFailuresFile(ws), "utf8")
+            .split("\n")
+            .filter((l) => l.trim() !== "")
+            .map((l) => JSON.parse(l));
+    }
+    catch {
+        return [];
+    }
+}
 function journalDir(ws) {
     return path.join(bridgeRoot(ws), "journal");
 }
@@ -100,8 +134,10 @@ export function appendJournal(ws, seat, input) {
             return entry;
         });
     }
-    catch {
-        // Journaling must not stop the bridge; doctor reports write failures.
+    catch (e) {
+        // Journaling must not stop the bridge (spec §8); the failure is recorded
+        // for doctor (v0.6.9 Part 1) and the action proceeds.
+        recordJournalWriteFailure(ws, seat, e);
         return null;
     }
 }

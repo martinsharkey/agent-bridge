@@ -18,7 +18,8 @@ export const RESUME_BUDGET_CHARS = 8000;
  * v0.6.9 Part 5 (brief v069-stage1-gaps): the bridge's own seat identity,
  * exported from this one constant. The takeover authority check below used
  * to hard-code the literal caller "agent-bridge"; nothing may depend on a
- * fixed name, so the check compares against this constant instead.
+ * fixed name, so the check compares against this constant instead (and the
+ * MCP tool passes it through; a renamed bridge identity works unchanged).
  */
 export const BRIDGE_SEAT = "agent-bridge";
 function idxFile(ws, seat) {
@@ -26,9 +27,11 @@ function idxFile(ws, seat) {
 }
 /**
  * Read a seat's journal for resume. Uses (and maintains) the offset index:
- * the last read offset per task, so only the entries since the last resume
- * are parsed. The index is rebuilt from scratch when missing or when the
- * journal's entry count went backwards (a rebuild after corruption).
+ * the FIRST offset of each task, so a task's whole history is always
+ * returned on every resume (v0.6.9 Part 2: the goal, the notes and the last
+ * step must survive a second read — an earlier latest-offset-per-task design
+ * dropped everything before the previous read). The index is rebuilt from
+ * scratch when missing.
  */
 export function readForResume(ws, seat) {
     const file = journalFile(ws, seat);
@@ -168,8 +171,9 @@ export function buildResume(entries, opts = {}) {
         for (const e of onTask) {
             if (e.kind === "evidence" && lastOfKind.get("evidence") === e)
                 evidenceLines.push(`- ${e.text} (task ${t})`);
-            if (e.kind === "blocked" && !activityAfter(e.seq))
+            if (e.kind === "blocked" && !activityAfter(e.seq)) {
                 blockedLines.push(`- ${e.text} (task ${t}${e.data?.kind ? `, waiting on ${e.data.kind}` : ""})`);
+            }
         }
     }
     sections.push("Open goals:\n" + (goalsLines.join("\n") || "- (none)"));
