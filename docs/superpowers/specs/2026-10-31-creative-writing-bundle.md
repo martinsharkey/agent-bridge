@@ -44,8 +44,10 @@ Read in full on `origin/feat/v067` @ the branch point: `extension/integrations.j
 New `install.json` kind, the JSON twin of `configKeys`:
 
 ```json
-"policyKeys": { "template": "policy.template.json", "keys": ["workers.git", "workers.shell", "workers.commands", "approvals.ownerOnly"] }
+"policyKeys": { "template": "policy.template.json", "keys": ["workers.git", "workers.shell", "workers.commands.allow", "workers.commands.deny", "approvals.ownerOnly"] }
 ```
+
+- **The two command lists are owned separately** (lead review, 2026-10-31), so a `deny` addition applies even when an `allow` addition in the same update is held.
 
 - **Owned keys only.** The bundle never writes `lead`, `handles`, `workspace`, `owner`, `hosts`, `initHosts`, `interruptibleBy` or `lease`: seats come from the handshake and names from `init`, so the bundle names no seat (keeps `test/noliterals.test.ts` and `test/v069-no-seat-literal.test.ts` meaningful).
 - **Same outcomes as `configKeys`:** `installed`, `up-to-date`, `updated`, `owner-edited` (the owner changed it: left alone), `deleted` (we wrote it, the owner removed it: stays removed), `held-for-owner`.
@@ -53,8 +55,9 @@ New `install.json` kind, the JSON twin of `configKeys`:
   - `workers.commands.deny`, `approvals.ownerOnly`: adding is tightening; removing is loosening.
   - `workers.commands.allow`: adding is **loosening**; removing is tightening.
   - `workers.git` (`none` < `commit-only` < `full`) and `workers.shell` (`plain-only` < `any`): moving right is loosening.
-- **Held-for-owner notification: existing channels only.** The doorbell's `notifyOwner` (`extension/doorbell.js:46`, #55) tells the owner, and a bridge message tells the policy lead. No new channel.
-- **Validated before write.** The merged result passes `validatePolicy`; if it fails, nothing is written and the item is `skipped` with the error. State lives in `.agent-bridge/integrations/creative-writing.json` as for other bundles.
+- **Held-for-owner notification: existing channels only.** `installBundle` takes an injected `notify` and `sendLead`. Workspace bundles are installed by `installWorkspaceTools`, whose only caller is the owner-run `init` (`cli/agent-bridge.mjs:232`), so there `notify` is a plain line on stderr naming the held key. The doorbell's `notifyOwner` (`extension/doorbell.js:46`, #55) is used only on a doorbell path, and none installs workspace bundles today. A bridge message tells the policy lead. Each hold is announced once per held value (its hash is kept in state). No new channel.
+- **Validated before write, failing closed.** The merged result passes `validatePolicy`; if it fails, nothing is written and the item is `skipped` with the error. With no validator injected, nothing is written and every owned key is `skipped` ("no validator"). There is no unvalidated fallback.
+- **doctor never writes `policy.json`.** Its bundle check reports `held-for-owner`, `skipped` and `deleted` policy items as WARN. State lives in `.agent-bridge/integrations/creative-writing.json` as for other bundles.
 - Workspace only: no `~` or absolute paths (existing rule in `integrations.js`).
 
 ### 3.3 Starter policy — **approved by the owner, 2026-10-31**
@@ -74,6 +77,8 @@ Generic prefixes only; a workspace adds its own script commands in its own `poli
 ### 3.4 Registry tool entries: `install: "system"`
 
 New install kind in `registry/tools.json`: the bridge **never installs, bundles or redistributes** a system tool (owner rules §3: no new dependency without approval). `doctor` runs `<command> --version`, compares with the pin's `minVersion`, and reports OK or WARN with the pin's `source` URL.
+
+- **Opt-in.** `doctor` checks only the system tools the workspace lists in its profile's `workspace_tools`. A workspace that lists none gets no system-tool check. The `--version` runner is injected through `runDoctor`, so no test spawns a real binary.
 
 - **Version extraction is parsing that drives a decision (owner rules §3).** The owner approved it on 2026-10-31, choosing "Approve parsing, versions and licence reasoning (Recommended)". That ruling covers this function, the floors pandoc 3.12 and python3 3.9, and the licence reasoning below. It is one small function, `systemToolVersion(stdout)`, that takes the first `major.minor[.patch]` on the first line, with its own tests over invented outputs. It is the only new parsing.
 - **No new comparator.** The comparison reuses the existing `compareVersions` (`extension/updater.js:83`) on the extension side, or `cmpVersions` (`server/src/front-state.ts:33`) on the server side, whichever side `doctor` calls from. The implementer names which in the PR.
@@ -182,7 +187,8 @@ The floors are the versions one machine reports, and the owner confirmed them on
 3. `policyKeys` into an existing `policy.json` written by `init` (handles, workspace) keeps every non-owned key byte-for-byte in value.
 4. An owner-edited owned key is reported `owner-edited` and left alone.
 5. An owned key the owner deleted is reported `deleted` and not rewritten.
-6. Update adding a `deny` entry applies (`updated`); adding an `allow` entry is `held-for-owner`, calls the injected `notifyOwner` once, and sends one bridge message to the lead.
+6. Update adding a `deny` entry applies (`updated`); adding an `allow` entry is `held-for-owner`, calls the injected `notify` once, and sends one bridge message to the lead; a second run with the same held value announces nothing.
+6a. With no validator injected, `policyKeys` writes nothing and reports every owned key `skipped`. `doctor` on an opted-in workspace leaves `policy.json` byte-identical.
 7. Update moving `workers.git` from `commit-only` to `full` is `held-for-owner`; to `none` applies.
 8. A template that would make `policy.json` invalid writes nothing and reports `skipped` with the validator's error.
 9. `doctor` lists the workspace bundle's items and WARNs on a `deleted` item.
