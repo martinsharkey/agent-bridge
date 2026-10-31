@@ -7,7 +7,10 @@
 | Commit | Platform | Node | Result | Run by |
 |---|---|---|---|---|
 | e6badbe | Windows | v20.15.0 | Run from a clone at `<ws>/.agent-bridge/runtime/staging`, the real install location. `npm run setup` RC 0; tests 467, pass 465, fail 0, cancelled 0, skipped 2 | opstrading, 2026-10-31 |
-| e6badbe | macOS | | pending | bob-briefcase |
+| e6badbe | macOS | v24.21.0 | `npm run setup` RC 0; tests 467, pass 466, fail 0, cancelled 0, skipped 1 | bob-briefcase, 2026-10-31 ~19:25Z |
+| e6badbe | macOS | v20.12.2 | `npm run setup` RC 0; tests 467, pass 466, fail 0, cancelled 0, skipped 1. TAGGED v0.7.2 | bob-briefcase, 2026-10-31 ~19:25Z |
+
+**macOS skip:** the python3 session-memory self-test only (the client-terms file was in use). This is the #96 open gap, not a pass.
 
 **Seen red:** on Windows, the new test fails without the fix ("the home install's .git is not copied"). With the fix, 3 of 3 pass.
 
