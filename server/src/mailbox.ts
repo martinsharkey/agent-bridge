@@ -359,7 +359,81 @@ function ensureDirs(ws: string): void {
 function writeAtomic(file: string, data: string): void {
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomUUID()}`;
   fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  sweepStaleTmp(path.dirname(file));
+  renameWithRetry(fs.renameSync, tmp, file);
+}
+
+// #54 (2026-10-31): on Windows, antivirus or a watcher can hold the
+// destination open for a moment, and fs.renameSync then fails with EPERM or
+// EBUSY — the CLI crashed on exactly that during heartbeat. A short retry
+// with a back-off rides out the lock; only a persistent lock fails, and then
+// with a message that names the file.
+/** Synchronous sleep (writeAtomic is sync); Atomics.wait is the standard way. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export interface RenameRetryOpts {
+  tries?: number;
+  waitMs?: number;
+}
+
+/**
+ * Rename `from` to `to` through `rename`, retrying a few times when the
+ * error is EPERM or EBUSY (Windows: the file is briefly locked by antivirus
+ * or a watcher). Any other error is thrown immediately, unchanged. When every
+ * try fails, throws a clear Error naming `to`. Pure aside from the sleep.
+ */
+export function renameWithRetry(
+  rename: (from: string, to: string) => void,
+  from: string,
+  to: string,
+  { tries = 4, waitMs = 50 }: RenameRetryOpts = {},
+): void {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      rename(from, to);
+      return;
+    } catch (e) {
+      last = e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY") throw e;
+      if (i < tries - 1) sleepSync(waitMs * (i + 1));
+    }
+  }
+  throw new Error(
+    `could not replace ${to}: it stayed locked (${(last as NodeJS.ErrnoException)?.code ?? "error"}) after ${tries} tries — rename of ${from}`,
+  );
+}
+
+/**
+ * #54: a crashed write leaves `<file>.tmp-<pid>-<uuid>` files behind as
+ * evidence. The next write to the same folder sweeps tmp files older than
+ * `maxAgeMs` (default 5 minutes, so a concurrent writer's in-flight tmp file
+ * is never touched). Best-effort: files that cannot be stat'd or unlinked
+ * (locked themselves) are skipped, not thrown. Returns the swept paths.
+ */
+export function sweepStaleTmp(dir: string, { maxAgeMs = 5 * 60_000, now = Date.now() }: { maxAgeMs?: number; now?: number } = {}): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const swept: string[] = [];
+  for (const name of names) {
+    if (!name.includes(".tmp-")) continue;
+    const p = path.join(dir, name);
+    try {
+      if (now - fs.statSync(p).mtimeMs < maxAgeMs) continue;
+      fs.unlinkSync(p);
+      swept.push(p);
+    } catch {
+      /* locked or already gone: skip */
+    }
+  }
+  return swept;
 }
 
 /** True when a process with this pid is still running. */
