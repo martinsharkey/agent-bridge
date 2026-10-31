@@ -19,6 +19,8 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+const requireCjs = createRequire(import.meta.url);
 
 // #57: a folder that was never set up is a usage error, not a crash: say so in
 // one line and exit 1. Anything else keeps its stack trace.
@@ -132,7 +134,7 @@ function registryForSync(ws) {
   return { hosts: [...byId.values()] };
 }
 
-function init(ws, opts = {}) {
+async function init(ws, opts = {}) {
   const hosts = opts.hosts; // resolved HostEntry[]
   for (const host of hosts) {
     const { file, mutate } = configFor(host);
@@ -142,6 +144,58 @@ function init(ws, opts = {}) {
         for (const [name, entry] of Object.entries(servers)) d[section][name] = entry; // seat comes from the MCP handshake
       }
     });
+  }
+  // v0.6.8 Part 4 (layout spec §3 rules 2-3): the profile drives the rest of
+  // setup. Each registry tool listed in .workspace-profile.json is installed
+  // pinned (registry/tools.json), its bundle rides along, and its MCP entry
+  // is written into every configured host's config with host variables only.
+  let profileTools = { tools: [], bundles: [] };
+  const profile = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8")); } catch { return null; } })();
+  if (profile) {
+    // integrations.js is CommonJS; load it through createRequire (the CLI is ESM).
+    const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
+    const catalog = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "registry", "tools.json"), "utf8"));
+    const wanted = (profile.workspace_tools ?? [])
+      .map((t) => (typeof t === "string" ? t : t?.id))
+      .map((id) => (catalog.tools ?? []).find((x) => x.id === id))
+      .filter(Boolean);
+    // Install the pinned tools and their bundles. An install failure is
+    // reported but never blocks the config write: the entry's shape comes
+    // from the catalog pin, not from what landed on disk.
+    try {
+      profileTools = await integ.installWorkspaceTools(ws, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+    } catch (e) {
+      console.error(`agent-bridge: workspace tool install failed: ${e && e.message ? e.message : e}`);
+    }
+    for (const host of hosts) {
+      const { file } = configFor(host);
+      mergeJson(path.join(ws, ...file.split("/")), (d) => {
+        const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+        d[section] ??= {};
+        for (const tool of wanted) {
+          if (!tool.mcp) continue;
+          const entry = { command: tool.mcp.command, args: tool.mcp.args.map((a) => String(a).replace(/\$\{workspaceFolder\}/g, host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}")) };
+          if (host.mcpConfig.alwaysAllowKey && tool.mcp.alwaysAllow) entry[host.mcpConfig.alwaysAllowKey] = tool.mcp.alwaysAllow;
+          d[section][tool.id] = entry;
+        }
+        // The profile's registry servers (registry/<id>/manifest.json): source
+        // travels with the bridge release; data stays under the workspace.
+        for (const r of profile.registry ?? []) {
+          const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
+          try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+            // The registry server travels with the bridge release: its source
+            // is reached through the workspace runtime (layout spec §3 rule 2).
+            const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${manifest.source}`;
+            d[section][manifest.mcpId ?? r.id] = {
+              command: manifest.runtime === "python3" ? "python3" : "node",
+              args: [src, ...(manifest.startArgs ?? []).map((a) => String(a).replace("${workspace}", wsVar))],
+            };
+          } catch { /* unknown registry id: the workspace's own business */ }
+        }
+      });
+    }
   }
   // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
   // the watcher after any restart. Written for each selected host that has one.
@@ -176,10 +230,18 @@ function init(ws, opts = {}) {
     fs.mkdirSync(path.join(dir, "commands"), { recursive: true });
     fs.copyFileSync(path.join(HOME_DIR, "templates/listen.md"), path.join(dir, "commands", "listen.md"));
   }
-  // Mailbox stays out of git.
+  // Mailbox stays out of git. v0.6.8 Part 4 (layout spec §3 rule 3): the
+  // generated host configs are bridge-owned, so they are git-ignored too —
+  // the project repo carries only .workspace-profile.json.
   const gi = path.join(ws, ".gitignore");
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
-  if (!/^\/?\.agent-bridge\/?$/m.test(cur)) fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
+  let giNew = cur;
+  if (!/^\/?\.agent-bridge\/?$/m.test(giNew)) giNew += `${giNew.endsWith("\n") || giNew === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
+  for (const host of hosts) {
+    const rel = host.mcpConfig.path;
+    if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(giNew)) giNew += `${giNew.endsWith("\n") ? "" : "\n"}${rel}\n`;
+  }
+  if (giNew !== cur) fs.writeFileSync(gi, giNew);
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   // #57: the init marker is what makes this folder a bridge workspace; nothing
   // else creates a mailbox. Hosts from an earlier init are kept.
@@ -260,7 +322,7 @@ if (cmd === "init") {
     selected = ids.map(byId);
   }
   opts.hosts = selected;
-  init(wsDir, opts);
+  await init(wsDir, opts);
   process.exit(0);
 }
 

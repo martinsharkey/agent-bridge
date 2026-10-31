@@ -1,0 +1,17 @@
+{
+  "tools": [
+    {
+      "id": "backlog.md",
+      "version": "1.55.3",
+      "description": "Backlog.md board CLI and MCP server",
+      "install": "npm",
+      "defaultPath": "tools/backlog.md",
+      "bundle": "backlog-md",
+      "mcp": {
+        "command": "node",
+        "args": ["${workspaceFolder}/tools/backlog.md/node_modules/backlog.md/mcp-server.js"],
+        "alwaysAllow": ["create_task", "list_tasks", "update_task", "get_task", "backlog_help"]
+      }
+    }
+  ]
+}

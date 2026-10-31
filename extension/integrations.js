@@ -339,4 +339,62 @@ function loosensRule(oldVal, newVal) {
   return false;
 }
 
-module.exports = { installBundle, pickBundle, profileBundles, _TOOL_TO_HOST: TOOL_TO_HOST };
+// --- v0.6.8 Part 4: setup from .workspace-profile.json ----------------------
+//
+// The workspace's tool registry entry list (layout spec §3 rule 2): each
+// registry/<id>/ ships in the bridge release; the profile names what this
+// workspace needs; third-party tools are pinned by version in
+// registry/tools.json. installWorkspaceTools installs each listed tool into
+// <ws>/<defaultPath>/ and its bundle (the v0.6.6 opt-in bundles), through an
+// injectable npm install so tests never hit the network.
+
+/**
+ * Install the workspace profile's workspace_tools (registry/tools.json pins).
+ * Returns { tools: [{id, version, path}], bundles: [hostId] }.
+ * `opts.npmInstall(prefix, spec)` runs the actual install (default: npm
+ * install --prefix <prefix> <spec>); `opts.bundlesRoot` is where the shipped
+ * bundles live (default: <bridgeRoot>/integrations).
+ */
+async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
+  const bridgeRoot = path.resolve(__dirname, "..");
+  const toolsRoot = bundlesRoot ?? path.join(bridgeRoot, "integrations");
+  const catalog = JSON.parse(readOr(path.join(bridgeRoot, "registry", "tools.json"), '{"tools":[]}'));
+  const profile = JSON.parse(readOr(path.join(ws, ".workspace-profile.json"), "{}"));
+  const entries = profile.workspace_tools ?? [];
+  const install = npmInstall ?? ((prefix, spec) => new Promise((resolve, reject) => {
+    const { spawn } = require("node:child_process");
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    const child = spawn(npm, ["install", "--prefix", prefix, spec], { stdio: "ignore", shell: process.platform === "win32" });
+    child.on("exit", (code) => (code === 0 ? resolve(null) : reject(new Error(`npm install ${spec} into ${prefix} exited ${code}`))));
+    child.on("error", reject);
+  }));
+  const installed = [];
+  const bundles = [];
+  for (const t of entries) {
+    const id = typeof t === "string" ? t : t?.id;
+    const tool = (catalog.tools ?? []).find((x) => x.id === id);
+    if (!tool) continue; // not a registry tool: the workspace's own business
+    const dir = (typeof t === "object" && t.path) || tool.defaultPath || `tools/${id}`;
+    const prefix = path.join(ws, dir);
+    // Already installed at the pinned version: keep it (the owner may have
+    // edited); reinstall only when the pin is missing or different.
+    let have = null;
+    try { have = JSON.parse(readOr(path.join(prefix, "node_modules", id, "package.json"), "null"))?.version ?? null; } catch { have = null; }
+    if (have !== tool.version) {
+      fs.mkdirSync(prefix, { recursive: true });
+      await install(prefix, `${id}@${tool.version}`);
+    }
+    installed.push({ id, version: tool.version, path: dir });
+    // The bundle the tool maps to (backlog.md -> backlog-md) rides along.
+    if (tool.bundle && !bundles.includes(tool.bundle)) {
+      const bundleDir = pickBundle(toolsRoot, tool.bundle, tool.version);
+      if (bundleDir) {
+        installBundle({ ws, bundleDir, host: tool.bundle, optIn: true });
+        bundles.push(tool.bundle);
+      }
+    }
+  }
+  return { tools: installed, bundles };
+}
+
+module.exports = { installBundle, pickBundle, profileBundles, installWorkspaceTools, _TOOL_TO_HOST: TOOL_TO_HOST };
