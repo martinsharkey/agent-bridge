@@ -471,7 +471,12 @@ const ensureRuntime = (wsDir) => {
     fs.cpSync(src, home, {
       recursive: true,
       filter: (f) => {
-        const rel = path.relative(src, f).split(path.sep).join("/");
+        // #100: on Windows, cpSync hands the filter long-path names (\\?\C:\...),
+        // which path.relative does not match to src, so rel came out as the whole
+        // path: a source folder named "staging" filtered out everything, and .git
+        // and .agent-bridge/ were never excluded. Strip the prefix first.
+        const plain = f.startsWith("\\\\?\\") ? f.slice(4) : f;
+        const rel = path.relative(src, plain).split(path.sep).join("/");
         // Never copy the old install's own update scaffolding or gitignored state.
         return rel !== ".git" && !/^-|\b(staging|previous|aside)/.test(path.basename(rel)) && !rel.startsWith(".agent-bridge/");
       },

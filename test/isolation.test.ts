@@ -118,8 +118,6 @@ describe("v0.6.8 Part 1: the runtime lives in the workspace (Task 12b, spec §11
   });
 
   it("doctor FAILs on an agent-bridge path outside the workspace (other than the extension)", async () => {
-    // #100: dynamic import() needs a file:// URL, not a bare path — on Windows
-    // a path like C:\... parses as URL protocol 'c:' (ERR_UNSUPPORTED_ESM_URL_SCHEME).
     const doctor = await import(pathToFileURL(path.join(root, "server", "src", "doctor.ts")).href);
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-doc-"));
     fs.mkdirSync(path.join(ws, ".mcp.json") && path.dirname(path.join(ws, ".mcp.json")), { recursive: true });

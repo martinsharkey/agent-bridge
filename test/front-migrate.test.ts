@@ -29,17 +29,6 @@ const cli = path.join(root, "cli", "agent-bridge.mjs");
 const SDK = (p: string) => path.join(root, "server", "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", p);
 const pathToFile = (p: string) => `file://${p.split(path.sep).join("/")}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// #100: poll for a condition instead of a fixed sleep — a swap is a full
-// node child spawn + initialize, which takes longer on Windows than any
-// fixed delay the test could pick. The pollMs is 100 ms here, so polling the
-// served version converges as fast as the machine allows.
-async function until(cond: () => boolean, ms = 30000) {
-  const t0 = Date.now();
-  while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error("timed out waiting for condition");
-    await sleep(25);
-  }
-}
 
 /** A fake core release (as front.test.ts), installed as a workspace runtime. */
 function installRelease(ws: string, version: string, opts: { exitOnStart?: boolean } = {}): string {
@@ -89,18 +78,18 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
       assert.strictEqual(before.content[0].text, "0.7.0", "served by the 0.7.0 core first");
       // The bump: a newer release appears in the runtime.
       installRelease(ws, "0.7.1");
-      // Several poll intervals pass; the swap must fire exactly once. #100:
-      // poll the served version rather than sleeping a fixed 700 ms — the
-      // swap spawns and initializes a real node child, which Windows can take
-      // longer than any fixed delay to finish (the test then sees 0.7.0 still
-      // serving and fails). The state file records the swap's result.
-      await until(() => {
-        try {
-          return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "front-state.json"), "utf8")).version === "0.7.1";
-        } catch { return false; }
-      });
-      const after = await agent.callTool({ name: "which", arguments: {} });
+      // Wait for the swap by polling, not a fixed sleep: under a full Windows run
+      // a new core takes well over 700 ms to start (#100). Then let several more
+      // poll intervals pass, so a re-firing swap would show in the count.
+      let after: any;
+      const t0 = Date.now();
+      do {
+        after = await agent.callTool({ name: "which", arguments: {} });
+        if (after.content[0].text === "0.7.1") break;
+        await sleep(100);
+      } while (Date.now() - t0 < 30000);
       assert.strictEqual(after.content[0].text, "0.7.1", "new requests hit the new core");
+      await sleep(700);
       assert.strictEqual(swaps, 1, `exactly one swap, got ${swaps}`);
       // The state file records the successful swap for doctor.
       const state = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "front-state.json"), "utf8"));
@@ -135,12 +124,7 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
       const agent = new Client({ name: "test-agent", version: "1.0.0" });
       await agent.connect(agentSide);
       installRelease(ws, "0.7.1", { exitOnStart: true }); // a core that dies at spawn
-      // #100: poll for the failed swap's state record instead of a fixed sleep.
-      await until(() => {
-        try {
-          return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "front-state.json"), "utf8")).result === "WARN";
-        } catch { return false; }
-      });
+      await sleep(700);
       // The agent-side transport survived and the old core keeps serving.
       const still = await agent.callTool({ name: "which", arguments: {} });
       assert.strictEqual(still.content[0].text, "0.7.0", "the old core keeps serving");

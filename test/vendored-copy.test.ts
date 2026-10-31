@@ -57,6 +57,28 @@ const ownHome = () => {
 };
 
 describe("v0.6.8 Part 3: replacing a vendored bridge copy", () => {
+  it("doctor --fix migrates a home install into the runtime without its .git (#100)", () => {
+    // On Windows, cpSync hands its filter long-path names (\\?\C:\...). Before the
+    // fix rel came out as the whole path, so the .git and .agent-bridge/ exclusions
+    // never matched (and a source folder named "staging", where installRuntime
+    // stages, was filtered out entirely). The source here is the legacy shared
+    // home install, the first copy candidate once AGENT_BRIDGE_HOME is unset.
+    const { ws } = vendoredWorkspace();
+    const home = ownHome();
+    const src = path.join(home, ".agent-bridge");
+    fs.mkdirSync(path.join(src, "server", "build"), { recursive: true });
+    fs.mkdirSync(path.join(src, "cli"), { recursive: true });
+    fs.mkdirSync(path.join(src, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(src, "package.json"), JSON.stringify({ name: "agent-bridge", version: "0.0.99" }));
+    fs.writeFileSync(path.join(src, "server", "build", "index.js"), "// home server");
+    fs.writeFileSync(path.join(src, "cli", "agent-bridge.mjs"), "// home cli");
+    fs.writeFileSync(path.join(src, ".git", "HEAD"), "ref: refs/heads/main\n");
+    runCli(ws, ["doctor", "--fix"], { HOME: home, USERPROFILE: home, AGENT_BRIDGE_HOME: "" });
+    const runtime = path.join(ws, ".agent-bridge", "runtime", "0.0.99");
+    assert.ok(fs.existsSync(path.join(runtime, "server", "build", "index.js")), "the home install is copied into the runtime");
+    assert.ok(!fs.existsSync(path.join(runtime, ".git")), "the home install's .git is not copied");
+  });
+
   it("doctor WARNs on a vendored copy", () => {
     const { ws } = vendoredWorkspace();
     const r = runCli(ws, ["doctor", "--json"]);

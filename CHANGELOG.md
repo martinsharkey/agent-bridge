@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.2 (2026-10-31) — Windows workspace runtime install
+
+- **The runtime copy works on Windows (#100):** `fs.cpSync` hands its filter long-path names (`\\?\C:\...`) on Windows, so the copy filter in `ensureRuntime` (cli/agent-bridge.mjs) compared the wrong paths. A source folder named `staging`, where `installRuntime` stages, was filtered out entirely, so every staged test run failed `test/vendored-copy.test.ts`, and the `.git` and `.agent-bridge/` exclusions never applied. The filter now strips the prefix first. A new test migrates a home install and checks `.git` is not copied; it is red without the fix on Windows.
+
+## 0.7.1 (2026-10-31) — Windows can install 0.7.0's features
+
+A test-only hotfix: v0.7.0's own tests failed on Windows (#100: 4 failed, 1 cancelled), so no Windows updater could install it. The product code is unchanged from 0.7.0.
+
+- **isolation.test.ts:** imports `doctor.ts` through `pathToFileURL`, not a raw path (ERR_UNSUPPORTED_ESM_URL_SCHEME on Windows).
+- **run-tests-log.test.ts:** runs `npm.cmd` under a shell on Windows, as `scripts/setup.mjs` does, with that call's paths quoted.
+- **front-migrate.test.ts:** waits for the swap by polling (up to 30 s) instead of a fixed 700 ms, then still checks that exactly one swap fired.
+- **updater-v065.test.ts:** the seat stays busy until the waiting-idle record is seen. The 2 s blind fallback, which fired before the idle wait began under a full Windows run, is removed; deferLimit bounds the wait.
+- Each of the four passed alone on Windows; all four failed only under full-suite load.
+- The version fields in the two lockfiles, left at 0.6.6, now match.
+
 ## 0.7.0 (2026-10-31) — hot load, the front end, interrupt and the owner channel
 
 The bridge updates itself without losing its place (owner, 2026-10-25: "It is supposed to hot load and pull updates itself and not lose where it is."). Written from the git log and the briefs `v070-hot-load`, `v070-front-end`, `v070-bug-sweep`, `v070-bug-sweep-2` and `v070-interrupt-owner-channel`.
@@ -13,8 +28,19 @@ The bridge updates itself without losing its place (owner, 2026-10-25: "It is su
 - **Bug sweep 2 (5291951, 1b58725, 4046ddc):** #48 — the approval fallback alert says the prompt was not captured, with the task id and the last message seen; #45 — a held request gets one queued notice to its requester, and `wake <seat>` reports the seat's inbox state and exits non-zero with no waker; #54 — the doorbell's own `isIdle` applies the v0.6.2 liveness rule.
 - **Interrupt and queue control (#59, 66d6d9b):** `agent-bridge interrupt <seat> [reason]`, `queue <seat>`, `queue-drop <seat> <messageId>`, `queue-reorder <seat> <messageId> [beforeId]` (MCP tools `interrupt`, `queue`, `queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`), never self-granted; every interrupt, drop and reorder is audited in the hash chain.
 - **Owner notified on interrupt (#55 interim, 66d6d9b):** one editor notification in the owner's window for each owner-level event (update failed/deferred/waiting, seat gone STALE, task blocked or interrupted, approval pending), each carrying the one action to take.
+- **Board auto-start and recovery (DEL-21, b96c2dc):** the board waits up to 30 s to answer, opens once per window session, is restarted by a 15 s watchdog with back-off (and a board served by another window is left alone), spawns through `process.execPath` with errors reported, and takes its tool pin from the registry.
+- **The test runner writes its own log (817cdbe, b85f582):** `npm test -- --log <file>` writes the full output and prints only the outer run's summary, so no `>` redirect is needed.
+- **The updater reuses a complete staged release and bounds the aside folders (#54, 88d942e):** doctor WARNs with the count; on Windows, the staged run's process tree is killed with `taskkill /T /F` (0e6f548).
+- **A lock-held update check is not a failure (#80, 747cd84):** it records `skipped-locked` and broadcasts nothing; a real failure always names the tag.
+- **A fresh workspace installs its runtime from the newest release tag, never a home copy (#81, aad637e, 589f9ae, a98da6f):** with no reachable tag, `init` fails clearly. The README describes the per-workspace install.
+- **writeAtomic retries a locked rename (#54, 3464881):** it retries on EPERM or EBUSY, then fails naming the file; stale tmp files are swept.
+- **Tests:** spawned TypeScript children reuse the runner's tsx loader, which fixes a clean clone on Windows (#63, 03ab5b4); a flaky shim-update test now polls instead of sleeping (#83, a42e2ad).
+- **The worker-command rulebook (#62):** `rules/worker-commands.md` revision 7, sha256 a5a7fa6a…, approved by the owner on 2026-10-31. It ships as a document; the code that applies it to each worker comes in 0.7.3.
+- **Includes 0.6.6, the lead's `decide` (7509e33),** which wasn't released on its own.
 
-Not in this release: the recall and meaning search of the hot-load plan (Tasks 7 to 10) are not built; they need the owner's approval for new dependencies.
+Not in this release:
+- #62 applying the rulebook, and #84 attaching the doorbell without a reload: built, under review, coming in 0.7.3.
+- Meaning search and recall (plan Tasks 7 to 10): the owner approved the embedding dependency on 2026-10-31; coming in 0.8.0.
 
 ## 0.6.9 (2026-10-30) — close the v0.7.0 stage 1 review gaps
 
