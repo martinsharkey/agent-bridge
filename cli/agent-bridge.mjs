@@ -81,6 +81,39 @@ const serverFor = (homeVar, wsVar) => `${wsVar ?? "${workspaceFolder}"}/.agent-b
 // The CLI path written into hooks, workspace-relative.
 const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
 
+// v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
+// installs for a host with a hooksPath, and the one writer that installs
+// them — used by BOTH init (owner-run) and doctor --fix --hooks, so the two
+// can never drift again (the Part-4 review found --hooks restoring only
+// SessionStart while init wrote all four). Claude Code's hooks substitute
+// ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593); bob hooks
+// run from the task working directory with no path variable (corpora/vendor/
+// ibm-bob lifecycle-hooks.md "Command details"), so they get a plain
+// relative path. Workspace scope only.
+const HOOK_EVENTS = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"];
+
+function writeHostHooks(wsDir, host) {
+  const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
+  mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
+    d.hooks ??= {};
+    // SessionStart reports bridge state and re-arms the watcher.
+    const command = `node ${hookCliFor(host)} session-start`;
+    d.hooks.SessionStart ??= [];
+    if (!d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command))) {
+      d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+    }
+    // The journal hooks (v0.7.0): the same stdin-JSON payload shape the
+    // SessionStart hook receives.
+    const jcommand = `node ${hookCliFor(host)} journal-hook`;
+    for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {
+      d.hooks[ev] ??= [];
+      if (!d.hooks[ev].some((g) => (g.hooks ?? []).some((h) => h.command === jcommand))) {
+        d.hooks[ev].push({ hooks: [{ type: "command", command: jcommand, timeout: 10 }] });
+      }
+    }
+  });
+}
+
 function mergeJson(file, mutate) {
   let data = {};
   if (fs.existsSync(file)) data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -203,27 +236,7 @@ async function init(ws, opts = {}) {
   // (PostToolUse, UserPromptSubmit, Stop → journal-hook). doctor --fix — which
   // agents run through session-start — still needs --hooks for these (§9).
   const hookHosts = hosts.filter((h) => h.hooksPath);
-  for (const host of hookHosts) mergeJson(path.join(ws, ...host.hooksPath.split("/")), (d) => {
-    d.hooks ??= {};
-    d.hooks.SessionStart ??= [];
-    // v0.6.8 (#53): the hook command is workspace-relative. claude-code-hooks
-    // substitute ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593);
-    // bob hooks run from the task working directory with no path variable
-    // (corpora/vendor/ibm-bob lifecycle-hooks.md "Command details"), so they get
-    // a plain relative path, like the observed `node .bob/hooks/...` commands.
-    const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
-    const command = `node ${hookCliFor(host)} session-start`;
-    const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
-    if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
-    // The journal hooks (v0.7.0): PostToolUse/UserPromptSubmit/Stop, the same
-    // stdin-JSON payload shape the SessionStart hook receives.
-    const jcommand = `node ${hookCliFor(host)} journal-hook`;
-    for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {
-      d.hooks[ev] ??= [];
-      const seen = d.hooks[ev].some((g) => (g.hooks ?? []).some((h) => h.command === jcommand));
-      if (!seen) d.hooks[ev].push({ hooks: [{ type: "command", command: jcommand, timeout: 10 }] });
-    }
-  });
+  for (const host of hookHosts) writeHostHooks(ws, host);
   // roo-family fallback listener (only needed if the VS Code extension is not installed).
   for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
     const dir = path.dirname(path.join(ws, ...host.mcpConfig.path.split("/")));
@@ -447,17 +460,10 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
       return removed;
     },
     ensureHooks: (host) => {
-      // The exact hook write init uses; only reachable with --hooks (owner).
-      // v0.6.8: workspace-relative, per host (claude-code-hooks substitute
-      // ${CLAUDE_PROJECT_DIR}; bob runs from the task working directory).
-      const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
-      mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
-        d.hooks ??= {};
-        d.hooks.SessionStart ??= [];
-        const command = `node ${hookCliFor(host)} session-start`;
-        const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
-        if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
-      });
+      // v0.6.9 Part 4: the SAME writer init uses, for every hook event
+      // (SessionStart + the journal hooks), so --hooks restores them all.
+      // Only reachable with --hooks (owner; rules §9).
+      writeHostHooks(wsDir, host);
     },
     broadcast,
   });

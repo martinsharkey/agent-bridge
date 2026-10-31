@@ -907,12 +907,16 @@ export function runDoctorFix(
     }
   } else {
     // Rules §9: hooks change only from the owner. Report, never write.
+    // v0.6.9 Part 4: every event the bridge installs is checked and named —
+    // not only SessionStart (the Part-4 review found the WARN as partial as
+    // the repair was). The event list is the CLI's own HOOK_EVENTS, mirrored
+    // here once (cli/agent-bridge.mjs writeHostHooks).
     for (const host of reg.hosts.filter((h) => h.hooksPath)) {
       const file = path.join(ws, ...host.hooksPath!.split("/"));
       const cfg = readJsonOrUndefined(file);
-      const hasHook = Array.isArray(cfg?.hooks?.SessionStart);
-      if (!hasHook) {
-        warns.push(`${host.hooksPath}: SessionStart hook missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
+      const missing = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"].filter((ev) => !Array.isArray(cfg?.hooks?.[ev]));
+      if (missing.length > 0) {
+        warns.push(`${host.hooksPath}: ${missing.join(", ")} hook(s) missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
       }
     }
   }
