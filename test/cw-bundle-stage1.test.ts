@@ -36,11 +36,6 @@ describe("cw stage 1 part 1: workspace-kind bundles (spec test 1)", () => {
   });
 
   it("a profile with bundles: [creative-writing] installs it through installWorkspaceTools; without it, nothing is written", async () => {
-    const dir = shippedBundle();
-    assert.ok(dir);
-    const manifest = JSON.parse(fs.readFileSync(path.join(dir, "install.json"), "utf8"));
-    // Invented marker file the bundle ships, so we can see the install land.
-    const target = (manifest.files ?? []).find((f: any) => f.to && !f.to.endsWith(".md"));
     const ws1 = scratch("cw1-ws");
     // No profile: nothing installed.
     const none = await integ.installWorkspaceTools(ws1, { bundlesRoot: path.join(root, "integrations"), npmInstall: async () => null });
@@ -50,7 +45,7 @@ describe("cw stage 1 part 1: workspace-kind bundles (spec test 1)", () => {
     fs.writeFileSync(path.join(ws2, ".workspace-profile.json"), JSON.stringify({ bundles: [CW] }));
     const r = await integ.installWorkspaceTools(ws2, { bundlesRoot: path.join(root, "integrations"), npmInstall: async () => null });
     assert.ok(r.bundles.includes(CW), `bundles list misses the workspace bundle: ${JSON.stringify(r.bundles)}`);
-    if (target) assert.ok(fs.existsSync(path.join(ws2, target.to)), "the bundle's file was not installed");
+    assert.ok(fs.existsSync(path.join(ws2, ".agent-bridge", "bundles", `${CW}.md`)), "the bundle's file was not installed at .agent-bridge/bundles/creative-writing.md");
   });
 
   it("a workspace bundle not listed in the profile is not installed by installWorkspaceTools", async () => {
@@ -78,13 +73,12 @@ describe("cw stage 1 part 1: doctor lists the workspace bundle's items (spec tes
     assert.match(healthy.detail, new RegExp(CW));
     // A deleted item: WARN, and nothing reinstalled.
     const deletedItem = r.actions.find((a: any) => a.result === "installed" && !a.item.includes("#"));
-    if (deletedItem) {
-      const p = path.join(ws, deletedItem.item);
-      fs.rmSync(p);
-      const check = doctor.checkBundles(ws, path.join(root, "extension"));
-      assert.strictEqual(check.status, "WARN", check.detail);
-      assert.match(check.detail, /deleted by the owner/);
-      assert.ok(!fs.existsSync(p), "doctor reinstalled a deleted item");
-    }
+    assert.ok(deletedItem, "no installed file item to delete for the WARN check");
+    const p = path.join(ws, deletedItem.item);
+    fs.rmSync(p);
+    const check = doctor.checkBundles(ws, path.join(root, "extension"));
+    assert.strictEqual(check.status, "WARN", check.detail);
+    assert.match(check.detail, /deleted by the owner/);
+    assert.ok(!fs.existsSync(p), "doctor reinstalled a deleted item");
   });
 });
