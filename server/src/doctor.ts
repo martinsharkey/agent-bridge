@@ -22,11 +22,30 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents } from "./mailbox.js";
-import { loadPolicy, workerInstructions, policyFile, commandsHash, type Policy } from "./policy.js";
+// SDK-free (front-state, not front: doctor must load in a tree without
+// server/node_modules — a temp repo, a stripped install).
+import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
+export { frontStateFile };
+import { readFileSync } from "node:fs";
+
+/** The server's own version (server/package.json), the source frontVersion() reads. */
+function serverVersion(): string {
+  try {
+    return (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: string }).version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
+import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
@@ -108,7 +127,21 @@ export function checkVersions(input: VersionInput): CheckResult {
 
 // --- MCP configs -----------------------------------------------------------
 
-/** Expand ${workspaceFolder} and ${env:VAR}/$VAR in a config path. */
+/**
+ * The home folder the way this host's platform resolves it (#50): HOME, or
+ * USERPROFILE on Windows when HOME is not set (VS Code's own extensions path
+ * is %USERPROFILE%\.vscode\extensions there — corpora/vendor/vscode/
+ * publishing-extension.md:386). Claude Code's ${VAR} expansion reads the
+ * process env (corpora/vendor/claude-code/mcp.md:658), where Windows shells
+ * export USERPROFILE, not HOME.
+ */
+function homeFor(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  if (env.HOME) return env.HOME;
+  if (platform === "win32" && env.USERPROFILE) return env.USERPROFILE;
+  return "";
+}
+
+/** Expand ${workspaceFolder} and ${env:VAR}/$VAR in a config path (legacy generic form). */
 export function expandConfigPath(p: string, ws: string, env: NodeJS.ProcessEnv = process.env): string {
   return p
     .replace(/\$\{workspaceFolder\}/g, ws)
@@ -117,10 +150,50 @@ export function expandConfigPath(p: string, ws: string, env: NodeJS.ProcessEnv =
     .replace(/\$HOME/g, env.HOME ?? "");
 }
 
+/**
+ * #50/O: expand a config path with ITS OWN host's rules, not a generic one.
+ * - roo/vscode formats: ${workspaceFolder}, ${env:VAR} (corpora/vendor/zoo-code
+ *   mcp observation; docs/vendor/vscode/mcp-configuration.md:40), ${HOME}, $HOME;
+ * - claude format: ${VAR} and ${VAR:-default} (corpora/vendor/claude-code/
+ *   mcp.md:658-659), ${HOME}, $HOME — HOME resolving with USERPROFILE on
+ *   Windows;
+ * - bob format: ${workspaceFolder} (observed in the template's .bob/mcp.json),
+ *   ${HOME}, $HOME.
+ * Anything else is left literal on purpose, so doctor can FAIL on it.
+ */
+export function expandConfigPathForHost(
+  p: string,
+  ws: string,
+  host: HostEntry,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const home = homeFor(env, platform);
+  const format = host.mcpConfig.format;
+  let out = p.replace(/\$\{workspaceFolder\}/g, ws);
+  if (format === "roo" || format === "vscode") {
+    out = out.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, v) => env[v] ?? "");
+  } else if (format === "claude") {
+    // ${VAR} and ${VAR:-default} (mcp.md:658-659). HOME resolves with
+    // USERPROFILE on Windows, so it is handled by homeFor, not env.HOME.
+    // CLAUDE_PROJECT_DIR (mcp.md:119) is set in the server's own env by the
+    // host; doctor expands it against the workspace it is checking, whatever
+    // the `:-` default says, because that is the project root it names.
+    out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, v: string, d?: string) => {
+      if (v === "HOME") return home;
+      if (v === "CLAUDE_PROJECT_DIR") return env[v] ?? ws;
+      return env[v] ?? d ?? "";
+    });
+  }
+  return out.replace(/\$\{HOME\}/g, home).replace(/\$HOME/g, home);
+}
+
 interface McpEntry {
   file: string;
   command: string;
   args: string[];
+  /** The host whose config file this is (first registry host for a shared file). */
+  host: HostEntry;
 }
 
 /**
@@ -138,11 +211,20 @@ export function workspaceRegistry(ws: string, root?: string): Registry {
   }
 }
 
-/** Every server entry named agent-bridge in the workspace's MCP config files (registry-driven). */
+/**
+ * Every server entry named agent-bridge in the workspace's MCP config files
+ * (registry-driven). O: several registry hosts can share one file (zoo and
+ * roo both use .roo/mcp.json) — de-duplicated by file path, so a shared file
+ * is reported once, with its first registry host's rules.
+ */
 export function findMcpEntries(ws: string, root?: string): McpEntry[] {
-  const files = workspaceRegistry(ws, root).hosts.map((h) => path.join(ws, ...h.mcpConfig.path.split("/")));
+  const byFile = new Map<string, HostEntry>();
+  for (const h of workspaceRegistry(ws, root).hosts) {
+    const file = path.join(ws, ...h.mcpConfig.path.split("/"));
+    if (!byFile.has(file)) byFile.set(file, h);
+  }
   const out: McpEntry[] = [];
-  for (const file of files) {
+  for (const [file, host] of byFile) {
     let cfg: any;
     try {
       cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -153,14 +235,19 @@ export function findMcpEntries(ws: string, root?: string): McpEntry[] {
     const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
     const entry = servers?.["agent-bridge"];
     if (entry && typeof entry.command === "string") {
-      out.push({ file, command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] });
+      out.push({ file, command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [], host });
     }
   }
   return out;
 }
 
-export function checkMcpConfigs(ws: string, root?: string): CheckResult {
-  const entries = findMcpEntries(ws);
+export function checkMcpConfigs(
+  ws: string,
+  root?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): CheckResult {
+  const entries = findMcpEntries(ws, root);
   if (entries.length === 0) {
     return warn("mcp-configs", "no MCP config in this workspace names agent-bridge", `run agent-bridge init ${ws} to configure the hosts you use`);
   }
@@ -170,17 +257,32 @@ export function checkMcpConfigs(ws: string, root?: string): CheckResult {
       problems.push(`${e.file}: command is "${e.command}", expected "node"`);
       continue;
     }
-    const script = e.args.find((a) => a.endsWith("index.js") || a.endsWith("agent-bridge.mjs"));
+    // v0.7.0: the entry points at front.js (Task 12); index.js is a
+    // pre-0.7 entry that the self-heal migrates.
+    const script = e.args.find((a) => a.endsWith("front.js") || a.endsWith("index.js") || a.endsWith("agent-bridge.mjs"));
     if (!script) {
       problems.push(`${e.file}: no server script in args [${e.args.join(", ")}]`);
       continue;
     }
-    const expanded = expandConfigPath(script, ws);
+    // #50/O: each config expands with its own host's rules and platform, and a
+    // literal "${" left after that is a FAIL (Claude Code loads the config with
+    // the text unexpanded — mcp.md:689 — and the server never starts).
+    const expanded = expandConfigPathForHost(script, ws, e.host, env, platform);
     if (expanded.includes("${")) {
-      problems.push(`${e.file}: could not expand ${script}`);
+      const literal = expanded.match(/\$\{[^}]*\}/)?.[0] ?? "${…}";
+      problems.push(`${e.file}: ${literal} not expanded by ${e.host.displayName} (${e.host.mcpConfig.format} format); set the variable or rewrite the entry`);
       continue;
     }
-    if (!fs.existsSync(expanded)) {
+    // v0.6.8 (#53, spec §11): every bridge path must resolve inside the
+    // workspace. A home or absolute path outside it FAILs (one copy per
+    // workspace; the config must point at the workspace runtime).
+    const resolved = path.resolve(expanded);
+    const inside = resolved === ws || resolved.startsWith(ws + path.sep);
+    if (!inside) {
+      problems.push(`${e.file}: ${script} resolves to ${expanded}, outside the workspace; agent-bridge runs from <workspace>/.agent-bridge/runtime/`);
+      continue;
+    }
+    if (!fs.existsSync(resolved)) {
       problems.push(`${e.file}: ${script} resolves to ${expanded}, which does not exist`);
     }
   }
@@ -202,9 +304,16 @@ export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
   let checked = 0;
   let incomplete = 0;
   const problems: string[] = [];
+  // O: several registry hosts can share one config file (zoo and roo both use
+  // .roo/mcp.json). De-duplicate by file path: one file, one finding.
+  const byFile = new Map<string, HostEntry>();
   for (const host of reg.hosts) {
-    const key = host.mcpConfig.alwaysAllowKey;
-    if (!key) continue;
+    if (!host.mcpConfig.alwaysAllowKey) continue;
+    const file = path.join(ws, ...host.mcpConfig.path.split("/"));
+    if (!byFile.has(file)) byFile.set(file, host);
+  }
+  for (const host of byFile.values()) {
+    const key = host.mcpConfig.alwaysAllowKey!;
     const file = path.join(ws, ...host.mcpConfig.path.split("/"));
     let cfg: any;
     try {
@@ -461,6 +570,73 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
   return ok("git-identity", `git user.name is "${gitName}", not the owner "${p.owner}"`);
 }
 
+// --- #32: doorbell liveness and session-wide IPC variables -----------------
+
+/**
+ * WARN when a workspace has .agent-bridge/ but no live doorbell seat for an
+ * installed roo-family host (#32): nothing can wake that agent, so requests
+ * to its seat queue forever. `rooSeats` maps roo-family host ids to the seats
+ * the registry gives them.
+ */
+export function checkDoorbellLive(ws: string, root?: string): CheckResult {
+  if (!fs.existsSync(path.join(ws, ".agent-bridge"))) return ok("doorbell", "no mailbox in this workspace; nothing to wake");
+  const reg = workspaceRegistry(ws, root);
+  // #57 merged design: only hosts the workspace actually recorded (init.json
+  // `hosts`, else policy.json `initHosts`) are this workspace's business — not
+  // every host the shipped registry knows about.
+  const recorded = recordedHosts(ws) ?? [];
+  const roo = reg.hosts.filter((h) => h.api === "roo-family" && recorded.includes(h.id));
+  if (roo.length === 0) return ok("doorbell", "no recorded roo-family host in this workspace; no doorbell needed");
+  const agents = listAgents(ws);
+  const missing = roo.filter((h) => !agents.some((a) => a.name === h.defaultSeat && a.alive));
+  if (missing.length > 0) {
+    return warn(
+      "doorbell",
+      `no live doorbell seat for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
+      `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
+    );
+  }
+  return ok("doorbell", `doorbell seat(s) live: ${roo.map((h) => h.defaultSeat).join(", ")}`);
+}
+
+/** Read a variable the way the owning session would: launchctl getenv on macOS,
+ * else the process env. An explicitly passed env (a caller that knows better,
+ * e.g. a test or a non-login context) is authoritative on its own. */
+export function sessionEnvVar(name: string, env?: NodeJS.ProcessEnv): string | undefined {
+  if (env) return env[name];
+  if (process.platform === "darwin") {
+    try {
+      const v = execFileSync("launchctl", ["getenv", name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (v) return v;
+    } catch {
+      /* not set */
+    }
+  }
+  return process.env[name];
+}
+
+/**
+ * WARN when ZOO_CODE_IPC_SOCKET_PATH or ROO_CODE_IPC_SOCKET_PATH is set
+ * session-wide (#32): the variable survives into every shell the host spawns,
+ * so two editor sessions can end up sharing (or fighting over) one IPC socket.
+ * That is the owner's machine setting; agents must not change it.
+ */
+export function checkIpcVars(env: NodeJS.ProcessEnv = process.env): CheckResult {
+  const hits: string[] = [];
+  for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {
+    const v = sessionEnvVar(name, env);
+    if (v) hits.push(`${name}=${v}`);
+  }
+  if (hits.length > 0) {
+    return warn(
+      "ipc-vars",
+      `session-wide: ${hits.join("; ")}`,
+      `these are set for the whole login session (launchctl setenv on macOS). Ask the owner to unset them (launchctl unsetenv <NAME>) and set them per-window instead; agents must not change session settings`
+    );
+  }
+  return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");
+}
+
 // --- the whole doctor ------------------------------------------------------
 
 export interface DoctorInput {
@@ -484,27 +660,137 @@ export interface DoctorReport {
   exitCode: number;
 }
 
-/** Find the installed agent-bridge VSIX version in VS Code's extensions dir. */
-export function findInstalledVsix(extensionsDir?: string): string | undefined {
-  const dir =
-    extensionsDir ??
-    (process.env.VSCODE_EXTENSIONS_DIR ??
-      (() => {
-        const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
-        return home ? path.join(home, ".vscode", "extensions") : undefined;
-      })());
-  if (!dir) return undefined;
+/**
+ * Find the installed agent-bridge VSIX version (#43). The candidate folders
+ * come from the registry (`extensionsDirs` on each host entry, `~` expanded
+ * with os.homedir()) — not a hard-coded ~/.vscode list — so a Bob-only or
+ * Insiders-only machine finds its install too. $VSCODE_EXTENSIONS_DIR still
+ * wins. Within a folder the highest version is picked numerically, reusing
+ * the updater's compareVersions (never a second comparator).
+ */
+export function findInstalledVsix(
+  extensionsDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  repo?: string
+): string | undefined {
+  // The updater's own comparator (extension/updater.js), reused. Both
+  // server/src (tsx) and server/build sit two levels below the bridge root,
+  // so ../../extension/updater.js resolves from source and build alike.
+  const { compareVersions } = require("../../extension/updater.js") as { compareVersions: (a: string, b: string) => number };
+  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const expand = (d: string) => (d.startsWith("~/") ? path.join(home, d.slice(2)) : d);
+  // Candidate dirs: an explicit one, then $VSCODE_EXTENSIONS_DIR, then every
+  // registry host's extensionsDirs.
+  const dirs: string[] = [];
+  if (extensionsDir) dirs.push(extensionsDir);
+  if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
   try {
-    const hit = fs
-      .readdirSync(dir)
-      .filter((d) => /^martinsharkey\.agent-bridge-\d/.test(d))
-      .sort()
-      .pop();
-    if (!hit) return undefined;
-    return (JSON.parse(fs.readFileSync(path.join(dir, hit, "package.json"), "utf8")) as { version?: string }).version;
+    for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
+      for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+    }
   } catch {
-    return undefined;
+    /* no registry: only the explicit/env dirs */
   }
+  let best: { version: string; dir: string } | undefined;
+  for (const dir of [...new Set(dirs)]) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue; // absent or unreadable: this host is not installed here
+    }
+    for (const name of names.filter((d) => /^martinsharkey\.agent-bridge-\d/.test(d))) {
+      let version: string | undefined;
+      try {
+        version = (JSON.parse(fs.readFileSync(path.join(dir, name, "package.json"), "utf8")) as { version?: string }).version;
+      } catch {
+        continue;
+      }
+      if (!version) continue;
+      if (!best || compareVersions(version, best.version) > 0) best = { version, dir };
+    }
+  }
+  return best?.version;
+}
+
+/**
+ * v0.7.0 Task 1 (#31): check every seat's journal. A broken chain is a FAIL
+ * (tampering); a torn last line or a write failure is a WARN (a crash mid-
+ * write; the reader skips it, the next append re-chains from the last whole
+ * entry).
+ */
+export function checkJournals(ws: string): CheckResult {
+  const dir = path.join(ws, ".agent-bridge", "journal");
+  let seats: string[] = [];
+  try {
+    seats = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -".jsonl".length));
+  } catch {
+    // No journal dir yet — write failures can still exist only with a dir, so
+    // the same catch covers both; fall through to the failure record check.
+  }
+  // v0.6.9 Part 1 (brief v069-stage1-gaps): a recorded journal write failure
+  // is a FAIL naming the seat, the time and the error (spec §8 says "shown by
+  // doctor"; the brief sharpens it to FAIL). The journal itself stays valid —
+  // the failed entry was simply never written.
+  const failures = readJournalWriteFailures(ws);
+  if (failures.length > 0) {
+    const shown = failures.slice(-5);
+    const more = failures.length - shown.length;
+    return fail(
+      "journals",
+      `${failures.length} journal write failure(s) recorded${more > 0 ? ` (showing the last ${shown.length})` : ""}: ${shown.map((f) => `${f.seat}'s journal append failed at ${f.ts} (${f.error})`).join("; ")}`,
+      `a journal append failed (disk, permissions or a broken chain); fix the cause, then delete ${path.join(dir, "write-failures.jsonl")} once acknowledged — the journal itself is intact and the failed entries were never written`
+    );
+  }
+  if (seats.length === 0) return ok("journals", "no journals yet; nothing to check");
+  const warns: string[] = [];
+  for (const seat of seats) {
+    const v = verifyJournal(ws, seat);
+    if (!v.ok) {
+      return fail("journals", `${seat}'s journal breaks at entry ${v.brokenAt} (${v.reason})`, `the journal is tamper-evident; if this is unexpected, ask the owner to inspect ${journalFile(ws, seat)}`);
+    }
+    if (v.torn) warns.push(`${seat}'s journal ends in a torn line (skipped by readers; a crash mid-write)`);
+    if (fs.existsSync(`${journalFile(ws, seat)}.lock`)) warns.push(`${seat}'s journal lock file lingers (a writer crashed or is slow); it self-breaks after 10 s`);
+  }
+  if (warns.length > 0) return warn("journals", warns.join("; "), "no action needed: readers skip torn lines and locks self-break");
+  return ok("journals", `${seats.length} journal(s) chain ok`);
+}
+
+// --- v0.7.0 Task 12: the front end's version and last swap -----------------
+
+/**
+ * The front end's health for this workspace (spec §6): the newest runtime
+ * version against the version `frontVersion` names (a mismatch WARNs — a
+ * front change needs an agent restart), plus the last swap result from
+ * front-state.json (a WARN names the failed release and the reason).
+ * `frontVersion` is the version of the front the doctor is running beside
+ * (from the repo's server/package.json, the same source frontVersion() reads).
+ */
+export function checkFront(ws: string, frontVersion: string): CheckResult {
+  const newest = newestRuntimeRelease(ws);
+  if (!newest) {
+    return ok("front", "no workspace runtime yet; the front starts the core from its configured release");
+  }
+  const installed = path.basename(newest);
+  const state = readFrontState(ws);
+  const swapNote = state
+    ? `last swap: ${state.result}${state.version ? ` to ${state.version}` : ""}${state.reason ? ` (${state.reason})` : ""}`
+    : "no swap recorded yet";
+  if (frontVersion !== installed) {
+    return warn(
+      "front",
+      `front ${frontVersion}, runtime ${installed}; ${swapNote}`,
+      `the front end (${frontVersion}) differs from the installed runtime (${installed}); a front-end change needs an agent restart — the configs point at front.js, so restarting the MCP session picks up the new front`,
+    );
+  }
+  if (state && state.result === "WARN") {
+    return warn(
+      "front",
+      `front ${frontVersion}; last swap FAILED${state.version ? ` to ${state.version}` : ""}${state.reason ? `: ${state.reason}` : ""}`,
+      `the failed core keeps the previous one serving; the updater retries the release. ${state.reason ?? ""}`.trim(),
+    );
+  }
+  return ok("front", `front ${frontVersion}, runtime ${installed}; ${swapNote}`);
 }
 
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
@@ -514,15 +800,275 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMcpConfigs(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
+    checkDoorbellLive(ws, input.repo),
+    checkIpcVars(input.env ?? process.env),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkMailboxes(ws, input.workspaceFolders, input.workspaceFile, input.repo),
     checkPolicy(ws),
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
+    checkAsideFolders(input.home ?? input.repo),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
+    checkFront(ws, serverVersion()),
+    checkJournals(ws),
+    checkBundles(ws, path.join(input.repo, "extension")),
+    checkVendoredCopy(ws, input.repo),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
+}
+
+// --- self-heal (v0.6.1, #32): doctor --fix repairs bridge-owned files ------
+
+export interface RepairResult {
+  /** What was repaired, one line each, human-readable. */
+  repairs: string[];
+  /** What could not be repaired, one line each, with the fix for the owner. */
+  warns: string[];
+  /** True when a repair threw; the caller decides whether that is fatal. */
+  error?: string;
+}
+
+/** JSON.parse-or-null: an unreadable config counts as absent, not as a crash. */
+function readJsonOrUndefined(file: string): any {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `doctor --fix` (v0.6.1, #32): repair exactly the files the bridge owns,
+ * through the same mergeJson path `init` uses (cli/agent-bridge.mjs:116):
+ * - the agent-bridge entry in each *recorded* host's MCP config (policy.json
+ *   `initHosts`); never adds hosts beyond that set, never touches other servers;
+ * - `.agent-bridge/` in .gitignore (the init append, cli/agent-bridge.mjs:140-142);
+ * - alwaysAllow for the bridge tools in roo-format configs.
+ * Hooks are NOT written here (rules §9: only the owner changes hooks) unless
+ * `withHooks` is set, which only the owner passes (`doctor --fix --hooks`).
+ * `serverFor(hostHomeVar, hostWsVar)` builds the entry exactly as init would.
+ */
+export function runDoctorFix(
+  ws: string,
+  opts: {
+    root?: string;
+    withHooks?: boolean;
+    /** Builds the server entry the same way init's configFor does. */
+    entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
+    /** The init .gitignore append, reused verbatim. */
+    ensureGitignore: () => boolean;
+    /** v0.6.8 (M5): git rm --cached the given config paths; returns those removed. */
+    untrackConfigs?: (paths: string[]) => string[];
+    /** Restores the SessionStart hook for a host (owner-only path, --hooks). */
+    ensureHooks?: (host: HostEntry) => void;
+    /** Broadcasts `BRIDGE HEALED <what>` to the workspace's seats. */
+    broadcast?: (what: string) => void;
+  }
+): RepairResult {
+  const repairs: string[] = [];
+  const warns: string[] = [];
+  let error: string | undefined;
+  const reg = workspaceRegistry(ws, opts.root);
+  const recorded = recordedHosts(ws) ?? [];
+  // v0.6.8 (M5): which tracked host configs carry an out-of-workspace
+  // agent-bridge path — snapshotted BEFORE the repair regenerates them.
+  const outsideBefore = new Set(
+    recorded
+      .map((id) => reg.hosts.find((h) => h.id === id))
+      .filter((h): h is HostEntry => Boolean(h))
+      .map((h) => h.mcpConfig.path)
+      .filter((rel) => {
+        const abs = path.join(ws, ...rel.split("/"));
+        let cfg: any;
+        try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { return false; }
+        const entry = cfg?.servers?.["agent-bridge"] ?? cfg?.mcpServers?.["agent-bridge"];
+        if (!entry) return false;
+        const script = ((entry.args ?? []) as unknown[]).find((a) => typeof a === "string" && (String(a).endsWith("front.js") || String(a).endsWith("index.js") || String(a).endsWith("agent-bridge.mjs")));
+        if (typeof script !== "string") return false;
+        const expanded = expandConfigPathForHost(script, ws, reg.hosts.find((h) => h.mcpConfig.path === rel)!, process.env);
+        const resolved = path.resolve(expanded);
+        return resolved !== ws && !resolved.startsWith(ws + path.sep);
+      })
+  );
+  if (recorded.length === 0) {
+    warns.push("no hosts recorded in .agent-bridge/policy.json (initHosts): run agent-bridge init to configure this workspace; nothing to repair");
+  }
+  for (const id of recorded) {
+    const host = reg.hosts.find((h) => h.id === id);
+    if (!host) {
+      warns.push(`recorded host "${id}" is not in the registry or policy hosts; cannot repair it`);
+      continue;
+    }
+    const { file, mutate } = opts.entryFor(host);
+    const abs = path.join(ws, ...file.split("/"));
+    const before = readJsonOrUndefined(abs);
+    const serversKey = Object.keys(mutate)[0];
+    const entryName = Object.keys(mutate[serversKey])[0];
+    const existing = before?.[serversKey]?.[entryName];
+    let changed = false;
+    if (!existing) {
+      changed = true;
+    } else {
+      // Repair alwaysAllow / drifted args by re-merging; other servers untouched.
+      changed = JSON.stringify(existing) !== JSON.stringify(mutate[serversKey][entryName]);
+    }
+    mergeJsonFile(abs, mutate);
+    if (changed) {
+      repairs.push(`${file}: agent-bridge entry restored`);
+      opts.broadcast?.(file);
+    }
+  }
+  // v0.6.8 (M5, layout spec §5): a host config tracked by git while its
+  // agent-bridge entry carried a home or absolute path is regenerated (above,
+  // through entryFor) and removed from the index without deleting the file.
+  // The removal is committed by the workspace's lead, through its own review
+  // gate — reported, never committed here.
+  if (opts.untrackConfigs) {
+    const tracked = recorded
+      .map((id) => reg.hosts.find((h) => h.id === id))
+      .filter((h): h is HostEntry => Boolean(h))
+      .map((h) => h.mcpConfig.path)
+      .filter((rel) => {
+        if (!outsideBefore.has(rel)) {
+          // The pre-fix read missed it (absent or unreadable before repair):
+          // the reason to untrack is gone either way — the repair already
+          // regenerated the file.
+          return false;
+        }
+        try {
+          execFileSync("git", ["-C", ws, "ls-files", "--error-unmatch", "--", rel], { stdio: "ignore" });
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    if (tracked.length > 0) {
+      const removed = opts.untrackConfigs(tracked);
+      if (removed.length > 0) {
+        repairs.push(`${removed.join(", ")}: regenerated and removed from the git index (not deleted); the workspace's lead commits the removal through its own review gate`);
+      }
+    }
+  }
+  if (opts.ensureGitignore()) repairs.push(".gitignore: .agent-bridge/ line restored");
+  if (opts.withHooks) {
+    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+      const abs = path.join(ws, ...host.hooksPath!.split("/"));
+      const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+      opts.ensureHooks?.(host);
+      if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
+        repairs.push(`${host.hooksPath}: SessionStart hook restored`);
+      }
+    }
+  } else {
+    // Rules §9: hooks change only from the owner. Report, never write.
+    // v0.6.9 Part 4: every event the bridge installs is checked and named —
+    // not only SessionStart (the Part-4 review found the WARN as partial as
+    // the repair was). The event list is the CLI's own HOOK_EVENTS, mirrored
+    // here once (cli/agent-bridge.mjs writeHostHooks).
+    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+      const file = path.join(ws, ...host.hooksPath!.split("/"));
+      const cfg = readJsonOrUndefined(file);
+      const missing = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"].filter((ev) => !Array.isArray(cfg?.hooks?.[ev]));
+      if (missing.length > 0) {
+        warns.push(`${host.hooksPath}: ${missing.join(", ")} hook(s) missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
+      }
+    }
+  }
+  return { repairs, warns, error };
+}
+
+// --- v0.6.6: bundles check ---------------------------------------------------
+
+/**
+ * The bundles the workspace opted into (owner's decision, 2026-10-30), and
+ * the state of each one. A file, mode or config key the owner deleted is
+ * respected — never reinstalled — and reported here as WARN so the owner
+ * knows the install is no longer whole. An untouched install gives OK; a
+ * workspace with no opt-in gives OK too (nothing is expected).
+ */
+export function checkBundles(ws: string, extensionRoot: string): CheckResult {
+  const installer = path.join(extensionRoot, "integrations.js");
+  if (!fs.existsSync(installer)) {
+    // Not a bridge install that ships the extension folder (e.g. a stripped
+    // test root): nothing to check.
+    return ok("bundles", "no extension installer shipped; nothing to check");
+  }
+  const integ = require(installer) as {
+    installBundle: (o: any) => { actions: Array<{ item: string; result: string }> };
+    pickBundle: (root: string, host: string, version: string | null) => string | null;
+    profileBundles: (ws: string, o?: any) => string[] | null;
+  };
+  const bundlesRoot = path.join(extensionRoot, "integrations");
+  if (!fs.existsSync(bundlesRoot)) {
+    return ok("bundles", "no bundles shipped with this install; nothing to check");
+  }
+  const optedIn = integ.profileBundles(ws) ?? [];
+  const deleted: string[] = [];
+  for (const host of optedIn) {
+    const bundleDir = integ.pickBundle(bundlesRoot, host, null);
+    if (!bundleDir) continue;
+    // The dry check: installBundle never rewrites a deleted item (it reports
+    // it), so running it here is read-only for the owner's deletions.
+    const r = integ.installBundle({ ws, bundleDir, host, optIn: true });
+    for (const a of r.actions) if (a.result === "deleted") deleted.push(`${host}: ${a.item}`);
+  }
+  if (deleted.length) {
+    return warn(
+      "bundles",
+      `deleted by the owner, left as-is: ${deleted.join("; ")}`,
+      "these items were removed after the bundle installed them; the bridge respects that and will not reinstall them. Restore them yourself (or remove the bundle from .workspace-profile.json) if you want them back",
+    );
+  }
+  return ok("bundles", optedIn.length ? `opted-in bundles intact: ${optedIn.join(", ")}` : "no bundles opted in");
+}
+
+// --- v0.6.8 Part 3: a vendored bridge copy committed in the workspace tree ---
+
+/**
+ * A vendored bridge copy: <ws>/agent-bridge/ (or <ws>/bridge/, <ws>/.agent-bridge-vendored/)
+ * holding a package.json named agent-bridge, while the workspace's own runtime
+ * lives at .agent-bridge/runtime/. WARN: it is the workspace lead's call to
+ * remove a committed folder, never the bridge's (its own review gate).
+ */
+export function checkVendoredCopy(ws: string, repo?: string): CheckResult {
+  const runtimeMarker = path.join(ws, ".agent-bridge", "runtime");
+  for (const dir of ["agent-bridge", "bridge", "agent-bridge-vendored"]) {
+    const pkg = path.join(ws, dir, "package.json");
+    let name: string | undefined;
+    try {
+      name = (JSON.parse(fs.readFileSync(pkg, "utf8")) as { name?: string }).name;
+    } catch {
+      continue;
+    }
+    if (name !== "agent-bridge") continue;
+    // Only a copy OUTSIDE the bridge's own runtime counts: .agent-bridge/runtime/
+    // legitimately holds the same package name.
+    const vendored = path.join(ws, dir);
+    if (runtimeMarker.startsWith(vendored + path.sep)) continue;
+    return warn(
+      "vendored-copy",
+      `${dir}/ is a vendored agent-bridge copy (version ${(JSON.parse(fs.readFileSync(pkg, "utf8")) as { version?: string }).version ?? "unknown"}) committed in this workspace's tree`,
+      `run agent-bridge doctor --fix to install the workspace runtime and repoint the configs; the vendored folder itself is the workspace lead's to remove, through its own review gate`,
+    );
+  }
+  return ok("vendored-copy", "no vendored bridge copy in this workspace");
+}
+
+/** The mergeJson from cli/agent-bridge.mjs, as a local: merge, never overwrite other keys. */
+function mergeJsonFile(file: string, mutate: Record<string, any>): void {
+  let data: any = {};
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    /* absent or unreadable: start fresh */
+  }
+  for (const [section, servers] of Object.entries(mutate)) {
+    data[section] ??= {};
+    for (const [name, entry] of Object.entries(servers)) data[section][name] = entry;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
 }
 
 // --- updater state (E, #30): the updater's own state file, read from the bridge's data ---
@@ -538,6 +1084,32 @@ export interface UpdaterState {
   status?: string;
   version?: string;
   reason?: string;
+  /** #69: the branch a diverged install's local changes were archived on. */
+  archiveBranch?: string;
+}
+
+/**
+ * v0.7.0 Part 2 (#54): how many aside folders (renamed-aside staging copies
+ * the updater could not delete, e.g. a Windows EPERM lock) sit next to the
+ * live install. OK when none; WARN with the count when any survive — they are
+ * bounded (oldest swept first, at most the configured limit) but each one is
+ * disk the owner may want back once the lock is gone.
+ */
+export function checkAsideFolders(home: string): CheckResult {
+  // The updater's asideFolders is reused (never a second lister). Both
+  // server/src (tsx) and server/build sit two levels below the bridge root.
+  const { asideFolders } = require("../../extension/updater.js") as { asideFolders: (parent: string, base: string) => string[] };
+  const resolved = path.resolve(home);
+  const parent = path.dirname(resolved);
+  const base = path.basename(resolved);
+  const stagingBase = `${base}-staging`;
+  const asides = [...asideFolders(parent, stagingBase), ...asideFolders(parent, base)];
+  if (asides.length === 0) return ok("asides", "no renamed-aside update folders");
+  return warn(
+    "asides",
+    `${asides.length} renamed-aside update folder(s) next to ${base} (a Windows lock kept them from being deleted; the updater sweeps the oldest and keeps at most the configured limit)`,
+    `once no process holds them, they are swept on the next update check; to reclaim the disk now, close editors and run: remove ${path.join(parent, stagingBase + "-aside-*")} and ${path.join(parent, base + "-aside-*")}`,
+  );
 }
 
 /**
@@ -560,7 +1132,22 @@ export function checkUpdaterState(file: string): CheckResult {
     return warn("updater", `unreadable update state in ${path.basename(file)}`, `delete ${file}; the next update check rewrites it`);
   }
   const when = st.at ? ` at ${st.at}` : "";
+  // #80: a check skipped because another live process held the update lock is a
+  // normal state, not a failure — OK, never WARN. Checked before the generic
+  // OK path so its clearer wording wins.
+  if (st.status === "skipped-locked") {
+    return ok("updater", `last check: skipped, another live process held the update lock${st.version ? ` while on ${st.version}` : ""}${when}; the next check runs after the other window finishes`);
+  }
   if (st.result === "OK") {
+    // #69: an update that archived a diverged live install still WARNs, naming
+    // the archive branch the local changes are kept on (never deleted).
+    if (st.archiveBranch) {
+      return warn(
+        "updater",
+        `last check: ${st.status}${st.version ? ` to ${st.version}` : ""}${when}: the live install had local changes; they were archived on branch ${st.archiveBranch} and the install was reset`,
+        `the archived work is on branch ${st.archiveBranch} in the live clone; it is never deleted. Re-apply anything still needed by hand`,
+      );
+    }
     return ok("updater", `last check: ${st.status}${st.version ? ` to ${st.version}` : ""}${when}`);
   }
   const reason = st.reason || st.status;

@@ -18,6 +18,7 @@
  *     "handles": { "<seat>": "<estate-unique handle>" },
  *     "workers": { "git": "none" | "commit-only" | "full", "shell": "plain-only" | "any" },
  *     "lead": "<seat>",    // push and merge are lead-only
+ *     "lease": { "stepMinutes": 30, "approvalMinutes": 10 },  // v0.6.6: stuck-request lease
  *     "hosts": [ { ...host adapter entry... } ]  // part R: registry overrides
  *   }
  *
@@ -49,8 +50,34 @@ export interface Policy {
   };
   /** The seat that may push and merge. */
   lead?: string;
+  /**
+   * v0.6.6: the stuck-request lease. A request busy with no new step for
+   * `stepMinutes`, or waiting on an approval for `approvalMinutes`, gets the
+   * requester one "possibly stuck" message. Defaults 30 and 10.
+   */
+  lease?: { stepMinutes?: number; approvalMinutes?: number };
+  /**
+   * #59: who may interrupt a worker seat (stop its task, control its queue).
+   * The key is the seat that may be interrupted; the list holds the seats (and
+   * roles) that may interrupt it. The policy `lead` may interrupt every seat;
+   * a seat may never list itself — interrupt rights are never self-granted.
+   */
+  interruptibleBy?: Record<string, string[]>;
+  /**
+   * v0.6.6: commands the bridge never presses approve on, whoever decides.
+   * Each entry is a command prefix (or a flag such as "--no-verify", matched
+   * anywhere). Empty by default: the owner delegated approval to the lead
+   * (2026-10-30, "I do not want to constrain Claude from working on my behalf").
+   */
+  approvals?: { ownerOnly?: string[] };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
+  /**
+   * Host ids `init` configured in this workspace (#32 self-heal, v0.6.1).
+   * Repairs restore exactly this set, never every detected host. Distinct
+   * from `hosts` (adapter entries).
+   */
+  initHosts?: string[];
 }
 
 export interface PolicyResult {
@@ -69,7 +96,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "hosts"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -147,13 +174,70 @@ export function validatePolicy(raw: unknown): Policy {
       const e = h as Record<string, unknown>;
       if (typeof e.id !== "string" || e.id.trim() === "") throw new Error("each hosts entry needs a non-empty string id");
       if (typeof e.defaultSeat !== "string" || e.defaultSeat.trim() === "") throw new Error(`hosts entry "${e.id}" needs a defaultSeat`);
-      if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only`);
+      if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only", "bob-api"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only | bob-api`);
       if (!e.match || typeof e.match !== "object" || Array.isArray(e.match)) throw new Error(`hosts entry "${e.id}" needs a match object`);
       if (!e.mcpConfig || typeof e.mcpConfig !== "object" || typeof (e.mcpConfig as any).path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig with a path`);
     }
     out.hosts = p.hosts;
   }
+  if (p.lease !== undefined) {
+    if (typeof p.lease !== "object" || p.lease === null || Array.isArray(p.lease)) throw new Error("lease must be an object with stepMinutes and/or approvalMinutes");
+    const l = p.lease as Record<string, unknown>;
+    for (const key of Object.keys(l)) if (key !== "stepMinutes" && key !== "approvalMinutes") throw new Error(`lease.${key} is not a known policy key (expected stepMinutes or approvalMinutes)`);
+    const minutes = (name: "stepMinutes" | "approvalMinutes"): number | undefined => {
+      if (l[name] === undefined) return undefined;
+      const v = l[name];
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error(`lease.${name} must be a positive number of minutes`);
+      return v;
+    };
+    const lease: NonNullable<Policy["lease"]> = {};
+    const step = minutes("stepMinutes");
+    if (step !== undefined) lease.stepMinutes = step;
+    const approval = minutes("approvalMinutes");
+    if (approval !== undefined) lease.approvalMinutes = approval;
+    out.lease = lease;
+  }
+  if (p.approvals !== undefined) {
+    if (typeof p.approvals !== "object" || p.approvals === null || Array.isArray(p.approvals)) throw new Error("approvals must be an object with ownerOnly");
+    const a = p.approvals as Record<string, unknown>;
+    for (const key of Object.keys(a)) if (key !== "ownerOnly") throw new Error(`approvals.${key} is not a known policy key (expected ownerOnly)`);
+    if (a.ownerOnly !== undefined && (!Array.isArray(a.ownerOnly) || a.ownerOnly.some((c) => typeof c !== "string" || c.trim() === ""))) {
+      throw new Error("approvals.ownerOnly must be an array of non-empty command prefixes");
+    }
+    out.approvals = a.ownerOnly === undefined ? {} : { ownerOnly: a.ownerOnly as string[] };
+  }
+  if (p.interruptibleBy !== undefined) {
+    if (typeof p.interruptibleBy !== "object" || p.interruptibleBy === null || Array.isArray(p.interruptibleBy)) throw new Error("interruptibleBy must be an object of seat -> seats (and roles) that may interrupt it");
+    const map: Record<string, string[]> = {};
+    for (const [seat, list] of Object.entries(p.interruptibleBy as Record<string, unknown>)) {
+      if (!SEAT_RE.test(seat)) throw new Error(`interruptibleBy seat "${seat}" is not a valid seat name (lowercase letters, digits, dashes; max 32)`);
+      if (!Array.isArray(list) || list.some((s) => typeof s !== "string" || s.trim() === "")) throw new Error(`interruptibleBy["${seat}"] must be a list of seat names or roles`);
+      if (list.includes(seat)) throw new Error(`interruptibleBy["${seat}"] must not include ${seat} itself: interrupt rights are never self-granted`);
+      map[seat] = list as string[];
+    }
+    out.interruptibleBy = map;
+  }
+  if (p.initHosts !== undefined) {
+    if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {
+      throw new Error("initHosts must be an array of host id strings (written by agent-bridge init)");
+    }
+    out.initHosts = p.initHosts as string[];
+  }
   return out;
+}
+
+/** The host ids init recorded for this workspace (#32): repairs restore exactly this set. Undefined when never initialised. */
+export function recordedHosts(ws: string): string[] | undefined {
+  // #57 put the recorded hosts in .agent-bridge/init.json (written by init, or
+  // as a legacy marker on first use); policy.json `initHosts` is the earlier
+  // v0.6.5 work-in-progress location, still read so nothing recorded is lost.
+  try {
+    const marker = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "init.json"), "utf8"));
+    if (Array.isArray(marker?.hosts) && marker.hosts.every((h: unknown) => typeof h === "string")) return marker.hosts;
+  } catch { /* no marker */ }
+  const pr = loadPolicy(ws);
+  if (pr.error || !pr.policy?.initHosts) return undefined;
+  return pr.policy.initHosts;
 }
 
 /** Read this workspace's policy. A missing file is not an error: `present: false`. */

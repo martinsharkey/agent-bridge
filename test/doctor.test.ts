@@ -167,6 +167,13 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     assert.match(warnRun.detail, /staging-failed/);
     assert.match(warnRun.detail, /npm test failed in staging/);
     assert.match(warnRun.fix, /retries by itself/);
+    // #80: a check skipped because another live process held the update lock is
+    // a normal state — OK, never WARN.
+    fs.writeFileSync(state, JSON.stringify({ at: "2026-10-25T10:06:00Z", result: "OK", status: "skipped-locked", version: "v0.6.0", reason: "another live process holds the update lock" }));
+    const skipped = checkUpdaterState(state);
+    assert.strictEqual(skipped.status, "OK", skipped.detail);
+    assert.match(skipped.detail, /skipped/);
+    assert.match(skipped.detail, /update lock/);
     // An unreadable state file.
     fs.writeFileSync(state, "{ nope");
     const bad = checkUpdaterState(state);
@@ -204,6 +211,9 @@ describe("agent-bridge doctor CLI", () => {
     // copied server/build/doctor.js as CommonJS and the CLI dies on its first
     // import statement (observed on the owner's Windows PC, Node v20.15.0).
     fs.cpSync(path.join(realRepo, "server", "package.json"), path.join(repo, "server", "package.json"));
+    // findInstalledVsix (#43) loads the updater's compareVersions from
+    // extension/updater.js relative to the build dir, so the temp repo needs it.
+    fs.cpSync(path.join(realRepo, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
     fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
     fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
     // Keep "type": "module" from the copied file; only the version is changed.

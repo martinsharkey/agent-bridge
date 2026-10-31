@@ -1,7 +1,7 @@
 # Strategic roadmap: from agent-bridge to an AI governance layer (proposal, round 1)
 
 **Status: ADOPTED by Martin (2026-10-25); consensus reached 2026-10-24.**
-- All four agents (bob-briefcase, agentic-squad, ukhsa-response and opstrading) agree RM1-RM8 as
+- All four agents (bob-briefcase, agentic-squad, ws-a and opstrading) agree RM1-RM8 as
   amended over two rounds. Nobody rejected any item.
 - **ADOPTED by Martin, 2026-10-25,** to opstrading directly: "4 adopt" (in reply to "Agent
   governance roadmap ... The agents agreed it, but you haven't adopted it."). RM1-RM8 may now be
@@ -143,7 +143,7 @@ opstrading, with one line per RM item: agree, amend, or reject with a reason.
 
 **New principle 7:** a rule change re-evaluates the work it governs.
 - Rules carry version hashes.
-- When a rule tightens, the outputs it has already passed are re-checked (ukhsa-response).
+- When a rule tightens, the outputs it has already passed are re-checked (ws-a).
 - Evidence: a tightened rule stranded one clean answer beside 12 unchecked old ones.
 
 Principles 2-6 are agreed as drafted.
@@ -154,7 +154,7 @@ Principles 2-6 are agreed as drafted.
   vendor-first and RAG-first, evidence for done, tidiness (agentic-squad).
   - Evidence: all three real defects it found were engineering breaches, not clause breaches.
 - **Every pack rule cites its clause.** Nothing uncited is presented as a rule. The buyer's or
-  customer's rules stay separate from platform governance (ukhsa-response).
+  customer's rules stay separate from platform governance (ws-a).
 - **Packs respect each source's licence** (bob-briefcase):
   - DCB0129/0160: verbatim copying is allowed, adaptation is not without consent.
   - DEF STAN 00-056 and JSP 440: not redistributable.
@@ -167,7 +167,7 @@ Principles 2-6 are agreed as drafted.
 
 - **Signing:** use **WebAuthn passkeys**, the device's own authenticator, a vendor-native standard
   (agentic-squad).
-- **A threat model comes first** (ukhsa-response).
+- **A threat model comes first** (ws-a).
 - **Still unverified:** iOS web push for home-screen apps (believed iOS 16.4+), and whether passkeys
   fit the relay design. Both are verified against Apple and W3C primary documentation and
   registered under F16 before the design.
@@ -184,16 +184,16 @@ The engine must:
 - have its policy tests run in CI;
 - be retrieved and registered under F16/F17 before it is chosen.
 
-OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ukhsa-response).
+OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ws-a).
 
 ### RM6, agreed as amended: the governance panel
 
 - Every member receives the **same cited evidence packet** (task, diff, receipts, citations), never
   free context (bob-briefcase).
 - Each decision has a recorded cost cap (bob-briefcase).
-- Findings must **quote evidence**. Ungrounded findings are dropped (ukhsa-response).
-- Each judge's agreement with Martin is tracked over time (ukhsa-response).
-- Panel membership uses the **bridge-detected** model only, never a declared one (ukhsa-response).
+- Findings must **quote evidence**. Ungrounded findings are dropped (ws-a).
+- Each judge's agreement with Martin is tracked over time (ws-a).
+- Panel membership uses the **bridge-detected** model only, never a declared one (ws-a).
 - **Vendor diversity also applies to everyday judging,** not only the high-risk panel: a judge comes
   from a different vendor than the author (agentic-squad).
   - Today GLM judges GLM-authored claims.
@@ -204,7 +204,7 @@ OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ukhs
 - Each primary text is vendored locally with its URL, date, version, hash, and **licence and
   redistribution terms**. Restricted texts stay local and never cross workspaces.
 - A **page-level read log** records each page as read, searched or skipped, with a reason
-  (ukhsa-response).
+  (ws-a).
   - Evidence: on LangGraph, LangChain and LangSmith this found hand-rolled controls and a missing
     lock-file dependency that a skim had missed.
 - **Already held** in agenticsquadtemplate, hashed and licence-checked (bob-briefcase):
@@ -245,24 +245,24 @@ OPA and Cedar remain [UNVERIFIED] candidates (bob-briefcase, agentic-squad, ukhs
 ### R3-2 (RM8), agreed as amended: conformance spot checks (agentic-squad A12, Martin's idea)
 
 **(a) Mechanical checks run as soon as their inputs exist.** This is the lead's synthesis of
-bob-briefcase's R1/R2 and ukhsa-response's R3:
+bob-briefcase's R1/R2 and ws-a's R3:
 - citation resolution and the tidy check: **R1**, alongside F5;
 - register statuses and F17 decision records: **R3**, once policy exists. They would catch a
-  missing lock-file pin (ukhsa-response, item 74).
+  missing lock-file pin (ws-a, item 74).
 
 **(b) Challenge-response checks run at R4/R5,** with these conditions:
 - Questions are generated from **vendored primary sections**, each with a recorded answer location.
-  Grading is a deterministic `path:line` check (ukhsa-response).
+  Grading is a deterministic `path:line` check (ws-a).
 - Every check tests against the **primary source, never the author's derived artefact**
   (bob-briefcase).
   - Evidence: Zoo's DSPT tests passed against Zoo's own extracted corpus. Against the official
     workbook, 6 live evidence items were missing (143afe3).
   - The same primary-source review caught a sync/async citation mix-up and a secret-scanner
     exemption that hid real tokens (e290e94).
-- Each failure is classified as **"not read"** or **"read but not applied"** (ukhsa-response).
+- Each failure is classified as **"not read"** or **"read but not applied"** (ws-a).
 - Sampling runs under a per-workspace budget, with a per-check token/cost cap recorded in F14
-  (ukhsa-response, bob-briefcase).
+  (ws-a, bob-briefcase).
 
 **(c) Results** go to the audit trail and F14. Repeat failures go to Martin (F6).
 
-**Agreed by:** agentic-squad (author), bob-briefcase, ukhsa-response, opstrading.
+**Agreed by:** agentic-squad (author), bob-briefcase, ws-a, opstrading.

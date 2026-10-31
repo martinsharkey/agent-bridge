@@ -4,7 +4,8 @@
 //
 //   agent-bridge init [workspace] [--hosts id,id] write host config into a workspace
 //     --workspace-name <name> --handle <seat>=<handle> ...   also write/update .agent-bridge/policy.json
-//   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout)
+//   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout; alerts go to stderr)
+//   agent-bridge wait <messageId> [secs]         resume waiting for the reply to a request (exit 5 on timeout)
 //   agent-bridge send <to> <text|file|->
 //   agent-bridge cancel <messageId> [reason]     cancel a request (as AGENT_BRIDGE_NAME, or the human seat without it)
 //   agent-bridge inbox                            unread messages for me (marks them read)
@@ -19,6 +20,8 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+const requireCjs = createRequire(import.meta.url);
 
 // #57: a folder that was never set up is a usage error, not a crash: say so in
 // one line and exit 1. Anything else keeps its stack trace.
@@ -56,20 +59,87 @@ const requireMe = () => {
 const out = (x) => console.log(JSON.stringify(x, null, 2));
 const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
 
-// Paths written into workspace config. Prefer a $HOME-relative form so configs travel between machines
-// that install the bridge at ~/.agent-bridge.
-// Always '/', whatever the platform: the config is committed and read on macOS and Windows alike,
-// and Node accepts '/' on Windows (a '\' written on Windows cannot be resolved on a Mac).
-const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length).split(path.sep).join("/") : null;
-// The server path written for a host, using that host's own home variable
-// (${env:HOME} for roo-family, ${HOME} for claude-code, per hosts/registry.json).
-const serverFor = (homeVar) => {
-  const abs = path.join(HOME_DIR, "server/build/index.js").split(path.sep).join("/");
-  if (!homeRel) return abs;
-  const rel = `${homeVar}${homeRel}/server/build/index.js`;
-  return rel;
-};
-const cliFor = () => (homeRel ? `"$HOME${homeRel}/cli/agent-bridge.mjs"` : JSON.stringify(path.join(HOME_DIR, "cli/agent-bridge.mjs")));
+// v0.6.8 (#53, spec 2026-10-25 §11; layout spec 2026-10-29 §3 rule 3): one
+// bridge copy per workspace. The runtime install lives at
+// <workspace>/.agent-bridge/runtime/<version>/, and every path written into a
+// host config or hook is workspace-relative through that host's OWN variable:
+// ${workspaceFolder} for roo/vscode/bob formats (corpora/vendor/zoo-code
+// observed; docs/vendor/vscode/mcp-configuration.md:104; agenticsquadtemplate
+// .bob/mcp.json), ${CLAUDE_PROJECT_DIR} for claude-code (corpora/vendor/
+// claude-code/hooks.md:593, mcp.md:119 — set on stdio MCP servers and hooks
+// alike; a `:-` default is required in .mcp.json command/args per mcp.md:123).
+// No absolute or home paths anywhere in the generated config.
+// Always '/', whatever the platform: the config is read on macOS and Windows
+// alike, and Node accepts '/' on Windows (a '\' written on Windows cannot be
+// resolved on a Mac).
+const RUNTIME_VERSION = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "package.json"), "utf8")).version;
+// The runtime version the current repair targets: the workspace's own
+// runtime when one exists (v0.6.8 M1 migration keeps the installed release),
+// else this CLI's version. Set by ensureRuntime before configs regenerate.
+let activeRuntimeVersion = RUNTIME_VERSION;
+// v0.7.0 Task 12 (#31): the entry every MCP config points at is the FRONT
+// (server/build/front.js), not the core's index.js. The front owns the
+// agent's connection and swaps the core beneath it without dropping the
+// agent; a config pointing at index.js is migrated by the self-heal repair.
+// A runtime that does not ship front.js yet (a pre-0.7 release kept by the
+// v0.6.8 migration) keeps index.js — the writer never points at a file the
+// runtime does not have. The workspace whose runtime the entry targets is
+// set by the command handlers (init / doctor --fix / session-start) before
+// any config is written; without one, the CLI's own tree decides.
+let configTargetWs = null;
+const frontJsShipped = () =>
+  fs.existsSync(
+    path.join(
+      configTargetWs ?? HOME_DIR,
+      ".agent-bridge",
+      "runtime",
+      activeRuntimeVersion,
+      "server",
+      "build",
+      "front.js",
+    ),
+  );
+// The server path written for a host, using that host's own workspace variable.
+const serverFor = (homeVar, wsVar) =>
+  `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${activeRuntimeVersion}/server/build/${frontJsShipped() ? "front" : "index"}.js`;
+// The environment the front needs: its workspace (to watch the runtime and
+// record swap state). Passed as --front-workspace after the script.
+const FRONT_WS_FLAG = "--front-workspace";
+// The CLI path written into hooks, workspace-relative.
+const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
+
+// v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
+// installs for a host with a hooksPath, and the one writer that installs
+// them — used by BOTH init (owner-run) and doctor --fix --hooks, so the two
+// can never drift again (the Part-4 review found --hooks restoring only
+// SessionStart while init wrote all four). Claude Code's hooks substitute
+// ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593); bob hooks
+// run from the task working directory with no path variable (corpora/vendor/
+// ibm-bob lifecycle-hooks.md "Command details"), so they get a plain
+// relative path. Workspace scope only.
+const HOOK_EVENTS = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"];
+
+function writeHostHooks(wsDir, host) {
+  const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
+  mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
+    d.hooks ??= {};
+    // SessionStart reports bridge state and re-arms the watcher.
+    const command = `node ${hookCliFor(host)} session-start`;
+    d.hooks.SessionStart ??= [];
+    if (!d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command))) {
+      d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+    }
+    // The journal hooks (v0.7.0): the same stdin-JSON payload shape the
+    // SessionStart hook receives.
+    const jcommand = `node ${hookCliFor(host)} journal-hook`;
+    for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {
+      d.hooks[ev] ??= [];
+      if (!d.hooks[ev].some((g) => (g.hooks ?? []).some((h) => h.command === jcommand))) {
+        d.hooks[ev].push({ hooks: [{ type: "command", command: jcommand, timeout: 10 }] });
+      }
+    }
+  });
+}
 
 function mergeJson(file, mutate) {
   let data = {};
@@ -87,12 +157,25 @@ async function registryFor(ws) {
   return hosts.mergeHosts(hosts.loadRegistry(HOME_DIR), pr.error ? undefined : pr.policy?.hosts);
 }
 
+// The shared tool list, defined once in server/src/hosts.ts (#42): the server
+// registers exactly these tools, so init must write exactly these into
+// alwaysAllow — never a second copy here (that is how `cancel` went missing).
+const hostsTools = (await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href)).toolsList;
+
 /** The agent-bridge server entry for one host, in that host's own config shape. */
 function configFor(host) {
-  const tools = ["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+  const tools = hostsTools();
   const wsVar = host.mcpConfig.workspaceVar ?? null;
-  const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}")] };
+  // v0.6.8: claude-code has no workspaceVar in the registry but understands
+  // ${CLAUDE_PROJECT_DIR:-.} in .mcp.json (mcp.md:119,123).
+  const entryVar = wsVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+  const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}", entryVar)] };
   if (wsVar) entry.args.push("--workspace", wsVar);
+  // v0.7.0: the front (not the core) reads this flag — it names the workspace
+  // whose runtime the front watches for a new release. The core's own
+  // --workspace flag is gone with index.js: the front resolves the core's
+  // workspace from the release folder itself, so the flag is not double-purposed.
+  entry.args.push(FRONT_WS_FLAG, entryVar);
   if (host.mcpConfig.format === "roo") entry.timeout = 3600;
   if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = tools;
   const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
@@ -116,8 +199,19 @@ function registryForSync(ws) {
   return { hosts: [...byId.values()] };
 }
 
-function init(ws, opts = {}) {
-  const tools = ["whoami", "discover", "send", "read_inbox", "wait_for_messages", "ask", "reply", "list_agents", "transcript"];
+async function init(ws, opts = {}) {
+  configTargetWs = ws; // the runtime the entry targets is this workspace's
+  // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace — no
+  // .agent-bridge/ at all — installs its runtime from the newest release tag
+  // on the origin BEFORE any config is written (the configs name the runtime
+  // version they point at). A workspace that already has any .agent-bridge/
+  // state (init marker, policy, runtime) is not fresh: it keeps today's
+  // M1/self-heal behaviour. Offline or no tag: fail with a clear message
+  // naming the missing release; never fall back silently to a home copy.
+  if (!fs.existsSync(path.join(ws, ".agent-bridge"))) {
+    const runtimeHome = await installRuntimeFromRelease(ws);
+    if (!runtimeHome) process.exit(1);
+  }
   const hosts = opts.hosts; // resolved HostEntry[]
   for (const host of hosts) {
     const { file, mutate } = configFor(host);
@@ -128,26 +222,83 @@ function init(ws, opts = {}) {
       }
     });
   }
+  // v0.6.8 Part 4 (layout spec §3 rules 2-3): the profile drives the rest of
+  // setup. Each registry tool listed in .workspace-profile.json is installed
+  // pinned (registry/tools.json), its bundle rides along, and its MCP entry
+  // is written into every configured host's config with host variables only.
+  let profileTools = { tools: [], bundles: [] };
+  const profile = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8")); } catch { return null; } })();
+  if (profile) {
+    // integrations.js is CommonJS; load it through createRequire (the CLI is ESM).
+    const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
+    const catalog = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "registry", "tools.json"), "utf8"));
+    const wanted = (profile.workspace_tools ?? [])
+      .map((t) => (typeof t === "string" ? t : t?.id))
+      .map((id) => (catalog.tools ?? []).find((x) => x.id === id))
+      .filter(Boolean);
+    // Install the pinned tools and their bundles. An install failure is
+    // reported but never blocks the config write: the entry's shape comes
+    // from the catalog pin, not from what landed on disk.
+    try {
+      profileTools = await integ.installWorkspaceTools(ws, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+    } catch (e) {
+      console.error(`agent-bridge: workspace tool install failed: ${e && e.message ? e.message : e}`);
+    }
+    for (const host of hosts) {
+      const { file } = configFor(host);
+      mergeJson(path.join(ws, ...file.split("/")), (d) => {
+        const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+        d[section] ??= {};
+        for (const tool of wanted) {
+          if (!tool.mcp) continue;
+          const entry = { command: tool.mcp.command, args: tool.mcp.args.map((a) => String(a).replace(/\$\{workspaceFolder\}/g, host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}")) };
+          if (host.mcpConfig.alwaysAllowKey && tool.mcp.alwaysAllow) entry[host.mcpConfig.alwaysAllowKey] = tool.mcp.alwaysAllow;
+          d[section][tool.id] = entry;
+        }
+        // The profile's registry servers (registry/<id>/manifest.json): source
+        // travels with the bridge release; data stays under the workspace.
+        for (const r of profile.registry ?? []) {
+          const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
+          try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+            // The registry server travels with the bridge release: its source
+            // is reached through the workspace runtime (layout spec §3 rule 2).
+            const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${manifest.source}`;
+            d[section][manifest.mcpId ?? r.id] = {
+              command: manifest.runtime === "python3" ? "python3" : "node",
+              args: [src, ...(manifest.startArgs ?? []).map((a) => String(a).replace("${workspace}", wsVar))],
+            };
+          } catch { /* unknown registry id: the workspace's own business */ }
+        }
+      });
+    }
+  }
   // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
   // the watcher after any restart. Written for each selected host that has one.
+  // v0.7.0 Task 3 (#31): init is owner-run, so it also arms the journal hooks
+  // (PostToolUse, UserPromptSubmit, Stop → journal-hook). doctor --fix — which
+  // agents run through session-start — still needs --hooks for these (§9).
   const hookHosts = hosts.filter((h) => h.hooksPath);
-  for (const host of hookHosts) mergeJson(path.join(ws, ...host.hooksPath.split("/")), (d) => {
-    d.hooks ??= {};
-    d.hooks.SessionStart ??= [];
-    const command = `node ${cliFor()} session-start`;
-    const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
-    if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
-  });
+  for (const host of hookHosts) writeHostHooks(ws, host);
   // roo-family fallback listener (only needed if the VS Code extension is not installed).
   for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
     const dir = path.dirname(path.join(ws, ...host.mcpConfig.path.split("/")));
     fs.mkdirSync(path.join(dir, "commands"), { recursive: true });
     fs.copyFileSync(path.join(HOME_DIR, "templates/listen.md"), path.join(dir, "commands", "listen.md"));
   }
-  // Mailbox stays out of git.
+  // Mailbox stays out of git. v0.6.8 Part 4 (layout spec §3 rule 3): the
+  // generated host configs are bridge-owned, so they are git-ignored too —
+  // the project repo carries only .workspace-profile.json.
   const gi = path.join(ws, ".gitignore");
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
-  if (!/^\/?\.agent-bridge\/?$/m.test(cur)) fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
+  let giNew = cur;
+  if (!/^\/?\.agent-bridge\/?$/m.test(giNew)) giNew += `${giNew.endsWith("\n") || giNew === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
+  for (const host of hosts) {
+    const rel = host.mcpConfig.path;
+    if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(giNew)) giNew += `${giNew.endsWith("\n") ? "" : "\n"}${rel}\n`;
+  }
+  if (giNew !== cur) fs.writeFileSync(gi, giNew);
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   // #57: the init marker is what makes this folder a bridge workspace; nothing
   // else creates a mailbox. Hosts from an earlier init are kept.
@@ -159,10 +310,14 @@ function init(ws, opts = {}) {
   });
   // F20: init writes/updates the workspace policy file, never overwriting
   // other keys. Handles must be unique within the file.
-  const writesPolicy = opts.workspaceName || (opts.handles && opts.handles.length > 0);
-  if (writesPolicy) {
-    mergeJson(path.join(ws, ".agent-bridge", "policy.json"), (d) => {
-      if (opts.workspaceName) d.workspace = opts.workspaceName;
+  // A (#32): init always writes the policy now, recording the host ids it
+  // configured under "initHosts" so repairs restore exactly that set —
+  // never every detected host (a self-heal must not add hosts the owner
+  // deliberately left out; bob-briefcase's corrected scope, issue #32).
+  mergeJson(path.join(ws, ".agent-bridge", "policy.json"), (d) => {
+    if (opts.workspaceName) d.workspace = opts.workspaceName;
+    d.initHosts = [...new Set([...(Array.isArray(d.initHosts) ? d.initHosts : []), ...hosts.map((h) => h.id)])];
+    if (opts.workspaceName || (opts.handles && opts.handles.length > 0)) {
       d.handles ??= {};
       // Handles already in the file, minus seats being rewritten now.
       const seen = new Map(Object.entries(d.handles).filter(([seat]) => !opts.handles.some((h) => h.seat === seat)).map(([seat, handle]) => [handle, seat]));
@@ -173,15 +328,59 @@ function init(ws, opts = {}) {
         seen.set(handle, seat);
         d.handles[seat] = handle;
       }
-    });
-  }
+    }
+  });
   console.log(`agent-bridge initialised in ${ws}
-${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
-${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
-${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
+ ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
+ ${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
+ ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
-  code --install-extension ${path.join(HOME_DIR, "extension/agent-bridge.vsix")}`);
+  code --install-extension ${path.join(ws, ".agent-bridge", "runtime", activeRuntimeVersion, "extension", "agent-bridge.vsix")}`);
 }
+
+// v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace (no
+// .agent-bridge/ at all) gets its runtime from the newest release tag on the
+// repo's origin, through the updater's own staging/verify/test path — never a
+// copy of a legacy home install, which is the defect this fixes (a machine
+// with an old ~/.agent-bridge used to seed brand-new workspaces with it).
+// Reuses extension/updater.js installRuntime: no second installer. The origin
+// is $AGENT_BRIDGE_ORIGIN (tests point it at a local bare repo), else the
+// running CLI's own git origin. Returns the runtime home, or null with a
+// clear message naming the missing release — a silent fallback to a home
+// copy is exactly what must not happen.
+const installRuntimeFromRelease = async (wsDir) => {
+  const updater = requireCjs(path.join(HOME_DIR, "extension", "updater.js"));
+  const origin = process.env.AGENT_BRIDGE_ORIGIN
+    || (() => {
+      try {
+        return execFileSync("git", ["-C", HOME_DIR, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        return null;
+      }
+    })();
+  if (!origin) {
+    console.error(`agent-bridge: no release origin for the workspace runtime (neither $AGENT_BRIDGE_ORIGIN nor this install's git origin); cannot install into ${wsDir}`);
+    return null;
+  }
+  let refs = "";
+  try {
+    refs = execFileSync("git", ["ls-remote", "--tags", "--refs", origin, "v*"], { encoding: "utf8", timeout: 120000, stdio: ["ignore", "pipe", "ignore"], env: updater.cleanEnv() });
+  } catch (e) {
+    console.error(`agent-bridge: cannot reach ${origin} to list release tags (${e instanceof Error ? e.message : String(e)}); cannot install the workspace runtime into ${wsDir}`);
+    return null;
+  }
+  const tags = refs.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.slice(l.lastIndexOf("/") + 1));
+  const latest = updater.latestReleaseTag(tags);
+  if (!latest) {
+    console.error(`agent-bridge: no release tag reachable from ${origin}; cannot install the workspace runtime into ${wsDir} (a fresh workspace installs from a release tag; it never falls back to a home copy)`);
+    return null;
+  }
+  const { home } = await updater.installRuntime(wsDir, latest, { origin });
+  // The configs this init writes must point at the release just installed,
+  // not at the CLI's own (possibly newer, unreleased) tree.
+  activeRuntimeVersion = latest.replace(/^v/, "");
+  return home;
+};
 
 if (cmd === "init") {
   // agent-bridge init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]...
@@ -199,7 +398,8 @@ if (cmd === "init") {
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
-    } else if (a === "--json") { /* not for init */ }
+    } else if (a === "--hooks") opts.hooks = true; // v0.7.0: owner-only; arms SessionStart + journal hooks
+    else if (a === "--json") { /* not for init */ }
     else positional ??= a;
   }
   const wsDir = path.resolve(positional ?? workspace());
@@ -223,7 +423,7 @@ if (cmd === "init") {
     selected = ids.map(byId);
   }
   opts.hosts = selected;
-  init(wsDir, opts);
+  await init(wsDir, opts);
   process.exit(0);
 }
 
@@ -240,10 +440,184 @@ const line = (seat, m) => {
   return `- ${tag} from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`;
 };
 
+// v0.6.8 (M1, layout spec §5): ensure the workspace runtime exists. When
+// <ws>/.agent-bridge/runtime/<version>/ is missing, the legacy home install
+// (~/.agent-bridge, a v0.6.x shared copy) is COPIED into it — never moved, so
+// other workspaces on the machine keep working until each has migrated (the
+// bridge removes the home copy only when no workspace uses it; a later
+// change). Returns the runtime home, or null when no source install exists.
+const ensureRuntime = (wsDir) => {
+  // Source candidates: the legacy shared home install first (the version the
+  // workspace actually runs), else this running CLI's own install.
+  const candidates = [
+    process.env.AGENT_BRIDGE_HOME,
+    path.join(os.homedir(), ".agent-bridge"),
+    HOME_DIR,
+  ].filter(Boolean);
+  for (const src of [...new Set(candidates.map((c) => path.resolve(c)))]) {
+    const srcPkg = path.join(src, "package.json");
+    if (!fs.existsSync(srcPkg)) continue;
+    // The runtime keeps the SOURCE install's own version: the workspace keeps
+    // running the release it ran, and the updater moves it forward from there.
+    const version = JSON.parse(fs.readFileSync(srcPkg, "utf8")).version;
+    if (!version) continue;
+    const home = path.join(wsDir, ".agent-bridge", "runtime", version);
+    if (fs.existsSync(path.join(home, "cli", "agent-bridge.mjs")) || fs.existsSync(path.join(home, "server", "build", "index.js"))) {
+      activeRuntimeVersion = version; // the workspace already runs this release
+      return home;
+    }
+    fs.mkdirSync(path.dirname(home), { recursive: true });
+    fs.cpSync(src, home, {
+      recursive: true,
+      filter: (f) => {
+        const rel = path.relative(src, f).split(path.sep).join("/");
+        // Never copy the old install's own update scaffolding or gitignored state.
+        return rel !== ".git" && !/^-|\b(staging|previous|aside)/.test(path.basename(rel)) && !rel.startsWith(".agent-bridge/");
+      },
+    });
+    activeRuntimeVersion = version;
+    return home;
+  }
+  return null;
+};
+
+// The repair `doctor --fix` applies, through init's own functions. Shared by
+// the doctor command and session-start (C, #32). Never writes hooks unless
+// the owner passes --hooks (rules §9).
+const runFix = async (wsDir, { withHooks = false } = {}) => {
+  const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
+  // The workspace's registry hosts (for the gitignore of bridge-owned configs).
+  let regHostsForFix = [];
+  try {
+    const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+    regHostsForFix = hostsMod.loadRegistry(HOME_DIR).hosts;
+  } catch { /* no registry readable: only the mailbox line is ensured */ }
+  const broadcast = (what) => {
+    try {
+      mb.sendMessage(wsDir, "agent-bridge", "*", `BRIDGE HEALED ${what}`, { subject: "bridge-healed" });
+    } catch { /* mailbox may not exist yet */ }
+  };
+  // v0.6.8 (M1): migrate before repairing — the regenerated configs point at
+  // the workspace runtime, so it must exist first.
+  configTargetWs = wsDir;
+  const runtimeHome = ensureRuntime(wsDir);
+  // v0.6.8 Part 3: a vendored bridge copy in the workspace tree. The fix
+  // repoints the configs (above); the folder itself is the workspace lead's
+  // to remove through its own review gate — reported, never deleted.
+  let vendoredNote = null;
+  for (const dir of ["agent-bridge", "bridge", "agent-bridge-vendored"]) {
+    const pkg = path.join(wsDir, dir, "package.json");
+    try {
+      const p = JSON.parse(fs.readFileSync(pkg, "utf8"));
+      if (p?.name === "agent-bridge" && !pkg.startsWith(path.join(wsDir, ".agent-bridge"))) { vendoredNote = dir; break; }
+    } catch { /* not a vendored copy */ }
+  }
+  const result = await doctor.runDoctorFix(wsDir, {
+    ...(runtimeHome ? { runtimeHome } : {}),
+    ...(runtimeHome ? { runtimeHome } : {}),
+    root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
+    withHooks,
+    entryFor: configFor,
+    ensureGitignore: () => {
+      // The exact write init uses: the mailbox plus every bridge-owned host
+      // config (v0.6.8: the configs are generated, so they are git-ignored;
+      // the project repo carries only .workspace-profile.json).
+      const gi = path.join(wsDir, ".gitignore");
+      const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
+      let next = cur;
+      if (!/^\/?\.agent-bridge\/?$/m.test(next)) next += `${next.endsWith("\n") || next === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
+      for (const host of regHostsForFix) {
+        const rel = host.mcpConfig.path;
+        if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(next)) next += `${next.endsWith("\n") ? "" : "\n"}${rel}\n`;
+      }
+      if (next === cur) return false;
+      fs.writeFileSync(gi, next);
+      return true;
+    },
+    // v0.6.8 Part 5 (M5): a config that was tracked while carrying a home or
+    // absolute path is removed from the git index without deleting the file;
+    // committing that removal is the workspace lead's, through its review
+    // gate. Returns the removed paths for the fix report.
+    untrackConfigs: (paths) => {
+      const removed = [];
+      for (const rel of paths) {
+        try {
+          execFileSync("git", ["-C", wsDir, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel], { stdio: "ignore" });
+          removed.push(rel);
+        } catch { /* not a git repo or not tracked: nothing to remove */ }
+      }
+      return removed;
+    },
+    ensureHooks: (host) => {
+      // v0.6.9 Part 4: the SAME writer init uses, for every hook event
+      // (SessionStart + the journal hooks), so --hooks restores them all.
+      // Only reachable with --hooks (owner; rules §9).
+      writeHostHooks(wsDir, host);
+    },
+    broadcast,
+  });
+  if (vendoredNote) result.warns.push(`${vendoredNote}/ is a vendored bridge copy: the configs now point at the workspace runtime; the vendored folder is left in place for the workspace's lead to remove through its own review gate`);
+  return result;
+};
+
+// #49: the doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
+// (v0.6), where <seat> is any registry seat — the names come from the
+// registry, never literals, and the pattern must not stay on the stale
+// `bridge-question`/`bridge-approval` forms.
+const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map((h) => h.defaultSeat).filter(Boolean))].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})-(question|approval)$`);
+
+// #49: ask must not return on the first alert. While waiting for the reply
+// (the message whose replyTo is the request id), every other unread message —
+// an approval alert, a forwarded question, anything — is printed to stderr
+// and the wait continues until the reply or the timeout. The request id is in
+// the JSON output, so a timed-out ask can be resumed with `wait <id>`.
 if (cmd === "ask") {
-  const r = await mb.ask(ws, requireMe(), a1, body(a2), Number(a3 || 3600) * 1000);
-  out(r);
-  process.exit(r.reply ? 0 : 5);
+  const me = requireMe();
+  const timeoutMs = Number(a3 || 3600) * 1000;
+  const sent = mb.sendMessage(ws, me, a1, body(a2));
+  const deadline = Date.now() + timeoutMs;
+  // #49: alerts print to stderr, each once; the wait itself never acks
+  // anything (an acked reply would be lost to the filter below).
+  const isReply = (m) => m.replyTo === sent.id && (m.from === a1 || m.from === "agent-bridge");
+  const seen = new Set();
+  const r = await new Promise((resolve) => {
+    const check = () => {
+      const unread = mb.allMessages(ws).filter((m) => !m.cancelled && (m.to === me || m.to === "*") && m.from !== me);
+      const reply = unread.find(isReply);
+      if (reply) return resolve(reply);
+      for (const m of unread) {
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        console.error(`agent-bridge: alert while waiting for the reply to ${sent.id} (from ${m.from}${m.subject ? ` [${m.subject}]` : ""}, id ${m.id}): ${m.body.slice(0, 600)}`);
+      }
+      if (Date.now() >= deadline) resolve(null);
+      else setTimeout(check, 500);
+    };
+    check();
+  });
+  out({ sent, reply: r ?? null });
+  process.exit(r ? 0 : 5);
+} else if (cmd === "wait") {
+  // #49: resume waiting for the reply to a request an ask gave up on.
+  const me = requireMe();
+  const timeoutMs = Number(a2 || 3600) * 1000;
+  const original = mb.allMessages(ws).find((m) => m.id === a1);
+  if (!original) {
+    console.error(`agent-bridge: no message with id ${a1}`);
+    process.exit(64);
+  }
+  const deadline = Date.now() + timeoutMs;
+  const r = await new Promise((resolve) => {
+    const check = () => {
+      const reply = mb.readInbox(ws, me, { ack: true, filter: (m) => m.replyTo === a1 && (m.from === original.to || m.from === "agent-bridge") })[0];
+      if (reply) resolve(reply);
+      else if (Date.now() >= deadline) resolve(null);
+      else setTimeout(check, 500);
+    };
+    check();
+  });
+  out({ waitedFor: a1, reply: r ?? null });
+  process.exit(r ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
 // F4: cancel a request. With AGENT_BRIDGE_NAME set, the CLI cancels as that
 // seat (and the mailbox enforces issuer-only); with nothing set it acts as the
@@ -253,11 +627,61 @@ else if (cmd === "cancel") {
   out(mb.cancelRequest(ws, seat, a1, a2 || "cancelled by requester"));
   process.exit(0);
 }
+// v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
+// agent-bridge decide <requestId> approve|reject <hash> [reason]
+else if (cmd === "decide") {
+  const seat = me || mb.HUMAN_SEAT;
+  const decision = a2;
+  const hash = a3;
+  const reason = argv.slice(5).join(" ");
+  if (decision !== "approve" && decision !== "reject") {
+    console.error("agent-bridge: decide takes approve|reject as its second argument");
+    process.exit(64);
+  }
+  out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
+  process.exit(0);
+}
+// #59: interrupt a worker seat and control its queue. With AGENT_BRIDGE_NAME
+// set, the CLI acts as that seat (the mailbox enforces lead /
+// interruptibleBy); with nothing set it acts as the human seat.
+// agent-bridge interrupt <seat> [reason] [-- instruction]
+// agent-bridge queue <seat>
+// agent-bridge queue-drop <seat> <messageId> [reason]
+// agent-bridge queue-reorder <seat> <messageId> [beforeMessageId]
+else if (cmd === "interrupt") {
+  const seat = me || mb.HUMAN_SEAT;
+  const rest = argv.slice(3);
+  const sep = rest.indexOf("--");
+  const reasonPart = sep >= 0 ? rest.slice(0, sep) : rest;
+  const instruction = sep >= 0 ? rest.slice(sep + 1).join(" ") : "";
+  const reason = reasonPart.slice(1).join(" ") || "interrupted";
+  out(mb.interruptSeat(ws, seat, a1, reason, instruction));
+  process.exit(0);
+}
+else if (cmd === "queue") {
+  const seat = me || mb.HUMAN_SEAT;
+  out(mb.listQueue(ws, seat, a1));
+  process.exit(0);
+}
+else if (cmd === "queue-drop") {
+  const seat = me || mb.HUMAN_SEAT;
+  const reason = argv.slice(5).join(" ") || "dropped from the queue";
+  out(mb.dropQueued(ws, seat, a1, a2, reason));
+  process.exit(0);
+}
+else if (cmd === "queue-reorder") {
+  const seat = me || mb.HUMAN_SEAT;
+  out(mb.reorderQueue(ws, seat, a1, a2, a3));
+  process.exit(0);
+}
 else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
-  const fresh = (m) => !m.replyTo || m.subject === "bridge-question" || m.subject === "bridge-approval";
+  // #49: an unsolicited message is one with no replyTo, or an alert the
+  // doorbell sends while a request of ours is in flight (<seat>-question /
+  // <seat>-approval, matched by the registry-derived pattern above).
+  const fresh = (m) => !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "");
   for (;;) {
     const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
     if (waiting.length > 0) {
@@ -277,6 +701,22 @@ else if (cmd === "watch") {
   // For a Claude Code hook with "asyncRewake": block until a message this seat
   // has not yet been woken for arrives, print it, exit 2 — which wakes an idle
   // session. Exit 0 means nothing to wake for (another waker holds the seat).
+  // #45: `wake <seat>` (one argument) is the owner/lead form: it reports the
+  // seat's inbox state (doorbell seats are woken by polling) and exits
+  // non-zero when the seat has no waker — a live doorbell, or this CLI's own
+  // watch loop. A silent no-op must never look like success.
+  if (a1 && !/^\d+$/.test(a1)) {
+    const seat = a1;
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+    const info = mb.listAgents(ws).find((x) => x.name === seat);
+    if (!info || !alive(info.pid)) {
+      console.error(`agent-bridge: seat ${seat} has no waker ${info ? "(its process is gone)" : "(no seat record)"}; nothing can wake it. Start its host (or re-arm its watcher) in the workspace.`);
+      process.exit(3);
+    }
+    const inbox = info.inbox && info.inbox !== "attached" ? ` [inbox ${info.inbox}]` : "";
+    console.log(`agent-bridge: seat ${seat} is live (pid ${info.pid})${inbox} — doorbell seats are woken by polling; its next tick (≤1 s) picks up unread messages.`);
+    process.exit(0);
+  }
   const seat = requireMe();
   const dir = path.join(ws, ".agent-bridge", "agents");
   fs.mkdirSync(dir, { recursive: true });
@@ -309,23 +749,97 @@ else if (cmd === "watch") {
     }
     await new Promise((r) => setTimeout(r, 1000));
   }
+} else if (cmd === "journal-hook") {
+  // v0.7.0 Task 3 (#31): a host hook (PostToolUse/UserPromptSubmit/Stop) that
+  // journals the event. Reads the hook payload JSON on stdin (the same shape
+  // the SessionStart hook receives: corpora/vendor/claude-code hooks
+  // reference; Bob: lifecycle-hooks.md:23-40). ALWAYS exits 0 — a broken
+  // payload or a journal failure must never fail the host's hook run.
+  let payload = null;
+  try { payload = JSON.parse(fs.readFileSync(0, "utf8")); } catch { /* malformed stdin: exit 0 */ }
+  try {
+    if (payload && typeof payload.hook_event_name === "string") {
+      const journal = await import(pathToFileURL(path.join(HOME_DIR, "server/build/journal.js")).href);
+      // The seat: the hooks host's defaultSeat (the host whose hooksPath the
+      // hook fired for), overridable by env. No seat literal: the registry
+      // owns the names (part R, no hard-coding).
+      const seat = process.env.AGENT_BRIDGE_NAME || (() => {
+        const reg = registryForSync(ws);
+        const h = reg.hosts.find((x) => x.api === "claude-code-hooks") ?? reg.hosts.find((x) => x.hooksPath);
+        if (!h) throw new Error("no hooks host registered");
+        return h.defaultSeat;
+      })();
+      const ev = payload.hook_event_name;
+      if (ev === "PostToolUse") {
+        journal.appendJournal(ws, seat, {
+          kind: "step",
+          text: `${payload.tool_name ?? "tool"} used`,
+          source: "hook",
+          data: {
+            tool: payload.tool_name,
+            ...(payload.tool_input && typeof payload.tool_input.path === "string" ? { path: payload.tool_input.path } : {}),
+            ...(typeof payload.tool_response === "string" ? { output: payload.tool_response } : {}),
+          },
+        });
+      } else if (ev === "UserPromptSubmit") {
+        journal.appendJournal(ws, seat, { kind: "step", text: "user prompt submitted", source: "hook", data: { state: "busy" } });
+      } else if (ev === "Stop") {
+        journal.appendJournal(ws, seat, { kind: "step", text: "host turn stopped", source: "hook", data: { state: "idle" } });
+      }
+    }
+  } catch { /* journaling must never fail the hook */ }
+  process.exit(0);
 } else if (cmd === "session-start") {
+  // C (#32): the Claude Code SessionStart hook runs doctor --fix without
+  // --hooks. Whichever agent starts first heals the workspace. Must be fast,
+  // always exit 0, and print one summary line (Claude Code puts SessionStart
+  // output into context). A failed repair is reported, never fatal.
+  let heal = "";
+  try {
+    const fix = await runFix(ws, {});
+    heal = fix.repairs.length > 0 ? ` Self-heal: ${fix.repairs.join("; ")}.` : "";
+    for (const w of fix.warns) console.error(`[agent-bridge] heal warning: ${w}`);
+  } catch (e) {
+    console.error(`[agent-bridge] self-heal failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  // v0.7.0 Task 6 (#31): the seat's open goal from its journal, so the
+  // SessionStart output tells the agent what it was doing.
+  let resumeNote = "";
+  try {
+    if (me) {
+      // Same resolution as the other server imports: the repo beside this CLI
+      // when the temp/test home has no build.
+      const repo = process.env.AGENT_BRIDGE_REPO || (fs.existsSync(path.join(HOME_DIR, "server/build/resume.js")) ? HOME_DIR : path.dirname(fileURLToPath(import.meta.url)) + "/..");
+      const resume = await import(pathToFileURL(path.join(repo, "server/build/resume.js")).href);
+      const read = resume.readForResume(ws, me);
+      const summary = resume.buildResume(read.entries, {});
+      if (!/^No open work/.test(summary)) resumeNote = ` Open work:\n${summary}`;
+    }
+  } catch { /* no journal yet: nothing to resume */ }
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}`).join("; ") || "none yet";
-  // The example seat comes from the registry's first roo-family host, not a name.
+  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})]` : ""}`).join("; ") || "none yet";
+  // #51: the Claude seat comes from policy or the registry, never a guess.
+  // With no AGENT_BRIDGE_NAME: policy lead, else the claude-code-hooks host's
+  // defaultSeat, else the first roo-family defaultSeat, else "<seat>".
   const exampleSeat = (() => {
     try {
       const reg = registryForSync(ws);
+      const hooks = reg.hosts.find((h) => h.api === "claude-code-hooks");
       const roo = reg.hosts.find((h) => h.api === "roo-family");
-      return roo ? roo.defaultSeat : "<seat>";
+      const lead = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")).lead; } catch { return undefined; } })();
+      return lead ?? (hooks ? hooks.defaultSeat : roo ? roo.defaultSeat : "<seat>");
     } catch {
       return "<seat>";
     }
   })();
+  // #51: with no AGENT_BRIDGE_NAME, the summary line and the watcher hint name
+  // the seat this workspace's policy or registry gives Claude Code, so the
+  // hook output is actionable instead of "(seat unset)".
+  const fallbackSeat = me || exampleSeat;
   console.log(
-    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${me || "(seat unset — set AGENT_BRIDGE_NAME)"}: ${unread}. Agents: ${agents}. ` +
-      `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : "AGENT_BRIDGE_NAME=<your-seat> "}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
+    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${fallbackSeat}: ${unread}. Agents: ${agents}.${heal}${resumeNote} ` +
+      `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : `AGENT_BRIDGE_NAME=${fallbackSeat} `}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt another seat with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask ${exampleSeat} "<request>" [seconds].`
   );
 } else if (cmd === "audit" && a1 === "verify") {
@@ -339,6 +853,18 @@ else if (cmd === "watch") {
 } else if (cmd === "doctor") {
   // F3: one command that checks the whole install and says exactly what to fix.
   // The checks are pure functions in server/src/doctor.ts; this only formats.
+  // v0.6.1 (#32): --fix repairs bridge-owned files through init's own
+  // functions (mergeJson, the .gitignore append); --hooks (owner only)
+  // additionally restores the SessionStart hooks.
+  const fixWanted = argv.includes("--fix");
+  const withHooks = argv.includes("--hooks");
+  let fixSummary = null;
+  if (fixWanted) {
+    fixSummary = await runFix(ws, { withHooks });
+    for (const r of fixSummary.repairs) console.log(`fixed: ${r}`);
+    for (const w of fixSummary.warns) console.log(`WARN: ${w}`);
+    console.log(`doctor --fix: ${fixSummary.repairs.length} repair(s), ${fixSummary.warns.length} warning(s)`);
+  }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
   const installedVsix = doctor.findInstalledVsix();
   const report = doctor.runDoctor(ws, {
@@ -349,7 +875,7 @@ else if (cmd === "watch") {
     env: process.env,
   });
   if (argv.includes("--json")) {
-    out({ workspace: ws, ...report });
+    out({ workspace: ws, ...(fixSummary ? { fix: fixSummary } : {}), ...report });
   } else {
     for (const c of report.checks) {
       const mark = c.status === "OK" ? "OK  " : c.status === "WARN" ? "WARN" : "FAIL";
@@ -360,6 +886,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

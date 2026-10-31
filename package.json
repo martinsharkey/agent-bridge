@@ -1,15 +1,20 @@
 {
   "name": "agent-bridge",
-  "version": "0.6.4",
+  "version": "0.7.0",
   "private": true,
   "description": "Workspace-scoped, two-way agent bridge for Claude Code and Zoo Code (MCP mailbox + VS Code doorbell extension)",
   "type": "module",
-  "engines": { "node": ">=20.12" },
+  "engines": {
+    "node": ">=20.12"
+  },
   "bin": {
     "agent-bridge": "cli/agent-bridge.mjs"
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "test": "node scripts/run-tests.mjs"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
   }
 }

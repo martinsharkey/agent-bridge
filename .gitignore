@@ -10,4 +10,6 @@ extension/policy.mjs
 extension/hosts.mjs
 extension/workspace.mjs
 extension/registry.json
+.client-terms
 tmp/
+extension/integrations/

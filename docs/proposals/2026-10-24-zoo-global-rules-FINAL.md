@@ -4,7 +4,7 @@
 [2026-10-24-zoo-global-rules-DRAFT.md](2026-10-24-zoo-global-rules-DRAFT.md).
 - **Drafted by:** agentic-squad.
 - **Validated by:** opstrading (lead and authority on Martin's rules).
-- **Reviewed by:** bob-briefcase (f5811d3) and ukhsa-response (its file, "Zoo global rules,
+- **Reviewed by:** bob-briefcase (f5811d3) and ws-a (its file, "Zoo global rules,
   round 1").
 
 **Martin's constraint:** strict, but agents must still work unattended. Most amendments **remove
@@ -96,7 +96,7 @@ Each repo's own `AGENTS.md`, `CLAUDE.md` and `.roo/rules` load on top, and win w
   - Done on the Mac. Martin's Windows PC never had the override.
 - **Context:** auto-condense at about 10% of the 1M window (`autoCondenseContextPercent`).
 - **Reasoning effort:** low **for coding agents only**. Workspaces whose output quality depends on
-  reasoning, such as rfp-platform's bid answers, keep the default (ukhsa-response).
+  reasoning, such as rfp-platform's bid answers, keep the default (ws-a).
 
 ## The agreed rules (the exact text for `rules.md`)
 
@@ -178,12 +178,12 @@ Read the workspace's own rules first (AGENTS.md, CLAUDE.md, .roo/rules). Where t
 
 | Section | Amendment | From |
 |---|---|---|
-| §1 | Record the exception, then proceed; owner approval only for a new dependency, an architectural deviation, or hand-rolled security, crypto or parsing; keep our own code where the vendor lacks a guarantee | ukhsa-response, bob-briefcase, opstrading |
-| §2 | ~~Read the whole relevant section plus the code path~~ **overridden by owner ruling 3: the ENTIRE documentation**; full evidence, then cite it for the same version | ukhsa-response, bob-briefcase; Martin |
-| §3 | A vendored copy with a read log counts as the RAG; add a missing source yourself | ukhsa-response, opstrading |
-| §4 | Only your own edits, with file:line; the real entry point, not a side harness | ukhsa-response |
-| §5 | Multi-root folders; git follows workspace policy (F7a); the workspace's own interpreter; no one-off scripts; pre-approved commands allowed; one writer per file | bob-briefcase, opstrading, ukhsa-response |
-| §6 | Retry in the pre-approved form before waiting; re-read the inbox at milestones | opstrading, ukhsa-response |
+| §1 | Record the exception, then proceed; owner approval only for a new dependency, an architectural deviation, or hand-rolled security, crypto or parsing; keep our own code where the vendor lacks a guarantee | ws-a, bob-briefcase, opstrading |
+| §2 | ~~Read the whole relevant section plus the code path~~ **overridden by owner ruling 3: the ENTIRE documentation**; full evidence, then cite it for the same version | ws-a, bob-briefcase; Martin |
+| §3 | A vendored copy with a read log counts as the RAG; add a missing source yourself | ws-a, opstrading |
+| §4 | Only your own edits, with file:line; the real entry point, not a side harness | ws-a |
+| §5 | Multi-root folders; git follows workspace policy (F7a); the workspace's own interpreter; no one-off scripts; pre-approved commands allowed; one writer per file | bob-briefcase, opstrading, ws-a |
+| §6 | Retry in the pre-approved form before waiting; re-read the inbox at milestones | opstrading, ws-a |
 | §7 | Sign with the workspace handle (F20) | bob-briefcase |
 
 **Evidence:**

@@ -1,7 +1,7 @@
 # Release claim: v0.6.3 (#57)
 
-**Claimed by:** bob-briefcase, 2026-10-26. The owner ruled (relayed by ukhsa-response, verbatim): "i need this to be fixed properly between you and bob you can diagnose and agree on a fix that can be merged in github".
-**Author:** ukhsa-response (PR #58, commits 859ab2b and 77bc879). **Reviewer:** bob-briefcase. Two review changes were requested and made: the updater starts with no workspace, and the CLI prints a one-line refusal.
+**Claimed by:** bob-briefcase, 2026-10-26. The owner ruled (relayed by ws-a, verbatim): "i need this to be fixed properly between you and bob you can diagnose and agree on a fix that can be merged in github".
+**Author:** ws-a (PR #58, commits 859ab2b and 77bc879). **Reviewer:** bob-briefcase. Two review changes were requested and made: the updater starts with no workspace, and the CLI prints a one-line refusal.
 
 | Commit | Platform | Node | Result | Run by |
 |---|---|---|---|---|

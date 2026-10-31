@@ -1,14 +1,22 @@
-// Agent Bridge — per-window doorbell between the workspace agent-bridge mailbox
-// (<workspace>/.agent-bridge) and the roo-family agent extensions running in
-// the same window.
+// Agent Bridge — the SHIM (v0.7.0 Task 13, #31): the VSIX ships only this
+// file plus the doorbell module it loads. On activation it detects the
+// workspace (the #57 ranking), then loads the hot-swappable doorbell
+// (./doorbell.js from the installed release folder — <ws>/.agent-bridge/
+// runtime/<version>/extension/doorbell.js in a workspace runtime, else the
+// copy beside the shim) and calls start(ctx) / stop().
+//
+// An update swaps doorbell.js with NO window reload; a reload happens only
+// when the shim itself changes (Task 14). The shim therefore exposes
+// _swapDoorbell() (also used by the tests): stop() the live doorbell, load
+// the module fresh from the same release folder, start(handover). A failed
+// start rolls back to the previous release's doorbell (Task 14).
 //
 // Grounding:
 // - Activation on window start: "onStartupFinished" — VS Code docs, api/references/activation-events.
-// - Extension<T>.exports / extensions.getExtension / workspace.workspaceFolders /
-//   window.createOutputChannel / commands.registerCommand — @types/vscode.
+// - workspace.workspaceFolders / window.createOutputChannel / commands.registerCommand — @types/vscode.
 // - roo-family API (activate() return value): startNewTask({configuration,text}) → taskId,
 //   sendMessage(text), getCurrentTaskStack(), events message/taskActive/taskIdle/
-//   taskInteractive/taskCompleted/taskAborted — observed in Zoo Code 3.91 (docs/zoo-api-observed.md).
+//   taskInteractive/taskCompleted/taskAborted — observed in Zoo 3.91 (docs/zoo-api-observed.md).
 // - Mailbox: ./mailbox.mjs, a copy of server/build/mailbox.js made by `npm run setup` (ESM, loaded with import();
 //   .mjs so Node treats it as ESM whatever its version; this package itself is CommonJS).
 // - Host adapters: ./hosts.mjs (copy of server/build/hosts.js) + ./registry.json — part R.
@@ -16,12 +24,12 @@
 //   hosts/registry.json merged with the workspace policy's `hosts` entries; a new
 //   compatible agent needs only a registry or policy entry, not a change here.
 //
-// Behaviour: on start, announces "bridge up" to all agents for every matched
-// host; then for each message sent directly to a host's seat (oldest first, one
-// at a time per host, only while that host's agent is idle) starts a task with
-// the message text, and writes the completion result back as a reply. A
-// broadcast is never a task: it is marked read and logged, because a broadcast
-// is information for every seat, not a request.
+// Behaviour: on start, the doorbell announces "bridge up" to all agents for
+// every matched host; then for each message sent directly to a host's seat
+// (oldest first, one at a time per host, only while that host's agent is
+// idle) starts a task with the message text, and writes the completion
+// result back as a reply. A broadcast is never a task: it is marked read and
+// logged, because a broadcast is information for every seat, not a request.
 //
 // The agent is not told by its host which seat it holds or which model it is,
 // so the doorbell tells it: the seat record carries the product (the
@@ -35,14 +43,71 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
-let timer;
-let beatTimer; // #45: heartbeat timer, independent of the tick loop
-// #45: how often each doorbell beats; seats missing several of their own beats show as stale.
-const BEAT_MS = Number(process.env.AGENT_BRIDGE_BEAT_MS || 5000);
-let updaterRef; // the self-updater, stopped by deactivate()
 let out;
-/** Per-doorbell cleanups (e.g. the delegation abort-hold timer), run by deactivate(). */
-const doorbellDisposers = [];
+/** The doorbell module this shim last started (its stop()/start() are ours to call). */
+let doorbell = null;
+/** The release folder doorbell.js was last loaded from. */
+let releaseDir = null;
+/** The activation context of the live doorbell (ws + extension context). */
+let activeCtx = null;
+/** #55: the doorbell's own test hooks re-exported (notifyOwner et al.). */
+let hooks = {};
+
+/** v0.7.0 Task 13: resolve the release folders the doorbell can be loaded
+ * from, NEWEST FIRST. The workspace runtime (v0.6.8 #53) holds one folder per
+ * version under <ws>/.agent-bridge/runtime/; the newest one whose
+ * extension/doorbell.js exists wins. A workspace with no runtime (a dev tree,
+ * a pre-0.6.8 install not yet migrated) loads the copy beside the shim — this
+ * file's own folder, which IS the installed release for a VSIX-only install.
+ *
+ * v0.7.0 Part 0 (lead review of 990b272): a LIST, not one folder. A failed
+ * doorbell swap used to leave the bad release installed as the runtime's
+ * newest folder, and the next window reload then died in activate() with no
+ * fallback. activate() now walks this list: the newest release first, then
+ * each older one, then the shim's own folder. */
+function resolveReleaseDirs(ws) {
+  const dirs = [];
+  if (ws) {
+    const runtime = path.join(ws, ".agent-bridge", "runtime");
+    try {
+      const versions = fs
+        .readdirSync(runtime)
+        .filter((d) => /^\d+\.\d+\.\d+$/.test(d) && fs.existsSync(path.join(runtime, d, "extension", "doorbell.js")))
+        .sort(cmpVersions);
+      for (const v of versions) dirs.push(path.join(runtime, v, "extension"));
+    } catch { /* no runtime yet */ }
+  }
+  // Newest first (the sort is ascending), and the shim's own folder as the
+  // last resort so activation survives even a fully broken runtime.
+  dirs.reverse();
+  if (dirs[dirs.length - 1] !== __dirname) dirs.push(__dirname);
+  return dirs;
+}
+/** Back-compat single-folder view of resolveReleaseDirs (the newest one). */
+function resolveReleaseDir(ws) {
+  return resolveReleaseDirs(ws)[0];
+}
+
+/** Newest-last semver comparison for folder names (x.y.z). */
+function cmpVersions(a, b) {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  return 0;
+}
+
+/** Load (or reload, bypassing the require cache) doorbell.js from `dir`. */
+async function loadDoorbell(dir) {
+  const file = path.join(dir, "doorbell.js");
+  delete require.cache[require.resolve(file)];
+  const mod = require(file);
+  hooks = {
+    _notifyOwner: mod._notifyOwner,
+    _ownerNotified: mod._ownerNotified,
+    _classifyUpdateBroadcast: mod._classifyUpdateBroadcast,
+  };
+  return mod;
+}
 
 async function activate(context) {
   out = vscode.window.createOutputChannel("Agent Bridge");
@@ -57,8 +122,6 @@ async function activate(context) {
   const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
 
   // --- which hosts exist, from the registry + workspace policy (part R) -----
-  // The shipped registry (extension/registry.json, copied from hosts/registry.json)
-  // plus any `hosts` entries in the workspace's .agent-bridge/policy.json.
   const folders = vscode.workspace.workspaceFolders ?? [];
   const folderPaths = folders.map((f) => f.uri.fsPath);
   const policyFor = (ws) => {
@@ -87,748 +150,126 @@ async function activate(context) {
     for (const tied of choice.ambiguous) {
       try { mb.sendMessage(tied, "bridge", "*", text, { subject: "workspace-ambiguous" }); } catch {}
     }
-    startUpdater(context, { doorbells: [], mb, attachNote: text });
+    releaseDir = __dirname;
+    doorbell = await loadDoorbell(releaseDir);
+    out.appendLine(`doorbell loaded from ${path.join(releaseDir, "doorbell.js")}`);
+    await doorbell.start({ vscode, ws: null, context, out, attachNote: text });
     return;
   }
   const ws = choice.chosen;
   if (!ws) {
     const text = "agent-bridge not configured in any workspace folder (no init marker and no registered host config); idle. Run `agent-bridge init` to enable.";
     out.appendLine(text);
-    startUpdater(context, { doorbells: [], mb, attachNote: text });
+    releaseDir = __dirname;
+    doorbell = await loadDoorbell(releaseDir);
+    out.appendLine(`doorbell loaded from ${path.join(releaseDir, "doorbell.js")}`);
+    await doorbell.start({ vscode, ws: null, context, out, attachNote: text });
     return;
   }
   if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
-  const registry = registryFor(ws);
-  const policy = policyFor(ws);
-  const BRIDGE_TOOLS = hostsMod.toolsList();
 
-  // --- find every installed roo-family extension the registry knows ----------
-  // The real guard is the API probe below; the registry match just avoids
-  // activating every extension in the host to find the right ones.
-  const hasTaskApi = (exports) =>
-    exports &&
-      typeof exports.startNewTask === "function" &&
-      typeof exports.on === "function";
-
-  const rooEntries = registry.hosts.filter((h) => h.api === "roo-family");
-  const knownIds = rooEntries.flatMap((h) => h.match.extensionIds ?? []);
-  // Fallback probe pattern, derived from the registry (ids, seats, extension
-  // names) so an unnamed fork of a known family is still found — no product
-  // name is written here.
-  const tokens = new Set();
-  for (const h of rooEntries) {
-    tokens.add(h.id);
-    tokens.add(h.defaultSeat);
-    for (const id of h.match.extensionIds ?? []) tokens.add(id.split(".")[1] ?? id);
-  }
-  const probeRe = new RegExp([...tokens].map((t) => t.replace(/[^a-z0-9]/gi, "\\$&")).join("|"), "i");
-
-  const candidates = [];
-  for (const id of knownIds) {
-    const ext = vscode.extensions.getExtension(id);
-    if (!ext) continue;
-    const entry = rooEntries.find((h) => (h.match.extensionIds ?? []).includes(id));
-    candidates.push({ ext, id, entry });
-  }
-  // Fallback: scan installed extensions that look like a known family by id.
-  // VS Code extension ids are case-insensitive (getExtension matches either
-  // case) and extensions.all reports the publisher's casing, so compare
-  // lower-cased: one installed extension must never become two doorbells.
-  for (const ext of vscode.extensions.all) {
-    if (candidates.some((c) => c.id.toLowerCase() === String(ext.id).toLowerCase())) continue;
-    if (!ext.id || !probeRe.test(ext.id)) continue;
-    candidates.push({ ext, id: ext.id, entry: undefined });
-  }
-
-  const matched = [];
-  for (const { ext, id, entry } of candidates) {
+  // --- Task 13: load the hot-swappable doorbell from the release folder ----
+  // v0.7.0 Part 0: fall back to the next newest release, then to the shim's
+  // own folder, when a start throws, and report it the way the swap path
+  // does ("doorbell rollback: ..."). A partially-started doorbell is stopped
+  // first, so none of its listeners are left behind.
+  activeCtx = { ws, context };
+  const candidates = resolveReleaseDirs(ws);
+  let started = false;
+  let lastErr = null;
+  for (let i = 0; i < candidates.length && !started; i++) {
+    const dir = candidates[i];
+    let mod;
     try {
-      const api = ext.isActive ? ext.exports : await ext.activate();
-      if (!hasTaskApi(api)) continue;
-      // The registry entry for this extension id, else the first entry whose
-      // client family matches — an unregistered fork still gets a doorbell.
-      const host =
-        entry ??
-        rooEntries.find((h) => (h.match.extensionIds ?? []).some((known) => known.split(".")[1] === id.split(".")[1])) ??
-        rooEntries[0];
-      if (!host) continue;
-      // Guard: one seat's inbox is polled by at most one doorbell per window,
-      // otherwise two doorbells could start the same request twice.
-      const clash = matched.find((m) => m.host.defaultSeat === host.defaultSeat);
-      if (clash) {
-        out.appendLine(`skipping ${id}: seat ${host.defaultSeat} already has a doorbell (${clash.id}) in this window`);
-        continue;
-      }
-      matched.push({ ext, id, api, host });
-    } catch { /* extension would not activate; skip */ }
-  }
-
-  if (matched.length === 0) {
-    out.appendLine(
-      "No roo-family agent extension found. Known from the registry: " +
-        knownIds.join(", ") + `. Add the agent's entry to hosts/registry.json or the workspace policy (see README "Adding a compatible agent").`
-    );
-    startUpdater(context, { ws, doorbells: [], mb, attachNote: "no agent extension with a task API found in this window" });
-    return;
-  }
-  for (const m of matched) out.appendLine(`Using agent extension: ${m.id} (host ${m.host.id}, seat ${m.host.defaultSeat})`);
-
-  // --- one doorbell per matched host; two forks installed -> two seats -------
-  const doorbells = matched.map((m) => makeDoorbell(m, { ws, mb, hostsMod, policy, BRIDGE_TOOLS }));
-
-  // --- alwaysAllow repair, per host config (the host rewrites its config and
-  // has been observed to drop bridge tools from alwaysAllow; without them every
-  // bridge call stops at an approval click). Restore them whenever they go missing.
-  function ensureAlwaysAllow(host) {
-    try {
-      const file = path.join(ws, ...host.mcpConfig.path.split("/"));
-      const key = host.mcpConfig.alwaysAllowKey;
-      if (!key) return [];
-      const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
-      const entry = (cfg?.servers ?? cfg?.mcpServers ?? {})["agent-bridge"];
-      if (!entry) return [];
-      const allow = Array.isArray(entry[key]) ? entry[key] : [];
-      const missing = BRIDGE_TOOLS.filter((t) => !allow.includes(t));
-      if (missing.length === 0) return [];
-      entry[key] = [...allow, ...missing];
-      fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
-      return missing;
+      mod = await loadDoorbell(dir);
+      await mod.start({ vscode, ws, context, out });
+      started = true;
+      releaseDir = dir;
+      doorbell = mod;
+      out.appendLine(`doorbell loaded from ${path.join(dir, "doorbell.js")}`);
     } catch (e) {
-      out.appendLine(`alwaysAllow check failed: ${e && e.message ? e.message : e}`);
-      return [];
+      lastErr = e;
+      // Stop the partially-started doorbell: a module whose start() threw
+      // part-way through may have added listeners on host APIs already.
+      try { await mod.stop(); } catch { /* nothing further to clean */ }
+      const next = candidates[i + 1] ? `; falling back to ${path.join(candidates[i + 1], "doorbell.js")}` : "";
+      out.appendLine(`doorbell rollback: the doorbell at ${path.join(dir, "doorbell.js")} failed (${e && e.message ? e.message : e})${next}`);
+      try {
+        vscode.window.showWarningMessage(`Agent Bridge: the doorbell at ${dir} failed (${e && e.message ? e.message : e})${next}`);
+      } catch {}
     }
   }
+  if (!started) throw lastErr;
 
-  function makeDoorbell({ ext, id, api, host }, shared) {
-    const { ws, mb } = shared;
-    const SEAT = host.defaultSeat; // the seat this host's doorbell answers as
-
-    // --- Who this agent is, for the seat record and every task ---
-    const pkg = ext.packageJSON || {};
-    const product = pkg.displayName || id;
-    const productId = pkg.version ? `${id} ${pkg.version}` : id;
-    const ide = (vscode.env && vscode.env.appName) || undefined;
-    // Read through the editor's own extension API, the strongest evidence of
-    // what the agent is.
-    let identity = {
-      host: id,
-      product,
-      productId,
-      productVia: "host-api",
-      ...(ide ? { ide } : {}),
-      ...(vscode.version ? { ideVersion: vscode.version } : {}),
-      evidence: {
-        osUser: require("node:os").userInfo().username,
-        hostname: require("node:os").hostname(),
-        ...(ext.extensionPath ? { extensionPath: ext.extensionPath } : {}),
-      },
-    };
-    let identityAt = 0;
-    function refreshIdentity() {
-      if (Date.now() - identityAt < 10000) return identity;
-      identityAt = Date.now();
-      const model = detectModel(api);
-      identity = { ...identity, ...(model ? { llm: model, llmSource: "detected" } : {}) };
-      return identity;
-    }
-    const seatInfo = () => mb.listAgents(ws).find((a) => a.name === SEAT) || { name: SEAT, ...identity };
-    const youAre = () => `${mb.describeSeat(seatInfo())} ${mb.seatRule(SEAT)}`;
-
-    // --- In-flight persistence (survives a window reload) ---
-    // Whenever `current` gets a taskId, the request is written to
-    // <workspace>/.agent-bridge/inflight-<seat>.json so a restarted extension
-    // can restore it and still reply when the task finishes. Deleted in finish()
-    // and when starting the task fails. A delegated request also records the
-    // child task id (#27), so a reload during delegation keeps waiting.
-    const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
-    function saveInflight() {
-      if (!current || !current.taskId) return;
-      try {
-        // #57: the doorbell is attached only to an initialised mailbox, so the
-        // folder exists; it is never created here.
-        fs.writeFileSync(inflightFile, JSON.stringify({
-          msgId: current.msg.id,
-          from: current.msg.from,
-          taskId: current.taskId,
-          ...(current.childTaskId ? { childTaskId: current.childTaskId } : {}),
-          startedAt: current.lastAt ?? Date.now(),
-        }));
-      } catch (e) {
-        out.appendLine(`inflight save failed: ${e && e.message ? e.message : e}`);
-      }
-    }
-    function clearInflight() {
-      try { fs.unlinkSync(inflightFile); } catch {}
-    }
-
-    // --- agent state tracking ---
-    // "idle" only once observed idle; at activation an open task means wait (never evict).
-    let state = "unknown";
-    const stackEmpty = () => {
-      try { return (api.getCurrentTaskStack() ?? []).length === 0; } catch { return false; }
-    };
-    let current = null; // { msg, taskId, childTaskId, result, question }
-    const lastText = new Map(); // taskId -> latest completion_result text
-    // The task currently being tracked: the parent, or the child while a
-    // delegation (#27) is running. Approval waits and questions on the child
-    // must still reach the requester.
-    const isTracked = (taskId) =>
-      current && (taskId === current.taskId || (current.childTaskId && taskId === current.childTaskId));
-    api.on("taskActive", (taskId) => {
-      state = "busy";
-      if (current && taskId === current.taskId) { current.waitingSince = null; current.approvalNotified = false; }
-    });
-    for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
-      api.on(ev, () => (state = "idle"));
-    }
-
-    // --- #45: a task restored into the panel by a window reload ------------
-    // After a reload the host restores its last task into the panel, so the
-    // stack is non-empty and no idle event fires. Whether that task is live is
-    // decided from the host's own signals, never a fixed timeout: any event for
-    // it since this doorbell activated means live; otherwise its history record
-    // (getTaskHistoryItem, Zoo API O7) shows when it was last active, and a
-    // last-active time before activation means it is not running.
-    const activatedAt = Date.now();
-    const seenSince = new Set(); // task ids with any host event since activation
-    for (const ev of ["taskActive", "taskInteractive", "taskIdle", "taskCompleted", "taskAborted", "taskResumable", "taskDelegated", "taskDelegationCompleted", "taskDelegationResumed"]) {
-      api.on(ev, (taskId) => { if (taskId) seenSince.add(taskId); });
-    }
-    api.on("message", (e) => { if (e && e.taskId) seenSince.add(e.taskId); });
-    // Non-blocking: a host call that never answers must not stall the tick, so
-    // the result is cached and read on later ticks.
-    const idleChecks = new Map(); // taskId -> { done: boolean, idle: boolean|undefined }
-    function restoredIdle(taskId) {
-      if (!taskId || seenSince.has(taskId)) { idleChecks.delete(taskId); return false; }
-      const known = idleChecks.get(taskId);
-      if (known) return known.done ? known.idle === true : undefined;
-      const entry = { done: false, idle: undefined };
-      idleChecks.set(taskId, entry);
-      (async () => {
-        try {
-          if (typeof api.getTaskHistoryItem === "function") {
-            const item = await api.getTaskHistoryItem(taskId);
-            const ts = item && typeof item.ts === "number" ? item.ts : undefined;
-            entry.idle = ts !== undefined && ts < activatedAt && !seenSince.has(taskId);
-          }
-        } catch {}
-        entry.done = true;
-      })();
-      return undefined;
-    }
-    const topTask = () => {
-      try { const st = api.getCurrentTaskStack() ?? []; return st.length ? st[st.length - 1] : undefined; } catch { return undefined; }
-    };
-    function inboxState() {
-      if (current) return `busy: request ${current.msg.id}${current.taskId ? ` (task ${current.taskId})` : ""}`;
-      if (stackEmpty() || state === "idle") return "attached";
-      const top = topTask();
-      return restoredIdle(top) ? "attached" : `waiting: host task ${top ?? "?"} open`;
-    }
-    let lastTickError = null;
-    // A task that becomes interactive is waiting for the user: an approval
-    // click, a follow-up question, or (when finished) result acceptance. Start
-    // the clock; tick() decides. Follows the child while delegated (#27).
-    api.on("taskInteractive", (taskId) => {
-      if (isTracked(taskId) && !current.waitingSince) current.waitingSince = Date.now();
-    });
-    api.on("message", ({ taskId, message }) => {
-      if (!current || !isTracked(taskId) || !message || message.partial) return;
-      current.lastAt = Date.now();
-      current.pendingApproval =
-        message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
-          ? { kind: message.ask, detail: (message.text ?? "").slice(0, 600) }
-          : null;
-      if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
-      // Only the PARENT's completion_result finishes the request (#27): the
-      // child's own completion_result precedes the parent being resumed.
-      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
-      if (message.type === "ask" && message.ask === "followup" && !current.question) {
-        const q = mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
-          subject: `${SEAT}-question`,
-        });
-        current.question = q.id;
-        log(`forwarded question ${q.id} to ${current.msg.from}`);
-      }
-    });
-
-    // --- #27: delegation is not an abort ------------------------------------
-    // Observed in Zoo 3.91 (corpora/vendor/zoo-code/observed/
-    // delegation-events-3.91.md): delegateParentAndOpenChild disposes the
-    // parent (removeClineFromStack -> abortTask -> "taskAborted") BEFORE it
-    // emits "taskDelegated" at the end; and reopenParentFromDelegation aborts
-    // the child before emitting "taskDelegationCompleted", then re-creates and
-    // resumes the PARENT with the same id, whose completion_result is the real
-    // result. So an abort that is closely followed by a delegation (parent) or
-    // a delegation completion (child) is part of the delegation flow, not a
-    // cancel: hold it for a grace period and cancel the hold if the matching
-    // event arrives.
-    const ABORT_GRACE_MS = Number(process.env.AGENT_BRIDGE_ABORT_GRACE_MS || 5000);
-    let abortHold = null; // { taskId, timer }
-    function clearAbortHold() {
-      if (abortHold) { clearTimeout(abortHold.timer); abortHold = null; }
-    }
-    // deactivate() must reach this closure so no timer outlives the extension.
-    doorbellDisposers.push(clearAbortHold);
-    api.on("taskAborted", (taskId) => {
-      if (!current) return;
-      if (taskId === current.taskId && current.childTaskId) {
-        log(`ignoring abort of parent ${taskId}: it delegated to child ${current.childTaskId}`);
-        return;
-      }
-      if (!isTracked(taskId)) return;
-      clearAbortHold();
-      abortHold = {
-        taskId,
-        timer: setTimeout(() => {
-          abortHold = null;
-          if (current && isTracked(taskId)) {
-            finish(`ABORTED: the ${product} task was cancelled before completing.`);
-          }
-        }, ABORT_GRACE_MS),
-      };
-    });
-    api.on("taskDelegated", (parent, child) => {
-      if (!current || parent !== current.taskId) return;
-      clearAbortHold();
-      current.childTaskId = child;
-      saveInflight();
-      try {
-        mb.sendMessage(ws, SEAT, current.msg.from, `${product} delegated your request ${current.msg.id} to subtask ${child}; waiting for the subtask to finish and the parent to resume.`, { subject: "progress" });
-        log(`request ${current.msg.id} delegated to subtask ${child}`);
-      } catch (e) {
-        log(`progress note failed: ${e && e.message ? e.message : e}`);
-      }
-    });
-    api.on("taskDelegationCompleted", (parent, child) => {
-      if (current && parent === current.taskId) {
-        clearAbortHold();
-        log(`subtask ${child} completed for request ${current.msg.id}; parent ${parent} resuming`);
-      }
-    });
-    api.on("taskDelegationResumed", (parent, child) => {
-      if (current && parent === current.taskId) log(`parent ${parent} resumed after subtask ${child}`);
-    });
-
-    function finish(text) {
-      const done = current;
-      current = null;
-      clearInflight();
-      // The agent may already have answered with the bridge's own `reply`
-      // tool; don't answer twice.
-      try {
-        const already = mb.transcript(ws, 500).some((m) => m.from === SEAT && m.replyTo === done.msg.id);
-        if (already) { log(`${SEAT} already replied to ${done.msg.id}; not sending a second reply`); return; }
-      } catch {}
-      try {
-        mb.replyTo(ws, SEAT, done.msg.id, text);
-        log(`replied to ${done.msg.from} for ${done.msg.id}`);
-      } catch (e) {
-        log(`reply failed: ${e.message}`);
-      }
-    }
-
-    function log(s) {
-      out.appendLine(`[${new Date().toISOString()}] [${SEAT}] ${s}`);
-    }
-
-    async function tick() {
-      try {
-        // #45: a request re-attached after a reload whose task the host shows
-        // as not running (restored, no event since activation, last active
-        // before activation) is released, never held for good.
-        if (current && current.restored) {
-          const ids = [current.taskId, current.childTaskId].filter(Boolean);
-          if (ids.some((id) => seenSince.has(id))) current.restored = false;
-          else if (ids.every((id) => restoredIdle(id) === true)) {
-            const done = current;
-            current = null;
-            clearInflight();
-            const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
-            try { mb.replyTo(ws, SEAT, done.msg.id, note); } catch {}
-            log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
-            return;
-          }
-        }
-        if (current) {
-          // F4 (#25): the request may have been cancelled while the task runs.
-          // Only the issuer or the human seat can have marked it; the mailbox
-          // already sent them the one CANCELLED reply. Cancel the host task
-          // only when it is still the persisted one — never the user's own.
-          try {
-            const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
-            if (msgNow && msgNow.cancelled) {
-              let stackNow = [];
-              try { stackNow = api.getCurrentTaskStack() ?? []; } catch {}
-              if (current.taskId && stackNow[0] === current.taskId) {
-                try {
-                  api.cancelCurrentTask();
-                  log(`cancelled ${product} task ${current.taskId} for cancelled request ${current.msg.id}`);
-                } catch (e) {
-                  log(`cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
-                }
-                current = null;
-                clearInflight();
-                clearAbortHold();
-                return;
-              }
-              if (!current.cancelNotified) {
-                current.cancelNotified = true;
-                try {
-                  mb.sendMessage(ws, SEAT, current.msg.from, `CANCEL NOT APPLIED: ${product}'s current task is not this request (message ${current.msg.id}); the running task was left alone.`, { subject: "cancel-not-applied" });
-                  log(`cancel of ${current.msg.id} not applied: current task differs`);
-                } catch (e) {
-                  log(`cancel-not-applied note failed: ${e && e.message ? e.message : e}`);
-                }
-              }
-            }
-          } catch {}
-          // The agent waiting on a human for >20 s (and not a forwarded
-          // question)? Tell the requester once.
-          const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
-          if (since && !current.question && !current.approvalNotified && Date.now() - since > 20000) {
-            current.approvalNotified = true;
-            const what = current.pendingApproval
-              ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
-              : `a human action in the ${product} panel (approval or input)`;
-            mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval` });
-            log(`approval wait notified to ${current.msg.from}`);
-          }
-          // Answer to a forwarded question?
-          if (current.question) {
-            const ans = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.replyTo === current.question });
-            if (ans.length) {
-              current.question = null;
-              await api.sendMessage(ans[0].body);
-              log(`passed answer from ${ans[0].from} into ${product}`);
-            }
-          }
-          return;
-        }
-        // Never evict work in progress. #45: a task restored by a reload that the
-        // host's own records show as not running is not work in progress.
-        let setAside = null;
-        if (!(stackEmpty() || state === "idle")) {
-          const top = topTask();
-          if (restoredIdle(top) !== true) return;
-          setAside = top;
-        }
-        // A broadcast is information for every seat, never a task for this one.
-        const broadcasts = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.to !== SEAT });
-        for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
-        const next = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal })[0];
-        if (!next) return;
-        mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.id === next.id });
-        // F7a: the worker instructions come from the workspace policy when there
-        // is one (.agent-bridge/policy.json), and are exactly today's fixed text
-        // when there is not. An invalid policy falls back to the same text and
-        // is reported by `agent-bridge doctor`.
-        const policyResult = mb.loadPolicy(ws);
-        const pol = policyResult.error ? undefined : policyResult.policy;
-        if (policyResult.error) log(`policy.json invalid, using default instructions: ${policyResult.error}`);
-        const instructions = mb.workerInstructions(pol, SEAT);
-        const where = pol && pol.workspace ? `${ws} (workspace "${pol.workspace}")` : ws;
-        const text =
-          `${youAre()}\n\n` +
-          `This request was sent to you, ${SEAT}, by the seat ${next.from}${next.fromHandle ? ` (handle ${next.fromHandle})` : ""} via agent-bridge (message id ${next.id}). ` +
-          `${next.from} is another agent, not you. ` +
-          `Work in ${where}. ${instructions} ` +
-          `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
-          `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
-        const repaired = ensureAlwaysAllow(host);
-        if (repaired.length) log(`restored alwaysAllow for agent-bridge tools: ${repaired.join(", ")}`);
-        current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
-        state = "busy";
-        // #62: the owner's approved command lists reach the host through the
-        // task's own configuration. In Zoo 3.91, startNewTask({configuration})
-        // -> createTask -> contextProxy.setValues plus the global setting, and
-        // the provider (API) profile is untouched; setConfiguration would
-        // re-save it (corpora/vendor/zoo-code/observed/command-policy-3.91.md).
-        // Applied only when the approved lists change.
-        const cmdHash = mb.commandsHash(pol);
-        const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
-        let appliedHash;
-        try { appliedHash = JSON.parse(fs.readFileSync(appliedFile, "utf8")).hash; } catch {}
-        const configuration = cmdHash && cmdHash !== appliedHash
-          ? { allowedCommands: pol.workers.commands.allow, deniedCommands: pol.workers.commands.deny }
-          : {};
-        current.taskId = await api.startNewTask({ configuration, text });
-        saveInflight();
-        log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
-        if (configuration.allowedCommands) {
-          try {
-            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
-            mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
-            mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (policy ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
-            log(`applied the owner's command policy ${cmdHash.slice(0, 8)} to ${product}`);
-          } catch (e) { log(`command policy record failed: ${e && e.message ? e.message : e}`); }
-        }
-        if (setAside) {
-          idleChecks.delete(setAside);
-          try {
-            mb.sendMessage(ws, SEAT, next.from, `${SEAT}: a ${product} task restored from before the window reload (${setAside}) was not running and was set aside for your request ${next.id}; it remains in ${product}'s task history.`, { subject: "progress" });
-          } catch {}
-          log(`set aside restored task ${setAside} (not running since the reload) for message ${next.id}`);
-        }
-      } catch (e) {
-        const msg = e && e.message ? e.message : String(e);
-        log(`tick error: ${msg}`);
-        // #45: an error that repeats every tick is reported once, not only logged.
-        if (msg !== lastTickError) {
-          lastTickError = msg;
-          try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch {}
-        }
-        if (current && !current.taskId) {
-          clearInflight();
-          try { mb.replyTo(ws, SEAT, current.msg.id, `ERROR: could not start a ${product} task: ${e.message}`); } catch {}
-          current = null;
-        }
-      }
-    }
-
-    // --- Restore an in-flight request left behind by a window reload ---
-    // The extension host died mid-task; the agent (same window) kept running.
-    // If the task is still open, the normal event listeners reply when it
-    // completes. If the agent already finished it while the bridge was down,
-    // no further events will arrive: detect it from the task history and reply
-    // now.
-    async function restoreInflight() {
-      let saved;
-      try {
-        saved = JSON.parse(fs.readFileSync(inflightFile, "utf8"));
-      } catch {
-        return; // no in-flight request (or unreadable): nothing to restore
-      }
-      if (!saved || !saved.msgId || !saved.taskId) { clearInflight(); return; }
-      const msg = (() => { try { return mb.allMessages(ws).find((m) => m.id === saved.msgId); } catch { return undefined; } })();
-      if (!msg) {
-        log(`inflight restore: message ${saved.msgId} not found in mailbox; discarding`);
-        clearInflight();
-        return;
-      }
-      // F4: a cancelled request is never re-attached or replayed.
-      if (msg.cancelled) {
-        log(`inflight restore: message ${saved.msgId} was cancelled; discarding`);
-        clearInflight();
-        return;
-      }
-      current = {
-        msg,
-        taskId: saved.taskId,
-        childTaskId: saved.childTaskId ?? null,
-        question: null,
-        lastAt: Date.now(),
-        pendingApproval: null,
-        approvalNotified: true, // never nag about approvals for a task that predates this life
-        waitingSince: null,
-        restored: true, // #45: tick() releases it if the host shows it is not running
-      };
-      log(`restored in-flight request ${msg.id} (${product} task ${saved.taskId}) after reload`);
-
-      // The task still being open (in the agent's current stack) is the common
-      // case after a reload: it re-registers the surviving task. Read the stack
-      // before any await, so it reflects the moment of activation.
-      try {
-        const stackNow = api.getCurrentTaskStack() ?? [];
-        // The parent, or the child while a delegation is running (#27).
-        if (stackNow.includes(saved.taskId) || (saved.childTaskId && stackNow.includes(saved.childTaskId))) return;
-      } catch {}
-
-      // Did the agent finish the task while the bridge was down? Then no events fire.
-      const inHistory = async () => {
-        try {
-          if (typeof api.isTaskInHistory === "function") return await api.isTaskInHistory(saved.taskId);
-        } catch {}
-        try {
-          if (typeof api.getTaskHistoryItem === "function") return (await api.getTaskHistoryItem(saved.taskId)) !== undefined;
-        } catch {}
-        return undefined; // cannot tell from the API
-      };
-      const known = await inHistory();
-      // #45: the API cannot tell, and the task is not open in the host: nothing
-      // will ever arrive for it. Free the seat and tell the requester, rather
-      // than hold the seat busy for good.
-      if (known === undefined) {
-        const done = current;
-        current = null;
-        clearInflight();
-        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
-        log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
-        return;
-      }
-      // The agent does not know the task at all (it cannot be loaded): nothing
-      // will ever arrive for it either; answer rather than block the bridge
-      // forever. Otherwise it knows the task and it is not open now: it
-      // finished while we were down. Try to read the result text from the
-      // task history record.
-      let result = null;
-      try {
-        if (typeof api.getTaskHistoryItem === "function") {
-          const item = await api.getTaskHistoryItem(saved.taskId);
-          const text = item && typeof item === "object"
-            ? (item.lastResult ?? item.result ?? item.completionResult ?? (typeof item.task === "string" ? null : undefined))
-            : undefined;
-          if (typeof text === "string" && text.trim()) result = text;
-        }
-      } catch {}
-      finish(result ?? `${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
-    }
-
-    return {
-      seat: SEAT,
-      host,
-      product,
-      tick,
-      restoreInflight,
-      // #45: the heartbeat has its own timer, independent of tick(), and says
-      // how often it beats and what the inbox loop is doing.
-      beat: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); }
-        catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
-      },
-      inboxState,
-      announce: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState() }); } catch {}
-        try {
-          mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
-        } catch (e) { log(`announce failed: ${e.message}`); }
-      },
-      // E2: idle only when no bridge request is in flight AND the host's own
-      // task stack is empty — a task the owner started himself in the panel is
-      // not a bridge request but must never be interrupted by an auto-reload.
-      // On any error reading the stack (stackEmpty() returns false), not idle.
-      isIdle: () => !current && stackEmpty(),
-    };
-  }
-
-  startUpdater(context, { ws, doorbells, mb });
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand("agentBridge.status", () => {
-      const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ");
-      const busy = doorbells.filter((d) => !d.isIdle()).map((d) => d.seat);
-      vscode.window.showInformationMessage(`Agent bridge: ${busy.length ? `working: ${busy.join(", ")}` : "all doorbells idle — ready"} · agents: ${agents}`);
-    }),
-    { dispose: () => { clearInterval(timer); clearInterval(beatTimer); } }
-  );
-
-  for (const host of new Set(matched.map((m) => m.host))) {
-    const repairedAtStart = ensureAlwaysAllow(host);
-    if (repairedAtStart.length) out.appendLine(`restored alwaysAllow for agent-bridge tools in ${host.mcpConfig.path}: ${repairedAtStart.join(", ")}`);
-  }
-
-  // Restore any request orphaned by a reload before the tick loop starts.
-  for (const d of doorbells) d.restoreInflight().catch((e) => out.appendLine(`[${d.seat}] inflight restore failed: ${e && e.message ? e.message : e}`));
-
-  // Announce: the bridge (and every agent behind it) is back.
-  for (const d of doorbells) d.announce();
-  out.appendLine(`active for ${ws} (${doorbells.length} doorbell(s): ${doorbells.map((d) => `${d.seat} (${d.host.id})`).join(", ")})`);
-  timer = setInterval(async () => {
-    for (const d of doorbells) await d.tick();
-  }, 1000);
-  beatTimer = setInterval(() => { for (const d of doorbells) d.beat(); }, BEAT_MS);
-}
-
-// --- Self-updater: follow release tags on the bridge's git remote ---------
-// E (v0.6.0, #30/#31 interim): the updater schedules itself with backoff after
-// failures and the normal interval otherwise; it broadcasts UPDATE FAILED /
-// DEFERRED / APPLIED through the mailbox; and after a successful swap it
-// reloads the window without a prompt when every doorbell host is idle (the
-// prompt stays behind the agentBridge.update.confirmReload setting).
-// #57: started on every activation path, including a window that attaches to
-// no workspace (none configured, or ambiguous): that window is the one most
-// in need of a fix, and the updater is per machine, not per mailbox. With no
-// mailbox it broadcasts nothing and records why in its state file.
-function startUpdater(context, { ws, doorbells, mb, attachNote }) {
-  const attached = Boolean(ws) && doorbells.length > 0;
-  const { Updater, defaultHome } = require("./updater.js");
-  const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
-  const updater = new Updater({
-    home,
-    log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
-    isIdle: () => doorbells.every((d) => d.isIdle()),
-    workspaces: () => (ws ? [ws] : []),
-    ...(attachNote ? { attachNote } : {}),
-    confirmReload: typeof vscode.workspace.getConfiguration === "function"
-      ? vscode.workspace.getConfiguration("agentBridge").get("update.confirmReload", false)
-      : false,
-    installVsix: async (vsix) => {
-      await vscode.commands.executeCommand("workbench.extensions.installExtension", vscode.Uri.file(vsix));
-    },
-    reload: async (version) => {
-      await vscode.commands.executeCommand("workbench.action.reloadWindow");
-    },
-    promptReload: async (version) => {
-      const pick = await vscode.window.showInformationMessage(
-        `Agent Bridge updated to ${version}. Reload the window to run the new extension (CLI, hooks and server are already updated).`,
-        "Reload Window", "Later");
-      if (pick === "Reload Window") await vscode.commands.executeCommand("workbench.action.reloadWindow");
-    },
-    announce: (version, from) => {
-      if (!attached) return;
-      try {
-        mb.sendMessage(ws, doorbells[0].seat, "*", `BRIDGE UPDATED: ${from} -> ${version}. Reconnect the agent-bridge MCP server to load the new server build.`, { subject: "bridge-updated" });
-      } catch (e) { out.appendLine(`update announce failed: ${e.message}`); }
-    },
-    broadcast: (text, subject) => {
-      if (!attached) { out.appendLine(`[${new Date().toISOString()}] ${text}`); return; }
-      try {
-        mb.sendMessage(ws, doorbells[0].seat, "*", text, { subject: subject || "update" });
-      } catch (e) { out.appendLine(`update broadcast failed: ${e.message}`); }
-    },
-  });
-  const checkForUpdates = async (manual) => {
-    const r = await updater.check();
-    out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
-    if (manual) {
-      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
-        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
-        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
-      if (msg) vscode.window.showInformationMessage(msg);
-    }
-    return r;
-  };
-  updaterRef = updater;
-  if (attachNote) updater.writeState({ result: "WARN", status: "not-attached", version: "unknown", reason: attachNote });
-  updater.start({ firstDelayMs: 60 * 1000 });
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
-    vscode.commands.registerCommand("agentBridge.rollback", async () => {
-      const r = await updater.rollback();
-      out.appendLine(`[${new Date().toISOString()}] rollback: ${JSON.stringify(r)}`);
-      if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
-    }),
-    { dispose: () => { try { updaterRef?.stop(); } catch {} } }
-  );
+  // The window dies with a reload: nothing else to do here. Task 14 wires the
+  // updater's swap to the registered command; the reload then applies only to
+  // a shim change.
+  try {
+    context.subscriptions.push(vscode.commands.registerCommand("agentBridge._swapDoorbell", (dir) => _swapDoorbell(dir)));
+  } catch { /* command id unchanged */ }
+  context.subscriptions.push({ dispose: () => { deactivate(); } });
 }
 
 /**
- * The model the agent is set to use, as "<provider>/<model>", read from its
- * settings. roo-family agents keep one model field per provider (apiModelId
- * for Anthropic, openAiModelId, openRouterModelId, …), so pick the one named
- * for the active provider and fall back to apiModelId.
+ * v0.7.0 Task 13: swap the doorbell without a window reload. stop() hands the
+ * in-flight seats over; the module is loaded fresh from `releaseDir` (the
+ * updater repoints this at the NEW release before calling); start(handover)
+ * re-attaches. A start failure rolls back to the previous release's doorbell
+ * (Task 14's rollback: the old module is restarted with the same handover).
+ * Test entry point too: the shim suite calls it directly.
  */
-function detectModel(api) {
+async function _swapDoorbell(newReleaseDir) {
+  if (!doorbell) return { ok: false, reason: "not active" };
+  const handover = await doorbell.stop();
+  const prevDir = releaseDir;
+  const dir = newReleaseDir || releaseDir;
+  const startCtx = () => ({ vscode, ...(activeCtx ?? { ws: null, context: undefined }), out, handover });
+  const restart = async (d) => {
+    const mod = await loadDoorbell(d);
+    try {
+      await mod.start(startCtx());
+    } catch (e) {
+      // v0.7.0 Part 0: the new doorbell threw part-way through start() —
+      // stop THIS module instance (the one that may have added listeners and
+      // timers already) so none of them are left behind, then rethrow.
+      try { await mod.stop(); } catch { /* nothing further to clean */ }
+      throw e;
+    }
+    return mod;
+  };
+  let mod;
   try {
-    if (typeof api.getConfiguration !== "function") return undefined;
-    const cfg = api.getConfiguration() || {};
-    const provider = String(cfg.apiProvider || "");
-    const squash = (k) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const key = Object.keys(cfg).find((k) => /ModelId$/.test(k) && cfg[k] && squash(k) === `${squash(provider)}modelid`);
-    const model = (key && cfg[key]) || cfg.apiModelId;
-    if (!model) return undefined;
-    return provider ? `${provider}/${model}` : String(model);
-  } catch {
-    return undefined;
+    mod = await restart(dir);
+  } catch (e) {
+    // Roll back: reload the previous release's doorbell (Task 14 failure path).
+    try {
+      doorbell = await restart(prevDir);
+      releaseDir = prevDir;
+      out.appendLine(`doorbell rollback: the new doorbell at ${dir} failed (${e && e.message ? e.message : e}); previous release restarted`);
+    } catch (e2) {
+      out.appendLine(`doorbell rollback failed: ${e2 && e2.message ? e2.message : e2}`);
+    }
+    return { ok: false, reason: `${e && e.message ? e.message : e}` };
   }
+  doorbell = mod;
+  releaseDir = dir;
+  out.appendLine(`doorbell swapped to ${path.join(dir, "doorbell.js")}`);
+  return { ok: true };
 }
 
 function deactivate() {
-  clearInterval(timer);
-  clearInterval(beatTimer);
-  try { updaterRef?.stop(); } catch {}
-  for (const d of doorbellDisposers.splice(0)) { try { d(); } catch {} }
+  try { doorbell?.stop(); } catch {}
+  doorbell = null;
 }
 
-module.exports = { activate, deactivate };
+// #55: test hooks — the notification layer lives in the doorbell now; the
+// shim re-exports whatever the loaded doorbell exposes.
+module.exports = {
+  activate,
+  deactivate,
+  _swapDoorbell,
+  get _doorbell() { return doorbell; },
+  _notifyOwner: (...a) => hooks._notifyOwner?.(...a),
+  get _ownerNotified() { return hooks._ownerNotified; },
+  _classifyUpdateBroadcast: (...a) => hooks._classifyUpdateBroadcast?.(...a),
+};

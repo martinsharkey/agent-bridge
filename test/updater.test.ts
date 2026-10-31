@@ -119,27 +119,34 @@ describe("updater against a real git origin", () => {
 
   // --- F2: the updater keeps a real clone ---
 
-  it("refuses to update a live clone with uncommitted changes", async () => {
+  // #69 (v0.6.7) supersedes the F2 refusal: a diverged live install is
+  // corrected — archived to archive/live-<ts>, reset, updated — not refused.
+  // The full contract is covered by test/v067-diverged-install.test.ts; these
+  // two keep the F2 fixture coverage of the divergence detection itself.
+  it("archives a live clone with uncommitted changes and updates anyway (#69)", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
     fs.writeFileSync(path.join(f.home, "local-edit.txt"), "dirty");
     const r = await f.mk(ok).check();
-    assert.strictEqual(r.status, "local-changes");
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.1.0");
-    assert.ok(!fs.existsSync(f.home + "-staging"));
-    assert.deepStrictEqual(f.events, []);
+    assert.strictEqual(r.status, "updated");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0");
+    const branches = git(f.home, "branch", "--list", "archive/live-*").trim().split("\n").filter(Boolean);
+    assert.strictEqual(branches.length, 1, `one archive branch, got ${branches.join(", ")}`);
+    assert.strictEqual(git(f.home, "show", `${branches[0]}:local-edit.txt`).trim(), "dirty");
   });
 
-  it("refuses to update a live clone with local commits not on origin/main", async () => {
+  it("archives a live clone with local commits not on origin/main and updates anyway (#69)", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
     fs.writeFileSync(path.join(f.home, "local.txt"), "local commit");
     git(f.home, "add", "-A");
     git(f.home, "commit", "-qm", "local work");
     const r = await f.mk(ok).check();
-    assert.strictEqual(r.status, "local-changes");
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.1.0");
-    assert.deepStrictEqual(f.events, []);
+    assert.strictEqual(r.status, "updated");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0");
+    const branches = git(f.home, "branch", "--list", "archive/live-*").trim().split("\n").filter(Boolean);
+    assert.strictEqual(branches.length, 1, `one archive branch, got ${branches.join(", ")}`);
+    assert.strictEqual(git(f.home, "show", `${branches[0]}:local.txt`).trim(), "local commit");
   });
 
   it("refuses a tag whose commit is not on origin/main", async () => {
@@ -193,11 +200,16 @@ describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
   it("a locked staging folder (rmSync throws EPERM) still updates via rename-aside, and older aside copies are swept", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    // An older renamed-aside copy, and a locked staging folder left by a failed run.
+    // Older renamed-aside copies, and a locked staging folder left by a failed run.
     fs.mkdirSync(f.home + "-staging", { recursive: true });
     fs.writeFileSync(path.join(f.home + "-staging", "half-built.txt"), "x");
+    // v0.7.0 Part 2 (#54): the asides are bounded, oldest swept first, at most
+    // N (default 3) kept — so seed three older ones and expect only the newest
+    // of them to survive alongside the new one.
     const asideOld = f.home + "-staging-aside-2026-01-01T00-00-00-000Z";
     fs.mkdirSync(asideOld, { recursive: true });
+    fs.mkdirSync(f.home + "-staging-aside-2026-01-02T00-00-00-000Z", { recursive: true });
+    fs.mkdirSync(f.home + "-staging-aside-2026-01-03T00-00-00-000Z", { recursive: true });
     const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
     let calls = 0;
     const rm = (dir: string, opts: object) => {
@@ -228,12 +240,65 @@ describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
     // An aside copy exists for the locked folder (renamed aside at least once).
     const asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
     assert.ok(asides.length >= 1, `expected a renamed-aside folder, got ${asides.join(", ")}`);
-    // The older aside copy was swept.
-    assert.ok(!fs.existsSync(asideOld), "older aside copy removed on the check");
+    // v0.7.0 Part 2 (#54): the asides stay BOUNDED — oldest swept first, at
+    // most the configured limit (default 3) kept. The oldest seeded aside is
+    // gone; the bound holds after the check.
+    assert.ok(!fs.existsSync(asideOld), "oldest aside copy swept on the check");
+    assert.ok(asides.length <= 3, `at most N asides survive, got ${asides.join(", ")}`);
     // UPDATE APPLIED was broadcast, and the window reloaded without a prompt.
     assert.ok(broadcasts.some((b) => /update: UPDATE APPLIED v0\.2\.0/.test(b)), JSON.stringify(broadcasts));
     assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
     assert.ok(!events.some((e) => e.startsWith("prompt")), "no prompt when idle");
+  });
+
+  // G (v0.6.2, opstrading/Windows 2026-10-26): a handle inside VS Code's own
+  // process tree survives a window reload, so rmSync fails with EPERM on EVERY
+  // call inside VS Code, while renameSync still succeeds and a plain Node
+  // outside VS Code can delete the folder. The updater must complete the
+  // update via rename-aside anyway, and later checks must keep logging the
+  // undeletable aside folders without ever failing or blocking.
+  it("rmSync EPERM on every call (VS Code holds the handle): the update completes via rename-aside, and later checks only log, never fail", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    // A staging folder from the previous run, held by a handle inside VS Code's
+    // own process tree that survived the window reload (opstrading, Windows).
+    fs.mkdirSync(f.home + "-staging", { recursive: true });
+    fs.writeFileSync(path.join(f.home + "-staging", "locked-by-vscode.txt"), "x");
+    const eperm = Object.assign(new Error("EPERM: operation not permitted, unlink"), { code: "EPERM" });
+    let rmCalls = 0;
+    const rm = (dir: string, opts: object) => {
+      rmCalls++; // EVERY rmSync call throws, as inside VS Code on Windows.
+      throw eperm;
+    };
+    const logs: string[] = [];
+    const events: string[] = [];
+    const u = new Updater({
+      home: f.home,
+      build: ok,
+      log: (m: string) => logs.push(m),
+      isIdle: () => true,
+      rm,
+      installVsix: async (v: string) => { events.push(`install ${fs.readFileSync(v, "utf8")}`); },
+      promptReload: async (v: string) => { events.push(`prompt ${v}`); },
+      reload: async (v: string) => { events.push(`reload ${v}`); },
+      announce: () => {},
+      broadcast: () => {},
+    } as any);
+    const r1 = await u.check();
+    assert.strictEqual(r1.status, "updated", JSON.stringify(r1));
+    assert.ok(rmCalls > 0, "the injected rmSync threw EPERM on every call");
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(f.home, "package.json"), "utf8")).version, "0.2.0", "the swap happened anyway (rename still works)");
+    // rename-aside was used for what rmSync could not delete: aside folders exist.
+    let asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
+    assert.ok(asides.length >= 1, `expected renamed-aside folder(s), got ${asides.join(", ")}`);
+    // The update reported itself and the window reloaded (idle) despite EPERM.
+    assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
+    // Later checks keep logging the undeletable aside folders, never failing.
+    const r2 = await u.check();
+    assert.notStrictEqual(r2.status, "error", JSON.stringify(r2));
+    asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
+    assert.ok(asides.length >= 1, "the aside folders are still there (rmSync always EPERM)");
+    assert.ok(logs.some((m) => /renamed aside/.test(m)), "each attempt logs the rename-aside");
   });
 
   it("retries follow the injected backoff, then the normal interval", async () => {

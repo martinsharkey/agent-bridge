@@ -9,7 +9,7 @@
 
 ## Problem
 
-Bob has a limited context window. When working on the UKHSA project, holding all source documents in context is wasteful. The rfp-platform already has a working RAG MCP server (`mcp-rag-server/server.py`) backed by ChromaDB. vRAG bridges it to agent-bridge with a simple query interface Bob can call as an MCP tool.
+Bob has a limited context window. When working on the bid project, holding all source documents in context is wasteful. The rfp-platform already has a working RAG MCP server (`mcp-rag-server/server.py`) backed by ChromaDB. vRAG bridges it to agent-bridge with a simple query interface Bob can call as an MCP tool.
 
 ---
 
@@ -64,7 +64,7 @@ How to start the server, wire into `.mcp.json`, use the CLI.
 
 ## Constraints
 
-- Python packages: ONLY what is in `/Users/martinsharkey/Documents/UKHSA/rfp-platform/requirements.lock.txt` — no new installs
+- Python packages: ONLY what is in `/Users/martinsharkey/Documents/the bid workspace/requirements.lock.txt` — no new installs
 - Key packages available: `chromadb`, `mcp`, `pydantic`
 - ChromaDB path: `~/.agent-bridge/vrag/.chromadb/`
 - MCP transport: stdio only

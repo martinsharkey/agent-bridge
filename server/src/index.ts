@@ -42,6 +42,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as path from "node:path";
+import { readFileSync, existsSync } from "node:fs";
 import { loadPolicy } from "./policy.js";
 import {
   assertName,
@@ -55,6 +56,13 @@ import {
   replyTo,
   transcript,
   cancelRequest,
+  decideApproval,
+  approvalHash,
+  interruptSeat,
+  listQueue,
+  dropQueued,
+  reorderQueue,
+  queuedFor,
   discoverWorkspace,
   readAgentName,
   writeAgentName,
@@ -68,7 +76,12 @@ import {
   type SeatMeta,
 } from "./mailbox.js";
 import * as os from "node:os";
+// v0.7.0 stage 1 (issue #31): the journal and its note tool, and resume.
+import { toolNote, readJournal } from "./journal.js";
+import { buildResume, readForResume, BRIDGE_SEAT } from "./resume.js";
+import * as fs from "node:fs";
 import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
+import { lookupIntegration } from "./lookup-integration.js";
 
 export * from "./mailbox.js";
 
@@ -158,8 +171,21 @@ const fail = (e: unknown) => ({
   content: [{ type: "text" as const, text: `Error: ${e instanceof Error ? e.message : String(e)}` }],
   isError: true as const,
 });
+// v0.7.0 Task 2 (#31): the server's version comes from its own package.json,
+// never a literal that drifts.
+const SERVER_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version;
+  } catch {
+    return "0.0.0";
+  }
+})();
+/** The version this server reports (from server/package.json). */
+export function serverVersion(): string {
+  return SERVER_VERSION;
+}
 const server = new McpServer(
-  { name: "mcp-agent-bridge", version: "0.5.0" },
+  { name: "mcp-agent-bridge", version: SERVER_VERSION },
   {
     instructions:
       "agent-bridge connects the agents working in this workspace. Call 'whoami' to learn which seat, " +
@@ -194,6 +220,69 @@ server.registerTool(
       // A rename retires the seat this process held, rather than leaving it listed as alive.
       if (previous !== "" && previous !== name) retireSeat(workspace, previous);
       return ok({ registered: info, host: hostId, workspace, agents: listAgents(workspace) });
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.0 Task 2 (#31): the note tool's core (toolNote) lives in journal.ts —
+// pure, shared with tests and the doorbell — imported above.
+
+server.registerTool(
+  "note",
+  {
+    description:
+      "Record an intent note in your seat's journal (v0.7.0, issue #31): what you decided, promised, " +
+      "are about to do, or are blocked on. Notes survive reloads, restarts and handovers, and feed the " +
+      "resume summary another seat or your future self reads. With no task, the note attaches to your " +
+      "most recent open goal.",
+    inputSchema: {
+      kind: z.enum(["decision", "promise", "step", "blocked"]).describe("The note's kind."),
+      text: z.string().describe("The note (capped at 4,096 chars)."),
+      task: z.string().optional().describe("The task (message id) this note belongs to; defaults to your latest open goal."),
+      refs: z.array(z.string()).optional().describe("Optional ids this note references."),
+    },
+  },
+  async ({ kind, text, task, refs }) => {
+    try {
+      const me = requireSeat();
+      return ok(toolNote(workspace, me, { kind, text, ...(task ? { task } : {}), ...(refs ? { refs } : {}) }));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.0 Task 5 (#31): the resume tool. Taking over ANOTHER seat's task is
+// lead- or human-only; the caller's authority is checked against policy here.
+server.registerTool(
+  "resume",
+  {
+    description:
+      "Read a resume summary of your journal (v0.7.0, issue #31): your open goals with their next steps, the evidence so far, and what is blocked. " +
+      "Use it after any reload, restart or handover to continue where you left off instead of starting over. " +
+      "With a task id, only that task is summarised; another seat's task only for the workspace lead.",
+    inputSchema: {
+      task: z.string().optional().describe("Only this task (message id). Defaults to all your open goals."),
+      seat: z.string().optional().describe("Another seat whose journal to resume (lead or human seat only)."),
+    },
+  },
+  async ({ task, seat }) => {
+    try {
+      const me = requireSeat();
+      const target = seat ?? me;
+      const pr = loadPolicy(workspace);
+      const pol = pr.error ? undefined : pr.policy;
+      const lead = pol?.lead;
+      if (target !== me && me !== lead && me !== "human") {
+        return fail(new Error(`only the workspace lead${lead ? ` (${lead})` : ""} or the human seat can resume another seat's journal`));
+      }
+      const read = readForResume(workspace, target);
+      // v0.6.9 Part 5: the bridge's own identity (BRIDGE_SEAT, or a renamed
+      // one the deployment passes), never a fixed literal in the check.
+      const summary = buildResume(read.entries, { ...(task ? { task } : {}), seat: target, caller: me, ...(lead ? { lead } : {}), bridgeSeat: BRIDGE_SEAT });
+      return ok({ seat: target, summary });
     } catch (e) {
       return fail(e);
     }
@@ -368,6 +457,126 @@ server.registerTool(
   }
 );
 
+// v0.6.6: the issuer or the policy lead decides a worker's waiting approval
+// through the bridge. The doorbell applies the decision only while the prompt
+// with the given approvalHash is still the one waiting (brief v066 §1).
+server.registerTool(
+  "decide",
+  {
+    description:
+      "Approve or reject a worker's pending approval prompt (the zoo-approval alert carries its approvalHash). " +
+      "Only the request's issuer or the policy lead seat may decide; anything else is refused and audited. " +
+      "The decision is applied by the doorbell only when the waiting prompt still matches the hash; a changed or gone prompt gives NOT APPLIED. " +
+      "Commands on the policy's approvals.ownerOnly list (empty by default) are never pressed; the owner is notified instead.",
+    inputSchema: {
+      requestId: z.string().describe("The request message id whose approval is waiting"),
+      decision: z.enum(["approve", "reject"]).describe("approve presses the primary (yes) button; reject presses the secondary (no) button"),
+      reason: z.string().optional().describe("Why (given to the worker and journaled)"),
+      approvalHash: z.string().length(64).describe("The sha256 from the zoo-approval alert, of the exact pending prompt"),
+    },
+  },
+  async ({ requestId, decision, reason, approvalHash }) => {
+    try {
+      const identity = requireSeat();
+      return ok(decideApproval(workspace, identity, requestId, decision, approvalHash, reason));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// #59 (interrupt): a seat with the policy right (lead, interruptibleBy) or the
+// human seat stops a worker's running task and controls its queue. Every
+// attempt — applied or refused — is audited.
+server.registerTool(
+  "interrupt",
+  {
+    description:
+      "Interrupt a worker seat: stop its running task now (whichever request started it, including a delegated subtask or a task the owner started) " +
+      "and optionally hand it one instruction that runs next, ahead of anything queued. " +
+      "Only the policy lead, a seat in the target's interruptibleBy list, or the human seat may interrupt; a peer can never grant itself the right. " +
+      "The interrupted requester receives one INTERRUPTED reply; the owner is notified; every attempt is audited.",
+    inputSchema: {
+      seat: z.string().describe("The worker seat to interrupt"),
+      reason: z.string().optional().describe("Why (goes into the INTERRUPTED reply and the audit; default 'interrupted')"),
+      instruction: z.string().optional().describe("The one next instruction the worker gets, ahead of anything queued"),
+    },
+  },
+  async ({ seat, reason, instruction }) => {
+    try {
+      const identity = requireSeat();
+      return ok(interruptSeat(workspace, identity, seat, reason ?? "interrupted", instruction ?? ""));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue",
+  {
+    description:
+      "List a worker seat's queue of waiting requests (id, from, preview, order). " +
+      "You may list a seat's queue when you may interrupt it, or when it is your own queue.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue to list"),
+    },
+  },
+  async ({ seat }) => {
+    try {
+      const identity = requireSeat();
+      return ok(listQueue(workspace, identity, seat));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue_drop",
+  {
+    description:
+      "Drop a queued request from a worker seat's queue (including one another seat sent). " +
+      "The requester receives exactly one QUEUED REQUEST DROPPED reply naming who dropped it and why. " +
+      "Needs the same interrupt authority; every attempt is audited.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue holds the request"),
+      messageId: z.string().describe("The request message id to drop"),
+      reason: z.string().optional().describe("Why (goes into the requester's note; default 'dropped from the queue')"),
+    },
+  },
+  async ({ seat, messageId, reason }) => {
+    try {
+      const identity = requireSeat();
+      return ok(dropQueued(workspace, identity, seat, messageId, reason ?? "dropped from the queue"));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue_reorder",
+  {
+    description:
+      "Move a queued request ahead of another in a worker seat's queue, or to the front when 'before' is omitted. " +
+      "Needs the same interrupt authority; every reorder is audited.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue is being reordered"),
+      messageId: z.string().describe("The request message id to move"),
+      before: z.string().optional().describe("The message id it should run before; omit for the front of the queue"),
+    },
+  },
+  async ({ seat, messageId, before }) => {
+    try {
+      const identity = requireSeat();
+      return ok(reorderQueue(workspace, identity, seat, messageId, before));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
 server.registerTool(
   "list_agents",
   { description: "List agents that have used this workspace's mailbox, with last-seen time.", inputSchema: {} },
@@ -389,6 +598,35 @@ server.registerTool(
   async ({ limit }) => {
     try {
       return ok(transcript(workspace, limit ?? 50));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "lookup_integration",
+  {
+    description:
+      "Return the integration README for a named agent vendor, describing how that agent is " +
+      "onboarded onto agent-bridge: its MCP config path, hook config path, wake mechanism, " +
+      "stop notification pattern, current state, and live test steps. " +
+      "Use this to discover how to wake a peer agent or check what is and is not yet configured. " +
+      "vendor: one of the slugs shipped in integrations/ (e.g. 'zoo-code', 'claude-code', 'ibm-bob', 'codex', 'backlog-md'). " +
+      "version: optional major.minor (e.g. '3.83'); omit for the latest documented version.",
+    inputSchema: {
+      vendor: z.string().describe("Agent vendor slug, as shipped under integrations/ (e.g. 'zoo-code', 'claude-code', 'ibm-bob', 'codex')"),
+      version: z.string().optional().describe(
+        "major.minor version string (e.g. '3.83'). Omit for the latest documented version."
+      ),
+    },
+  },
+  async ({ vendor, version }) => {
+    try {
+      // v0.6.6 (one copy per workspace): the bundles that ship with the
+      // extension, never anything read from the home folder.
+      const shippedRoot = path.join(bridgeRoot(workspace), "integrations");
+      return ok(lookupIntegration(shippedRoot, vendor, version));
     } catch (e) {
       return fail(e);
     }

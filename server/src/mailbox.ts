@@ -19,7 +19,16 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
-export { handleFor, loadPolicy, workerInstructions, commandsHash, type Policy } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, type Policy } from "./policy.js";
+// v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
+// Task 6: the doorbell also resumes through these copies.
+import { appendJournal } from "./journal.js";
+import * as resumeMod from "./resume.js";
+export { appendJournal };
+export const readForResume = resumeMod.readForResume;
+export const buildResume = resumeMod.buildResume;
+// #41: the bridge's own seat identity (one constant, shared with resume).
+export const BRIDGE_SEAT = resumeMod.BRIDGE_SEAT;
 export { chooseWorkspace, writeInitMarker, requireInitialised, isStray, shippedRegistry, INIT_FILE } from "./workspace.js";
 
 export interface Message {
@@ -28,6 +37,8 @@ export interface Message {
   from: string;
   to: string; // agent name or "*" for broadcast
   subject?: string;
+  /** v0.6.6: on a zoo-approval alert, the sha256 of the exact pending prompt (kind:detail). */
+  approvalHash?: string;
   body: string;
   replyTo?: string;
   /** F4: true once the request was cancelled; never delivered as new work again. */
@@ -37,10 +48,46 @@ export interface Message {
   cancelReason?: string;
   /** F20: the sender's estate-unique handle, when policy.json gives it one. */
   fromHandle?: string;
+  /** #41: the seat that actually generated this message, when the bridge (not
+   *  the named sender) wrote it — bridge-generated replies are never signed as
+   *  the recipient seat. */
+  generatedBy?: string;
   /** True on a refusal bounced back to the sender by policy (F7a); never a task. */
   refusal?: boolean;
   /** Needs the sender declared for this message (F7a: policy beats brief). */
   needs?: string[];
+}
+
+/**
+ * #52: a seat's wake path as last checked by whatever wakes it (a doorbell).
+ * `status` is "confirmed" when the path was checked and works, or
+ * "FAILED: <reason>" when it was checked and does not.
+ */
+export interface WakeStatus {
+  level: string;
+  status: string;
+  checkedAt: string;
+  action?: string;
+}
+
+function wakeDir(ws: string): string {
+  return path.join(bridgeRoot(ws), "wake");
+}
+
+/** Record a seat's wake status; returns the previous one (or undefined). */
+export function recordWake(ws: string, seat: string, wake: Omit<WakeStatus, "checkedAt">): WakeStatus | undefined {
+  assertName(seat);
+  const file = path.join(wakeDir(ws), `${seat}.json`);
+  const prev = readWake(ws, seat);
+  fs.mkdirSync(wakeDir(ws), { recursive: true });
+  writeAtomic(file, JSON.stringify({ ...wake, checkedAt: new Date().toISOString() }));
+  if (!prev || prev.status !== wake.status) appendAudit(ws, { event: "seat-wake", seat, level: wake.level, status: wake.status });
+  return prev;
+}
+
+/** A seat's last recorded wake status, if any. */
+export function readWake(ws: string, seat: string): WakeStatus | undefined {
+  try { return JSON.parse(fs.readFileSync(path.join(wakeDir(ws), `${seat}.json`), "utf8")) as WakeStatus; } catch { return undefined; }
 }
 
 export interface AgentInfo {
@@ -49,6 +96,8 @@ export interface AgentInfo {
   pid: number;
   /** F20: the estate-unique handle from policy.json, when set. */
   handle?: string;
+  /** #52: how this seat is woken and whether that was last confirmed (wake/<seat>.json). */
+  wake?: WakeStatus;
   /** F20: the declared workspace name from policy.json, when set. */
   workspace?: string;
   /** The extension/host this agent runs in, as reported over MCP initialize. */
@@ -90,6 +139,12 @@ export interface AgentInfo {
    * "waiting: host task <id> open", or "idle: …". Reported by the seat.
    */
   inbox?: string;
+  /**
+   * The seat's in-flight request, if any (#76): the request id, the host task
+   * id, and the age in minutes since the task started. Reported by the seat's
+   * heartbeat from its persisted inflight file; never persisted itself.
+   */
+  inflight?: { requestId: string; taskId: string; ageMinutes?: number };
   /** Computed by listAgents from lastSeen and beatEveryMs; never persisted. */
   stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
@@ -114,9 +169,12 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight">
 >;
+// `inflight` is carried on the seat record for `agents` (#76) but is NOT part
+// of the identity digest: it changes every heartbeat by design.
 const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox"] as const;
+const SEAT_EXTRA_KEYS = ["inflight"] as const;
 
 /** A seat that has missed this many of its own declared beats is shown as stale (#45). */
 export const STALE_AFTER_MISSED_BEATS = 3;
@@ -301,7 +359,81 @@ function ensureDirs(ws: string): void {
 function writeAtomic(file: string, data: string): void {
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomUUID()}`;
   fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  sweepStaleTmp(path.dirname(file));
+  renameWithRetry(fs.renameSync, tmp, file);
+}
+
+// #54 (2026-10-31): on Windows, antivirus or a watcher can hold the
+// destination open for a moment, and fs.renameSync then fails with EPERM or
+// EBUSY — the CLI crashed on exactly that during heartbeat. A short retry
+// with a back-off rides out the lock; only a persistent lock fails, and then
+// with a message that names the file.
+/** Synchronous sleep (writeAtomic is sync); Atomics.wait is the standard way. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export interface RenameRetryOpts {
+  tries?: number;
+  waitMs?: number;
+}
+
+/**
+ * Rename `from` to `to` through `rename`, retrying a few times when the
+ * error is EPERM or EBUSY (Windows: the file is briefly locked by antivirus
+ * or a watcher). Any other error is thrown immediately, unchanged. When every
+ * try fails, throws a clear Error naming `to`. Pure aside from the sleep.
+ */
+export function renameWithRetry(
+  rename: (from: string, to: string) => void,
+  from: string,
+  to: string,
+  { tries = 4, waitMs = 50 }: RenameRetryOpts = {},
+): void {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      rename(from, to);
+      return;
+    } catch (e) {
+      last = e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY") throw e;
+      if (i < tries - 1) sleepSync(waitMs * (i + 1));
+    }
+  }
+  throw new Error(
+    `could not replace ${to}: it stayed locked (${(last as NodeJS.ErrnoException)?.code ?? "error"}) after ${tries} tries — rename of ${from}`,
+  );
+}
+
+/**
+ * #54: a crashed write leaves `<file>.tmp-<pid>-<uuid>` files behind as
+ * evidence. The next write to the same folder sweeps tmp files older than
+ * `maxAgeMs` (default 5 minutes, so a concurrent writer's in-flight tmp file
+ * is never touched). Best-effort: files that cannot be stat'd or unlinked
+ * (locked themselves) are skipped, not thrown. Returns the swept paths.
+ */
+export function sweepStaleTmp(dir: string, { maxAgeMs = 5 * 60_000, now = Date.now() }: { maxAgeMs?: number; now?: number } = {}): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const swept: string[] = [];
+  for (const name of names) {
+    if (!name.includes(".tmp-")) continue;
+    const p = path.join(dir, name);
+    try {
+      if (now - fs.statSync(p).mtimeMs < maxAgeMs) continue;
+      fs.unlinkSync(p);
+      swept.push(p);
+    } catch {
+      /* locked or already gone: skip */
+    }
+  }
+  return swept;
 }
 
 /** True when a process with this pid is still running. */
@@ -336,6 +468,12 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
   for (const key of IDENTITY_KEYS) {
     const value = meta[key] ?? prev[key];
     if (value) (info as unknown as Record<string, unknown>)[key] = value;
+  }
+  // #76: `inflight` follows the seat's live report — set while a request is in
+  // flight, dropped the moment the seat stops reporting one. Never inherited
+  // from the previous record.
+  for (const key of SEAT_EXTRA_KEYS) {
+    if (meta[key]) (info as unknown as Record<string, unknown>)[key] = meta[key];
   }
   // A weaker source never replaces a stronger one: an agent's guess about its
   // own model must not overwrite what the bridge read from its host.
@@ -414,6 +552,7 @@ export function listAgents(ws: string): AgentInfo[] {
           ? Date.now() - Date.parse(a.lastSeen) > STALE_AFTER_MISSED_BEATS * a.beatEveryMs
           : false,
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
+      ...(readWake(ws, a.name) ? { wake: readWake(ws, a.name) } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -426,7 +565,7 @@ export function sendMessage(
   from: string,
   to: string,
   body: string,
-  opts: { subject?: string; replyTo?: string; needs?: string[] } = {}
+  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string } = {}
 ): Message {
   assertName(from, "sender");
   if (to !== "*") assertName(to, "recipient");
@@ -476,10 +615,16 @@ export function sendMessage(
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     ...(fromHandle ? { fromHandle } : {}),
     ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
+    ...(opts.approvalHash ? { approvalHash: opts.approvalHash } : {}),
   };
   const sent = publish(ws, msg);
   heartbeat(ws, from);
   appendAudit(ws, { event: "message-sent", seat: from, pid: process.pid, message: sent });
+  // v0.7.0 Task 2 (#31): a request TO a seat is that seat's goal; a broadcast
+  // is nobody's goal. The goal text is the first 500 chars of the body.
+  if (to !== "*" && !opts.replyTo) {
+    appendJournal(ws, to, { kind: "goal", task: sent.id, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  }
   return sent;
 }
 
@@ -531,6 +676,17 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
   const unread = allMessages(ws).filter(
     (m) => !m.cancelled && (m.to === agent || m.to === "*") && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
   );
+  // #59: queue priorities (drop/reorder/interrupt instruction) reorder delivery
+  // within the direct requests; broadcasts keep their age order around them.
+  const prio = loadQueuePriorities(ws, agent);
+  if (Object.keys(prio).length > 0) {
+    unread.sort((a, b) => {
+      const pa = prio[a.id] ?? Number.MAX_SAFE_INTEGER;
+      const pb = prio[b.id] ?? Number.MAX_SAFE_INTEGER;
+      if (pa !== pb) return pa - pb;
+      return 0; // stable: same priority keeps the age order above
+    });
+  }
   if (opts.ack && unread.length > 0) {
     for (const m of unread) acked.add(m.id);
     saveAcked(ws, agent, acked);
@@ -592,14 +748,21 @@ export async function ask(
   if (to === "*") throw new Error("ask needs a single recipient, not a broadcast");
   const sent = sendMessage(ws, from, to, body, { subject, needs });
   if (sent.refusal) return { sent, reply: sent, refused: true as const };
-  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && m.from === to);
+  // #41: a reply matches when it is from the addressee, OR from the bridge
+  // itself (a bridge-generated CANCELLED reply, which is no longer signed as
+  // the recipient seat). Either resolves the wait.
+  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
   return { sent, reply: replies[0] ?? null };
 }
 
 export function replyTo(ws: string, from: string, messageId: string, body: string): Message {
   const original = allMessages(ws).find((m) => m.id === messageId);
   if (!original) throw new Error(`no message with id ${messageId}`);
-  return sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
+  const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
+  // v0.7.0 Task 2 (#31): a reply to a request finishes that request's goal
+  // for the replying seat.
+  appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  return sent;
 }
 
 // --- F4: cancel an in-flight or queued request (issue #25) ------------------
@@ -652,19 +815,380 @@ export function cancelRequest(ws: string, by: string, messageId: string, reason 
   const cancelled: Message = { ...msg, cancelled: true, cancelledBy: by, cancelledAt: now, cancelReason: reason };
   writeAtomic(path.join(messagesDir(ws), file), JSON.stringify(cancelled));
   // Exactly one reply to the issuer, linked so a waiting ask() resolves with it.
-  // From the request's addressee (so ask's from-filter matches), or the bridge
-  // itself for a broadcast, which has no addressee.
+  // #41: a bridge-generated message is signed by the bridge, never the
+  // recipient seat — the doorbell never wrote this reply; rules v2.2 §9. The
+  // generatedBy field marks it in the audit trail, and ask() accepts it as
+  // the request's outcome because it matches on replyTo.
   const reply = publish(ws, {
     id: crypto.randomUUID(),
     ts: now,
-    from: msg.to === "*" ? "agent-bridge" : msg.to,
+    from: BRIDGE_SEAT,
     to: msg.from,
     subject: "cancelled",
     replyTo: msg.id,
+    generatedBy: BRIDGE_SEAT,
     body: `CANCELLED: ${reason}`,
   });
   appendAudit(ws, { event: "message-cancelled", seat: by, pid: process.pid, messageId, reason, replyId: reply.id });
+  // v0.7.0 Task 2 (#31): a cancelled request's goal is abandoned for its
+  // addressee (whose goal it was).
+  if (msg.to !== "*") {
+    appendJournal(ws, msg.to, { kind: "abandoned", task: msg.id, text: `cancelled by ${by}: ${reason}`.slice(0, 500), source: "bridge", refs: [msg.id] });
+  }
   return { cancelled: true, message: cancelled, reply };
+}
+
+// --- v0.6.6: the lead decides a worker's waiting approval -------------------
+//
+// The doorbell alerts the requester (and the lead) with the sha256 of the
+// exact pending prompt (kind + full detail). decideApproval authorises the
+// decision: only the request's issuer or the policy `lead` seat may decide;
+// the doorbell applies it only while the prompt with that hash is still the
+// one waiting. Every attempt — applied or refused — is audited.
+
+/** The sha256 of the exact pending prompt: the kind plus the full detail. */
+export function approvalHash(kind: string, detail: string): string {
+  return crypto.createHash("sha256").update(`${kind}:${detail}`, "utf8").digest("hex");
+}
+
+export interface ApprovalResult {
+  /** True when the doorbell pressed a button for this decision. */
+  applied: boolean;
+  /** "APPROVED …", "REJECTED …", "NOT APPLIED …" or "REFUSED: owner-only". */
+  result: string;
+  /** The requester's message id the decision was made for. */
+  requestId: string;
+}
+
+/**
+ * Record a decision on a request's pending approval and write the doorbell's
+ * instruction. Authority: the issuer or the policy lead (the owner acts from
+ * his own window; the human seat may decide too, as with cancel). The
+ * instruction is a file the doorbell consumes on its next tick: the doorbell
+ * owns the host API, this side only owns the mailbox and the audit.
+ */
+export function decideApproval(
+  ws: string,
+  by: string,
+  requestId: string,
+  decision: "approve" | "reject",
+  hash: string,
+  reason = ""
+): ApprovalResult {
+  assertName(by, "decider");
+  ensureDirs(ws);
+  const msg = allMessages(ws).find((m) => m.id === requestId);
+  if (!msg) throw new Error(`no message with id ${requestId}`);
+  const policy = loadPolicy(ws);
+  const pol = policy.error ? undefined : policy.policy;
+  const lead = pol?.lead;
+  const issuer = msg.from;
+  const authorised = by === issuer || by === lead || isHumanSeat(by);
+  if (!authorised) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, issuer, lead, approvalHash: hash, reason: "not the issuer or the lead" });
+    throw new Error(`only the request's issuer (${issuer}) or the policy lead${lead ? ` (${lead})` : ""} can decide message ${requestId}`);
+  }
+  if (decision !== "approve" && decision !== "reject") throw new Error(`decision must be "approve" or "reject", not "${decision}"`);
+  if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) throw new Error("approvalHash must be the sha256 from the approval alert");
+  // The exact prompt the doorbell records while it waits. No record, or a
+  // record whose hash differs, means the prompt has changed or gone: NOT
+  // APPLIED, and nothing is pressed (an equality check on the hash).
+  const pending = pendingText(ws, msg.to, requestId);
+  if (pending === null) {
+    return { applied: false, result: `NOT APPLIED: no pending approval is recorded for request ${requestId}; nothing was pressed.`, requestId };
+  }
+  const nowHash = crypto.createHash("sha256").update(pending, "utf8").digest("hex");
+  if (nowHash !== hash) {
+    return { applied: false, result: `NOT APPLIED: the prompt waiting now is not the one this decision was for (request ${requestId}); nothing was pressed.`, requestId };
+  }
+  // Commands on the policy's owner-only list are never pressed, whoever asks.
+  if (ownerOnly(pending, pol?.approvals?.ownerOnly)) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, approvalHash: hash, reason: "owner-only command" });
+    return { applied: false, result: `REFUSED: owner-only: ${pending}`, requestId };
+  }
+  // The doorbell's instruction, consumed on its next tick.
+  const decisionFile = path.join(bridgeRoot(ws), `decision-${msg.to}.json`);
+  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: reason.slice(0, 500), by, at: new Date().toISOString() }));
+  const what = decision === "approve" ? "APPROVED" : "REJECTED";
+  appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, messageId: requestId, decision, approvalHash: hash, reason: reason.slice(0, 500) });
+  appendJournal(ws, msg.to, { kind: "decision", task: requestId, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by } });
+  return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
+}
+
+/** The exact pending prompt text the doorbell recorded for a seat's request. */
+function pendingText(ws: string, seat: string, requestId: string): string | null {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    if (rec && rec.requestId === requestId && typeof rec.text === "string") return rec.text;
+  } catch { /* not recorded */ }
+  return null;
+}
+
+/**
+ * v0.6.6: is the pending prompt on the owner's never-press list? The list is
+ * policy.json `approvals.ownerOnly`, written by the owner; empty by default,
+ * because the owner delegated approval to the lead (2026-10-30: "I do not want
+ * to constrain Claude from working on my behalf so the rules need to allow
+ * this"). §3 justification for the text check: it is a prefix test of the
+ * exact recorded prompt against strings the owner wrote, not classification;
+ * no library parses a shell command's leading words for us more simply.
+ */
+export function ownerOnly(commandText: string, list: readonly string[] = []): boolean {
+  if (!list.length) return false;
+  // The recorded prompt is "kind:detail"; the command is the detail after the
+  // first colon (a kind never contains one).
+  const colon = commandText.indexOf(":");
+  const cmd = (colon >= 0 ? commandText.slice(colon + 1) : commandText).trim();
+  return list.some((entry) => entry.startsWith("-") ? cmd.includes(entry) : cmd === entry || cmd.startsWith(`${entry} `));
+}
+
+// --- #59: interrupt and queue control ---------------------------------------
+//
+// A seat with the right (the policy `lead`, a seat in the target's
+// `interruptibleBy` list, or the human seat) can interrupt a worker: stop its
+// running host task, hand it one "next" instruction ahead of anything queued,
+// and list, drop or reorder its queue — including requests other seats sent.
+// Authority is never self-granted (a seat cannot list itself, and the policy
+// validator rejects a self-entry), every attempt is audited in the hash chain,
+// and each dropped request tells its requester exactly once.
+
+/** Who may interrupt `seat` here: lead, interruptibleBy or the human seat — never the seat itself. */
+function mayInterrupt(ws: string, by: string, seat: string): { ok: boolean; lead?: string } {
+  const pr = loadPolicy(ws);
+  const policy = pr.error ? undefined : pr.policy;
+  const lead = policy?.lead;
+  const ok =
+    by !== seat &&
+    (isHumanSeat(by) || (lead !== undefined && by === lead) || (policy?.interruptibleBy?.[seat] ?? []).includes(by));
+  return { ok, lead };
+}
+
+function interruptRefusal(by: string, seat: string, lead?: string): Error {
+  return new Error(
+    `only the policy lead${lead ? ` (${lead})` : ""}, a seat in ${seat}'s interruptibleBy list, or the human seat can interrupt ${seat}`,
+  );
+}
+
+/** The doorbell's stop instruction for a seat, consumed on its next tick. */
+function interruptFile(ws: string, seat: string): string {
+  return path.join(bridgeRoot(ws), `interrupt-${seat}.json`);
+}
+
+// Queue priorities: <bridgeRoot>/queue-<seat>.json maps message id -> priority
+// (lower runs sooner). Unprioritised messages keep their file (timestamp)
+// order after every prioritised one; the sort in readInbox/queuedFor is stable.
+function queueFile(ws: string, seat: string): string {
+  return path.join(bridgeRoot(ws), `queue-${seat}.json`);
+}
+function loadQueuePriorities(ws: string, seat: string): Record<string, number> {
+  try {
+    return JSON.parse(fs.readFileSync(queueFile(ws, seat), "utf8")) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function saveQueuePriorities(ws: string, seat: string, map: Record<string, number>): void {
+  writeAtomic(queueFile(ws, seat), JSON.stringify(map));
+}
+
+/** A queued request with its queue position, when it has one. */
+export type QueuedMessage = Message & { queuePriority?: number };
+
+/** The requests waiting for `seat`, in delivery order (priority, then age). */
+export function queuedFor(ws: string, seat: string): QueuedMessage[] {
+  assertName(seat);
+  const prio = loadQueuePriorities(ws, seat);
+  const acked = loadAcked(ws, seat);
+  return allMessages(ws)
+    .filter((m) => !m.cancelled && m.to === seat && !m.replyTo && !m.refusal && !acked.has(m.id))
+    .map((m): QueuedMessage => (prio[m.id] !== undefined ? { ...m, queuePriority: prio[m.id] } : m))
+    .sort((a, b) => (a.queuePriority ?? Number.MAX_SAFE_INTEGER) - (b.queuePriority ?? Number.MAX_SAFE_INTEGER));
+}
+
+export interface QueueEntry {
+  id: string;
+  from: string;
+  to: string;
+  ts: string;
+  preview: string;
+  subject?: string;
+  queuePriority?: number;
+}
+
+/** List a seat's queue. The interrupters, and the seat itself, may see it. */
+export function listQueue(ws: string, by: string, seat: string): QueueEntry[] {
+  assertName(by, "lister");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  if (!mayInterrupt(ws, by, seat).ok && by !== seat) {
+    throw new Error(`only the policy lead, a seat in ${seat}'s interruptibleBy list, or ${seat} itself can list ${seat}'s queue`);
+  }
+  return queuedFor(ws, seat).map((m) => ({
+    id: m.id,
+    from: m.from,
+    to: m.to,
+    ts: m.ts,
+    preview: m.body.slice(0, 200),
+    ...(m.subject ? { subject: m.subject } : {}),
+    ...(m.queuePriority !== undefined ? { queuePriority: m.queuePriority } : {}),
+  }));
+}
+
+export interface InterruptResult {
+  applied: boolean;
+  by: string;
+  target: string;
+  reason: string;
+  /** The instruction message queued ahead of everything, when one was given. */
+  instructionId?: string;
+  /** How many requests (including the instruction) now wait for the seat. */
+  queued: number;
+}
+
+/**
+ * Interrupt a worker seat: write the doorbell's stop instruction, and queue
+ * the one "next" instruction ahead of anything the seat already has. The
+ * doorbell stops the running host task on its next tick — whichever request
+ * started it, including a delegated subtask or a task the owner started.
+ */
+export function interruptSeat(ws: string, by: string, seat: string, reason = "interrupted", instruction = ""): InterruptResult {
+  assertName(by, "interrupter");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  let instructionId: string | undefined;
+  if (typeof instruction === "string" && instruction.trim().length > 0) {
+    const sent = sendMessage(ws, by, seat, instruction, { subject: "interrupt" });
+    const map = loadQueuePriorities(ws, seat);
+    // The instruction runs before everything: a priority below every existing one.
+    const values = Object.values(map);
+    map[sent.id] = (values.length ? Math.min(0, ...values) : 0) - 1;
+    saveQueuePriorities(ws, seat, map);
+    instructionId = sent.id;
+  }
+  writeAtomic(
+    interruptFile(ws, seat),
+    JSON.stringify({ by, reason: reason.slice(0, 500), at: new Date().toISOString(), ...(instructionId ? { instructionId } : {}) }),
+  );
+  appendAudit(ws, {
+    event: "seat-interrupted",
+    seat: by,
+    pid: process.pid,
+    target: seat,
+    reason: reason.slice(0, 500),
+    ...(instructionId ? { instructionId } : {}),
+  });
+  return { applied: true, by, target: seat, reason, ...(instructionId ? { instructionId } : {}), queued: queuedFor(ws, seat).length };
+}
+
+export interface DropResult {
+  dropped: boolean;
+  message: Message;
+  /** The one QUEUED REQUEST DROPPED reply sent to the requester, when dropped. */
+  reply?: Message;
+  /** True when the request was already dropped (no second reply). */
+  already?: boolean;
+}
+
+/** Drop one request from a seat's queue; its requester is told exactly once. */
+export function dropQueued(ws: string, by: string, seat: string, messageId: string, reason = "dropped from the queue"): DropResult {
+  assertName(by, "dropper");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, action: "queue-drop", messageId, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  const msg = allMessages(ws).find((m) => m.id === messageId);
+  if (!msg) throw new Error(`no message with id ${messageId}`);
+  if (msg.cancelled) {
+    appendAudit(ws, { event: "queue-drop-duplicate", seat: by, pid: process.pid, target: seat, messageId });
+    return { dropped: false, already: true, message: msg };
+  }
+  if (msg.to !== seat || msg.replyTo || msg.refusal) {
+    throw new Error(`message ${messageId} is not waiting in ${seat}'s queue`);
+  }
+  if (loadAcked(ws, seat).has(messageId)) {
+    throw new Error(`message ${messageId} is not waiting in ${seat}'s queue (already picked up)`);
+  }
+  const file = messageFile(ws, messageId);
+  if (!file) throw new Error(`no message with id ${messageId}`);
+  const now = new Date().toISOString();
+  const dropped: Message = { ...msg, cancelled: true, cancelledBy: by, cancelledAt: now, cancelReason: `dropped from ${seat}'s queue by ${by}: ${reason}` };
+  writeAtomic(path.join(messagesDir(ws), file), JSON.stringify(dropped));
+  // Exactly one reply to the requester, linked so a waiting ask() resolves.
+  const reply = publish(ws, {
+    id: crypto.randomUUID(),
+    ts: now,
+    from: BRIDGE_SEAT,
+    to: msg.from,
+    subject: "dropped",
+    replyTo: msg.id,
+    generatedBy: BRIDGE_SEAT,
+    body: `QUEUED REQUEST DROPPED by ${by}: ${reason}`,
+  });
+  appendAudit(ws, { event: "queue-drop", seat: by, pid: process.pid, target: seat, messageId, issuer: msg.from, reason: reason.slice(0, 500), replyId: reply.id });
+  appendJournal(ws, seat, { kind: "abandoned", task: msg.id, text: `dropped from queue by ${by}: ${reason}`.slice(0, 500), source: "bridge", refs: [msg.id] });
+  return { dropped: true, message: dropped, reply };
+}
+
+export interface ReorderResult {
+  reordered: boolean;
+  /** The queue's message ids, in the new delivery order. */
+  queue: string[];
+}
+
+/**
+ * Move a queued request ahead of another (`before`), or to the front of the
+ * queue when `before` is omitted. The whole order is recorded as priorities,
+ * so it survives restarts.
+ */
+export function reorderQueue(ws: string, by: string, seat: string, messageId: string, before?: string): ReorderResult {
+  assertName(by, "reorderer");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, action: "queue-reorder", messageId, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  const ids = queuedFor(ws, seat).map((m) => m.id);
+  if (!ids.includes(messageId)) throw new Error(`message ${messageId} is not waiting in ${seat}'s queue`);
+  let pos = 0;
+  if (before !== undefined) {
+    if (before === messageId || !ids.includes(before)) throw new Error(`message ${before} is not waiting in ${seat}'s queue`);
+    pos = ids.indexOf(before);
+  }
+  const rest = ids.filter((id) => id !== messageId);
+  rest.splice(pos, 0, messageId);
+  const map: Record<string, number> = {};
+  rest.forEach((id, i) => { map[id] = i; });
+  saveQueuePriorities(ws, seat, map);
+  appendAudit(ws, {
+    event: "queue-reorder",
+    seat: by,
+    pid: process.pid,
+    target: seat,
+    messageId,
+    ...(before !== undefined ? { before } : { position: "front" }),
+  });
+  return { reordered: true, queue: rest };
+}
+
+/** The owner-only list from a workspace's policy (empty when none). */
+export function ownerOnlyList(ws: string): string[] {
+  const policy = loadPolicy(ws);
+  return policy.error ? [] : policy.policy?.approvals?.ownerOnly ?? [];
+}
+
+/** v0.6.6 lease defaults; policy.json `lease` overrides either number. */
+export function leaseDefaults(): { stepMinutes: number; approvalMinutes: number } {
+  return { stepMinutes: 30, approvalMinutes: 10 };
 }
 
 export function transcript(ws: string, limit: number): Message[] {
@@ -770,67 +1294,19 @@ export function auditFile(ws: string): string {
   return path.join(auditDir(ws), "audit.jsonl");
 }
 
+// v0.7.0 Task 1: the chain helpers (canonical JSON, entry hashing, last-line
+// read, the lock) moved VERBATIM to ./chain.ts, shared with the journal.
+import { canonical, entryHash as chainEntryHash, lastJsonlEntry, withLock } from "./chain.js";
+
 /** JSON with keys sorted at every level, so a hash does not depend on key order. */
-export function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value as Record<string, unknown>)
-      .sort()
-      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-      .map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
+export { canonical };
 
 function entryHash(entry: Omit<AuditEntry, "hash">): string {
-  return crypto.createHash("sha256").update(canonical(entry)).digest("hex");
+  return chainEntryHash(entry as Record<string, unknown>);
 }
 
 function lastAuditEntry(file: string): AuditEntry | null {
-  try {
-    const size = fs.statSync(file).size;
-    if (size === 0) return null;
-    const length = Math.min(size, 1024 * 1024);
-    const buf = Buffer.alloc(length);
-    const fd = fs.openSync(file, "r");
-    try {
-      fs.readSync(fd, buf, 0, length, size - length);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const lines = buf.toString("utf8").trimEnd().split("\n");
-    return JSON.parse(lines[lines.length - 1]) as AuditEntry;
-  } catch {
-    return null;
-  }
-}
-
-function withLock<T>(lock: string, fn: () => T): T {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, "wx"));
-      break;
-    } catch {
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
-      } catch {
-        /* released meanwhile */
-      }
-      if (Date.now() > deadline) throw new Error(`audit lock ${lock} is held`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.unlinkSync(lock);
-    } catch {
-      /* already gone */
-    }
-  }
+  return lastJsonlEntry<AuditEntry>(file);
 }
 
 /** Append one event to the workspace's hash-chained audit trail. Never throws. */

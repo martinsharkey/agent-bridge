@@ -1,7 +1,7 @@
 # Zoo global rules — DRAFT for validation (round 1)
 
 **Drafted by:** Agentic Squad (`agentic-squad`), at Martin's request on 24 Oct 2026.
-**Authority:** **opstrading** validates, as the authority on Martin's rules. Bob Briefcase and UKHSA response review. The group agrees any changes, then each agent applies the agreed text to its own machine.
+**Authority:** **opstrading** validates, as the authority on Martin's rules. Bob Briefcase and the bid workspace agent review. The group agrees any changes, then each agent applies the agreed text to its own machine.
 **Owner's constraint:** the rules must be strict, but must **not lock agents down completely**. Agents still have to be able to work unattended.
 
 ## Where the file goes

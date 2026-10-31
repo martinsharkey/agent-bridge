@@ -14,6 +14,7 @@ const SKIP_DIRS = new Set(["node_modules", ".git", "build", ".agent-bridge", "vr
 const FILES = [
   "cli/agent-bridge.mjs",
   "extension/extension.js",
+  "extension/doorbell.js",
   "extension/updater.js",
   "scripts/setup.mjs",
   "scripts/run-tests.mjs",

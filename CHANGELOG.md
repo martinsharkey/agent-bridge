@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.7.0 (2026-10-31) — hot load, the front end, interrupt and the owner channel
+
+The bridge updates itself without losing its place (owner, 2026-10-25: "It is supposed to hot load and pull updates itself and not lose where it is."). Written from the git log and the briefs `v070-hot-load`, `v070-front-end`, `v070-bug-sweep`, `v070-bug-sweep-2` and `v070-interrupt-owner-channel`.
+
+- **Shim and doorbell split (#31, Task 13, 6defa6e):** the extension is a thin shim plus a hot-swappable `doorbell.js`. An update swaps `doorbell.js` with no window reload; a reload happens only when the shim itself changes.
+- **The updater swaps the doorbell (Task 14, 990b272):** on update it swaps the doorbell, rolls back a failed swap, and reloads the window only for shim changes.
+- **A failed doorbell swap survives a reload (front-end part 0, d682c90):** a failed swap restores the previous release as the runtime's current version, so the updater retries rather than treating the bad one as installed; activation falls back to the next newest release, then to the shim's own folder, and a doorbell that threw part-way through `start` is stopped so no listeners are left behind.
+- **Hot-swappable MCP front end (Task 11, 2abe968):** `server/src/front.ts` and `server/src/core-manager.ts`. The agent-side transport never closes during a swap; requests already sent finish on the core that received them, new requests go to the newest core, messages sent during a swap arrive exactly once, and a changed tool list sends `notifications/tools/list_changed`. A core that fails to start leaves the old core serving.
+- **Front-end version, triggers and config migration (Task 12, 203cb9b):** the `UPDATE APPLIED` triggers, doctor's `front` check (front version against the installed runtime, plus the last swap result from `front-state.json`), and `init` / `doctor --fix` writing MCP entries that point at `front.js`, with self-heal migrating old entries.
+- **Bug sweep 1 (ff72c47, 52bec29):** #49 — CLI `ask` prints alerts to stderr and keeps waiting, plus a new `wait <messageId>` command, and `watch` matches `<seat>-question`/`<seat>-approval` subjects from the registry; #41 — bridge-generated `CANCELLED` replies are signed by the bridge seat, not the recipient.
+- **Bug sweep 2 (5291951, 1b58725, 4046ddc):** #48 — the approval fallback alert says the prompt was not captured, with the task id and the last message seen; #45 — a held request gets one queued notice to its requester, and `wake <seat>` reports the seat's inbox state and exits non-zero with no waker; #54 — the doorbell's own `isIdle` applies the v0.6.2 liveness rule.
+- **Interrupt and queue control (#59, 66d6d9b):** `agent-bridge interrupt <seat> [reason]`, `queue <seat>`, `queue-drop <seat> <messageId>`, `queue-reorder <seat> <messageId> [beforeId]` (MCP tools `interrupt`, `queue`, `queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`), never self-granted; every interrupt, drop and reorder is audited in the hash chain.
+- **Owner notified on interrupt (#55 interim, 66d6d9b):** one editor notification in the owner's window for each owner-level event (update failed/deferred/waiting, seat gone STALE, task blocked or interrupted, approval pending), each carrying the one action to take.
+- **Board auto-start and recovery (DEL-21, b96c2dc):** the board waits up to 30 s to answer, opens once per window session, is restarted by a 15 s watchdog with back-off (and a board served by another window is left alone), spawns through `process.execPath` with errors reported, and takes its tool pin from the registry.
+- **The test runner writes its own log (817cdbe, b85f582):** `npm test -- --log <file>` writes the full output and prints only the outer run's summary, so no `>` redirect is needed.
+- **The updater reuses a complete staged release and bounds the aside folders (#54, 88d942e):** doctor WARNs with the count; on Windows, the staged run's process tree is killed with `taskkill /T /F` (0e6f548).
+- **A lock-held update check is not a failure (#80, 747cd84):** it records `skipped-locked` and broadcasts nothing; a real failure always names the tag.
+- **A fresh workspace installs its runtime from the newest release tag, never a home copy (#81, aad637e, 589f9ae, a98da6f):** with no reachable tag, `init` fails clearly. The README describes the per-workspace install.
+- **writeAtomic retries a locked rename (#54, 3464881):** it retries on EPERM or EBUSY, then fails naming the file; stale tmp files are swept.
+- **Tests:** spawned TypeScript children reuse the runner's tsx loader, which fixes a clean clone on Windows (#63, 03ab5b4); a flaky shim-update test now polls instead of sleeping (#83, a42e2ad).
+- **The worker-command rulebook (#62):** `rules/worker-commands.md` revision 7, sha256 a5a7fa6a…, approved by the owner on 2026-10-31. It ships as a document; the code that applies it to each worker comes in 0.7.1.
+- **Includes 0.6.6, the lead's `decide` (7509e33),** which wasn't released on its own.
+
+Not in this release:
+- #62 applying the rulebook, and #84 attaching the doorbell without a reload: built, under review, coming in 0.7.1.
+- Meaning search and recall (plan Tasks 7 to 10): the owner approved the embedding dependency on 2026-10-31; coming in 0.8.0.
+
+## 0.6.9 (2026-10-30) — close the v0.7.0 stage 1 review gaps
+
+Written from the git log and brief `v069-stage1-gaps`.
+
+- **Doctor reports journal write failures (part 1, 07e69cc):** a failed journal append (disk, permissions, a broken chain) is recorded in `write-failures.jsonl` and FAILs `doctor`, naming the seat, the time and the error; the journal itself stays intact.
+- **End-to-end handover-resume (part 2, 8297919):** one seat starts a task, writes notes and steps, its window reloads (simulated with the fake host), auto-resume restores the goal, notes and last step, and `resume` returns them in order with the chain verified. The summary carries decisions and promises; the index keeps each task's first offset.
+- **`resume` prunes (part 3, 94f2405):** evidence superseded by a later entry, and `blocked` entries already resolved, are left out of the resume summary but stay in the journal.
+- **`doctor --fix --hooks` restores every hook (part 4, 4508632):** every hook event the bridge installs for each host (Claude Code's SessionStart, PostToolUse, UserPromptSubmit and Stop, and Bob's equivalents) through the shared `writeHostHooks`, at workspace scope only.
+- **No hard-coded seat name (part 5, 6a03811):** the bridge's seat identity in `resume` comes from `BRIDGE_SEAT`, not the literal `"agent-bridge"`; a renamed bridge identity still works.
+- **Tests (daa6ca8):** two tests asserted the old single-event hooks WARN wording and now match the listed-events text. **Vendored copies (f915b8d):** the vendored journal/resume `.mjs` copies are refreshed from `server/src`.
+
+## 0.6.8 (2026-10-30) — one bridge copy per workspace, installed from a release
+
+The owner's ruling (2026-10-30): "I keep saying that it's one copy per workspace because the Bob brief case is project specific and the roles are local to the workspace and not global." Written from the git log and brief `v068-workspace-runtime`.
+
+- **The runtime installs into the workspace (#53, Task 12b, 323870c):** `setup`, the updater and `doctor --fix` install and update the bridge into `<workspace>/.agent-bridge/runtime/<version>/`, from the GitHub release tag. The home, staging, previous, lock and state locations all move under the workspace runtime; nothing is written under the home folder except the editor extension.
+- **Migrate a shared install (M1, 4432dba):** a workspace still using `~/.agent-bridge` is moved to its own runtime by the self-heal repair; the home copy is left untouched (read-only) until no workspace uses it.
+- **Replace a vendored copy (d83ccb1):** `doctor` WARNs on a vendored bridge copy committed in the tree; `doctor --fix` installs the release runtime, regenerates the host configs to point at it, and leaves the vendored folder for the workspace's lead to remove through its own review gate.
+- **Setup from `.workspace-profile.json` (1d6e9a5):** `init` reads the profile and installs each registry tool it lists, along with the opt-in bundles of v0.6.6; host configs use host variables only and are git-ignored.
+- **Committed host configs (M5, 84909f1):** a workspace that tracks `.mcp.json`, `.roo/mcp.json` or `.bob/mcp.json` containing a home or absolute path fails `doctor`; `doctor --fix` regenerates the file, git-ignores it, and removes it from the index without deleting it.
+
+## 0.6.7 (2026-10-30) — the bundle fixes
+
+Written from the git log and brief `v067-bundle`.
+
+- **#74 (b3b434c):** a client-term scan test (`test/client-terms.test.ts`) reads its terms from a git-ignored `.client-terms` and scans every tracked file plus HEAD's author and committer names, failing on a hit without printing the term; the agency name in the old handle `*-response` is replaced with generic wording ("the bid workspace", `ws-a` in tests). Past commit history stays as it is (owner, 2026-10-30, fix forward only).
+- **#76 (4a5f181):** `agents` shows each seat's in-flight request id and its age in minutes; the doorbell clears an in-flight marker whose host task no longer exists, audits the clear and tells the requester `CLEARED STALE: …`, so the queue moves.
+- **#29 (1c397e4):** the doorbell alerts "waiting for a human approval" only for an ask that is still unanswered after the grace period; the three recorded false-alert cases each have a test.
+- **#69 (d1ff40e):** when the live install's local main has local commits or edits, the updater archives them to `archive/live-<timestamp>`, resets to the release tag, audits it, and `doctor` reports a WARN naming the archive branch. The archive branch is never deleted.
+- **vrag migration (8ada056):** merges `origin/main` (registry/, vrag moved to `registry/session-memory`); the updater moves any `vrag/data` or `vrag/.chroma` into `<workspace>/.agent-bridge/session-memory/`, never deleting the source until the copy is verified (byte counts match), and audits the move. Existing data answers from the new location; registry self-tests are wired into `npm test`.
+
+## 0.6.6 (2026-10-30) — Bob integration fixes (brief v066-bob-integration-fixes)
+
+PR #68 rebuilt to the lead's review and the owner's two decisions of 2026-10-30 (bundles opt-in per workspace, with deletes respected; the `yaml` package replacing the hand-written parser). All on top of the lead-approve line:
+
+- **Bundles are opt-in per workspace** (owner's decision): a bundle installs only when the workspace's `.workspace-profile.json` lists it — `bundles: ["ibm-bob"]`, or `workspace_tools: ["backlog.md"]` for the board bundle. Nothing installs anywhere else.
+- **A deletion stays deleted** (owner's decision): a file, mode or config key the owner removes after the bundle wrote it is never reinstalled; it is reported `deleted` and `doctor`'s new `bundles` check shows WARN naming what is gone and how to restore it. The old every-10-minute reinstall is gone.
+- **`yaml` 2.9.1 (ISC, pinned exact)** replaces the hand-written YAML block parser in `extension/integrations.js` (owner's decision). Mode entries append through the document model at the file's own indentation; the configKeys merge keeps every other key's order and comments; `setBlock`'s `$&`-mangling `String.replace` is gone with the parser. The library ships inside the VSIX (`npm run setup` copies it into `extension/node_modules`).
+- **One copy per workspace**: no `~/` or absolute-path expansion anywhere in `integrations.js`; `~/…` and absolute `mcpTimeout` configs are skipped; the ibm-bob timeout is written only to the workspace's `.bob/mcp.json`, and `.bob/mcp.json` is edited through the yaml document model's node ranges so the rest of the file keeps its exact bytes. The codex registry entry no longer declares a home-folder `hooksPath`; every declared `hooksPath` is workspace-relative.
+- **The current-chat OS Return press is removed**: filling Bob's chat and pressing Return through macOS could land on an approval button, and nothing the bridge does may press approve or reject. Delivery is a new task in the same panel, or the agent's own listener; the Accessibility permission monitor remains only for hosts that need an OS permission for their own wake path.
+- **MCP timeout in range**: the ibm-bob bundle now writes 300000 ms (the documented range is 30 s to 5 min), not 3600000.
+- **`lookup_integration` reads the bundles that ship with the extension** (never `~/.agent-bridge/…`): the vendor must be a shipped slug, the version a plain dotted number (no `..` traversal), and version selection uses a semantic sort (0.153 ranks above 0.99). Extracted into `server/src/lookup-integration.ts`, unit-tested.
+- **Board auto-open**: the Backlog.md CLI is found through the workspace profile's registry entry (pinned 1.55.3), never a fixed `tools/backlog/...` path; no workspace code runs in an untrusted workspace; the probe retries (6 attempts, 500 ms apart) after the server starts.
+- **doctor**: new `bundles` check — WARN on owner-deleted bundle items, OK on a healthy or empty install.
+- **READMEs**: the integrations README no longer says "Documentation only" (bundles install, opt-in); the ibm-bob README no longer claims `bobide-insiders chat --reuse-window` is "confirmed working" (its own header contradicts it) and keeps the rejection as history; global (`~/.…`) hook recommendations are replaced with workspace paths; the owner's first name, the workspace name and machine paths are removed.
+- **Tests** write their scratch files under the repo's gitignored `tmp/` and clean up (no more `os.tmpdir()` litter). New `test/v066-bob-integration.test.ts` covers every behaviour above, written first and seen failing.
+
+Tests: 303/303 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
+
+## 0.6.6 (2026-10-30)
+
+The lead approves a worker's waiting prompt through the bridge, and stuck requests are flagged (brief v066; owner's words: "i also asked for a way to allow you to click the run request on zoo"). Zoo waited 17 hours on one `npm test` approval.
+
+- Zoo 3.93 read log first: `pressPrimaryButton`/`pressSecondaryButton` are webview invokes on the extension's exported API (`approveCurrentAsk` also exists); `tool`/`command`/`use_mcp_server` asks are answered by the primary button (corpora/vendor/zoo-code/observed/approve-buttons-3.93.md).
+- The `zoo-approval` alert now carries `approvalHash`: the sha256 of the exact pending prompt (the kind plus the full detail), with the decide command line spelled out in the alert.
+- New `decide` MCP tool and `agent-bridge decide <requestId> approve|reject <hash> [reason]` CLI: only the request's issuer or the policy `lead` seat (or the human seat at the CLI) may decide; anything else is refused and audited (`approval-decide-refused`). An applied decision is audited (`approval-decided`) and journaled as a `decision` entry, and the worker is told who decided and why.
+- The doorbell applies a decision only while the prompt with that hash is still the one waiting — an equality check on the hash, no text matching, no command classification. A changed or gone prompt gives `NOT APPLIED` and nothing is pressed.
+- Owner-only list: commands in policy.json `approvals.ownerOnly` (command prefixes, or flags such as `--no-verify` matched anywhere) are never pressed; they give `REFUSED: owner-only` at decide time and raise an owner notification while they wait. **Empty by default**: the owner delegated approval to the lead, verbatim on 2026-10-30: "So long as Bob or the master is following the oven adlc and the rules in the workspace and they are building to the agreed backlog then I approve delegated control" and "I do not want to constrain Claude from working on my behalf so the rules need to allow this".
+- Lease: a request busy with no new step for N minutes, or waiting on an approval for M minutes, sends the requester one `possibly stuck` message; the next only after progress resumes. Defaults N=30, M=10, configurable in policy.json as `lease.stepMinutes` / `lease.approvalMinutes` (validated; both positive minutes).
+
+Tests: 232/232 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v066-gate-node24.txt` and `tmp/v066-gate-node20.txt`.
+
+## 0.6.5 (2026-10-29)
+
+v0.6.5 finish (three worktrees merged) plus v0.7.0 stage 1:
+
+- K/#44: a VSIX install that fails after the swap records `swapped-not-installed` and is retried on every later check; the editor-CLI install is the fallback; `UPDATE FAILED` is broadcast once per failure.
+- 7/#54: `waitIdle` uses the v0.6.2 liveness rule — busy comes from `busySeats()` by name, not from the stack being non-empty; while it polls, the state file records `waiting-idle` with the busy seats' names (shown by doctor and the status command).
+- Item 11: the update lock records pid/acquiredAt/phase; a lock whose holder pid is gone, or held past the defer limit by a live pid in `wait-idle`, is taken over with the takeover logged and recorded; legacy plain-pid locks still work; `another-window-updating` is never an `UPDATE FAILED` broadcast.
+- #63: staged build/tests run with a clean env (no `ELECTRON_RUN_AS_NODE` or `VSCODE_*`) on the system node; a failing run's output is saved next to the state file and the failing test is named in the broadcast and state record.
+- #50: `${HOME}` in MCP configs resolves with `USERPROFILE` rules when only that is set (Windows), each host keeps its own syntax (`${env:HOME}` for roo, `${HOME}` for claude-code), and `checkMcpConfigs` FAILs on a literal `${` left after expansion (Windows behaviour to be verified on Windows by opstrading).
+- O/I+#43: duplicate config files are de-duplicated into one entry per file; the registry covers VS Code stable and Insiders `extensionsDirs`, including Bob's.
+- #51: session-start takes the Claude seat from `policy.json` or the host registry (`defaultSeat`), with the #51 fallbackSeat when no name is given; the watcher hint names the policy lead's seat.
+- #48: an approval alert carries the exact command or question text, not a truncation; the owner notification for the same approval carries it too (#55).
+- #59: a cancel during a delegation cancels the subtask (the stack top), and the requester gets exactly one `CANCELLED` reply.
+- #55: one editor notification per owner-level event kind (update failed/deferred/waiting, seat stale, blocked, interrupted, approval pending); repeat ticks raise none; `another-window-updating` raises none.
+
+v0.7.0 stage 1 (#31):
+
+- Journal: per-seat hash-chained journal at `.agent-bridge/journal/<seat>.jsonl` — append-only, sha256-chained via the shared chain helper (moved out of `mailbox.ts`'s audit trail), kinds goal|step|evidence|decision|promise|blocked|done|abandoned, sources bridge|host|hook|agent; entry text capped at 4,096 chars; secrets (AWS access-key ids, bearer tokens, `sk-` keys) are redacted before anything is written; torn last lines from a crash are skipped by readers.
+- Bridge journaling and the `note` tool: the bridge writes journal entries for its own events, and agents add intent entries through the `note` MCP tool (in the shared tool list).
+- Hook journaling: host hooks (Claude Code and Bob `PostToolUse`/`UserPromptSubmit`/`Stop`) journal their events; hooks are never written without `--hooks` (owner-only rule §9).
+- Doorbell journaling: the doorbell journals the host task lifecycle, including the `blocked` event.
+- Resume tools: `buildResume` produces a summary of ≤ ~2,000 tokens (8,000 chars) with the sections "Open goals", "Evidence", "Blocked on"; `readForResume` reads a seat's journal through the per-task offset index (rebuilt when missing or stale), so a 50,000-entry journal resumes in under 1 s.
+- Auto-resume: on a reload with the host task gone and the request unfinished, exactly one new task is started whose text begins with the resume summary plus "You were interrupted; continue from here.", one `RESUMED <message id>` note is sent, nothing is re-run; session-start prints the seat's open goal from its journal (the resume note, kept alongside the #51 fallbackSeat in the merged CLI).
+- #31 interim: after a swap the window reloads without a prompt when idle; an open doorbell task defers the reload (never reloads mid-task).
+
+Tests: 222/222 on Node 24 and on Node 20.12.2 (`node --import tsx --test --test-timeout=120000 test/*.test.ts`); run output in `tmp/v065-gate-node24.txt` and `tmp/v065-gate-node20.txt`.
+
 ## 0.6.4 (2026-10-26)
 - #62: the owner's approved command lists reach roo-family hosts. Owner's words: "that will mean i am a bottleneck". `policy.json` `workers.commands {allow, deny}` is validated (single-line prefixes, at most 500 each). The doorbell applies the lists with the next task it starts, through the task's own configuration: in Zoo 3.91, startNewTask → createTask → contextProxy.setValues plus the global setting. That never touches the provider (API) profile, which `setConfiguration` would re-save. The lists are applied only when they change, and every application is recorded in the audit trail and broadcast (`COMMAND POLICY APPLIED`). doctor's new `command-policy` check shows any seat still pending. Zoo reads `allowedCommands` from settings only once, so editing settings.json alone had no effect.
 
@@ -23,6 +139,14 @@
 
 ## 0.6.1 (2026-10-26)
 - Hotfix: one installed Zoo produced two doorbells in each window, because extension ids were compared case-sensitively (registry `zoocodeorganization.zoo-code`, VS Code `ZooCodeOrganization.zoo-code`); two doorbells polling one inbox could start a request twice. Ids are now compared case-insensitively, and one window never runs two doorbells for the same seat. Owner's instruction: fix urgently.
+## 0.6.2 (2026-10-26)
+
+- #32 (A): `init` records the host ids it configured in `.agent-bridge/policy.json` `initHosts` (merged, never overwriting other keys); repairs restore exactly that set, and a workspace with no recorded hosts restores nothing and WARNs to run `agent-bridge init`.
+- #32 (B): `doctor --fix` repairs bridge-owned files only, through the same functions `init` uses (mergeJson, the `.gitignore` append): the agent-bridge entry in each recorded host's MCP config (other servers untouched), the `.agent-bridge/` line in `.gitignore`, and `alwaysAllow` for the bridge tools in roo-format configs. One line per repair, `BRIDGE HEALED <what>` broadcast to the workspace's seats. Hooks are never written without `--hooks` (owner-only, rules §9); the Claude Code project-server approval, stale seats, another-branch host configs and the session-wide IPC variables stay WARN with the exact fix.
+- #32 (C): automatic healing — the doorbell repairs a workspace whose recorded host config is missing or lacks agent-bridge on activation, then registers as usual and broadcasts `BRIDGE HEALED`; when it cannot, it broadcasts `DOORBELL IDLE <reason>`. The `session-start` CLI command (Claude Code SessionStart hook) runs `doctor --fix` without `--hooks`: fast, always exits 0, one summary line.
+- #32 (D): two new doctor WARNs — a workspace with `.agent-bridge/` but no live doorbell seat for an installed roo-family host, and session-wide `ZOO_CODE_IPC_SOCKET_PATH`/`ROO_CODE_IPC_SOCKET_PATH` (launchctl getenv on macOS, process environment elsewhere).
+- zod security upgrade (GHSA-mrhx-c7xc-m3w5): the server now depends on `zod ^4.6.7` (MIT); official zod v4 docs fetched into the workspace corpus with golden queries; invalid tool input still returns `isError`, not a crash; `npm audit` shows no high or critical advisories in `server/`.
+- G (opstrading, Windows): a staging handle inside VS Code's own process tree that survives a window reload makes `rmSync` fail with EPERM on every call while `renameSync` still succeeds — the updater completes the update via rename-aside and later checks keep logging the undeletable aside folders without ever failing or blocking.
 
 ## 0.6.0 (2026-10-25)
 - #2 (F1): a release tag is cut only after `npm run setup && npm test` passes on macOS and Windows against the exact commit, with each run recorded in the release claim (hosted CI is not available: owner's ruling 2026-10-25).

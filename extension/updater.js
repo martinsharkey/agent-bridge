@@ -27,7 +27,51 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFile } = require("node:child_process");
+const crypto = require("node:crypto");
+const { execFile, execFileSync } = require("node:child_process");
+
+// #63: the updater may run inside a VS Code extension host, where the process
+// env carries ELECTRON_RUN_AS_NODE and VSCODE_* variables that change how child
+// node processes behave (npm test failed under the host but passed from a plain
+// shell, opstrading/Windows 2026-10-26). Staged build/test steps run with these
+// stripped, on the system node (never the host's bundled electron).
+function cleanEnv(env = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (k === "ELECTRON_RUN_AS_NODE" || k.startsWith("VSCODE_")) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * #63: the name of the failing test from a node:test failure output, or null.
+ * Matches TAP lines ("not ok 3 - <name>") and the spec reporter's failing line.
+ *
+ * Hand-rolled parsing, justified per the owner rules §3: what was checked —
+ * node:test's own structured reporters. `--test-reporter=tap` still emits TAP
+ * the caller would have to re-parse (corpora/vendor/nodejs test-reporter docs),
+ * and the node:test programmatic API (`node:test` run()) cannot be attached to
+ * the updater's own staged `npm test` child without replacing scripts/
+ * run-tests.mjs as the entry point. Why it falls short: no installed reporter
+ * library gives the failing test's NAME as a value from raw output. The
+ * extension of the vendor's own code tried: none to extend — this reads the
+ * runner's own output format (a stable TAP line), the same surface the
+ * workspace's other tests pin (test/run-tests-timeout.test.ts).
+ */
+function failingTestName(output) {
+  const m = /not ok \d+ - (.+)/.exec(String(output));
+  return m ? m[1].trim() : null;
+}
+
+/** The node that runs staged build/tests: the system node from PATH, not the extension host's. */
+function systemNode() {
+  // When the updater itself was started by a plain node (CLI/tests), that node
+  // is the system one. Inside the extension host, process.execPath is electron:
+  // use "node" from PATH instead.
+  if (!process.versions.electron) return process.execPath;
+  return "node";
+}
 
 /** Parse "v1.2.3" or "1.2.3" into [1,2,3]; null if not a plain semver. */
 function parseVersion(v) {
@@ -58,11 +102,49 @@ function run(cmd, args, opts = {}) {
     opts = { shell: true, ...opts };
   }
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
+    // v0.7.0 Part 2 (#54): remember the child so killTree can take down the
+    // staged test run's tree before a staging cleanup.
+    this._lastRunChild = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));
       else resolve(stdout.toString());
     });
   });
+}
+
+/**
+ * v0.7.0 Part 2 (#54): kill a run() child's process tree. The staged test
+ * run's own descendants (an npm install's bin shims, a hung tsx) can hold
+ * handles into the staging folder and make every later delete fail with
+ * EPERM on Windows. Node offers no child.pid -> descendant pids API
+ * (node:child_process docs: the ChildProcess class exposes only pid, kill,
+ * killed, exitCode, signalCode), and Windows has no signallable process
+ * groups (node:process docs: Windows does not support sending signals).
+ *
+ * v0.7.0 Part 2 (#54, brief v070-update-notices-windows-kill): on Windows,
+ * the vendor's own tree kill — `taskkill /PID <pid> /T /F` — runs through
+ * child_process.execFile with NO shell, so nothing is installed and nothing
+ * is parsed from a shell string. /T terminates the whole tree rooted at the
+ * pid, /F forces termination. Source: Microsoft, "taskkill", Windows Server
+ * documentation, https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill
+ * (accessed 2026-10-31): "/T Terminates the specified process and any child
+ * processes which were started by it." and "/F Specifies that process(es) be
+ * forcefully terminated." Only the staged run's own child pid is ever
+ * passed — never a pid read from elsewhere. `platform` and `exec` are
+ * injectable so the tests can simulate win32 without a Windows host.
+ * Best-effort: never throws.
+ */
+function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
+  if (!child || typeof child.pid !== "number") return false;
+  try {
+    if (platform === "win32") {
+      // The vendor's own tree kill; a non-zero exit (already-gone pid) is a
+      // best-effort miss, not a throw.
+      try { exec("taskkill", ["/PID", String(child.pid), "/T", "/F"]); return true; } catch { return false; }
+    }
+    try { process.kill(-child.pid, "SIGTERM"); return true; } catch {}
+    try { child.kill("SIGTERM"); return true; } catch {}
+  } catch {}
+  return false;
 }
 
 function readJson(file) {
@@ -75,29 +157,177 @@ function installedVersion(home) {
 }
 
 /**
+ * v0.6.8 (#53, spec 2026-10-25 §11): one bridge copy per workspace. The
+ * runtime install root for a workspace and version:
+ * <workspace>/.agent-bridge/runtime/<version>/. The staging folder, previous
+ * copy, update lock and update state live alongside under
+ * <workspace>/.agent-bridge/runtime/ (staging/previous as sibling version-named
+ * folders, lock and state in the runtime root). Nothing but the editor
+ * extension is written under the home directory.
+ */
+function runtimeRoot(ws) {
+  return path.join(ws, ".agent-bridge", "runtime");
+}
+
+/** The runtime install path for one workspace and version. */
+function runtimeHome(ws, version) {
+  return path.join(runtimeRoot(ws), String(version));
+}
+
+/** The runtime's staging clone path (a sibling version-named folder, not "-staging": one dir per runtime root). */
+function runtimeStaging(ws) {
+  return path.join(runtimeRoot(ws), "staging");
+}
+
+/** The runtime's previous copy (kept for rollback inside the same runtime root). */
+function runtimePrevious(ws) {
+  return path.join(runtimeRoot(ws), "previous");
+}
+
+/** The runtime's cross-window update lock. */
+function runtimeLockFile(ws) {
+  return path.join(runtimeRoot(ws), "update.lock");
+}
+
+/** The updater's state file inside the workspace runtime. */
+function runtimeStateFile(ws) {
+  return path.join(runtimeRoot(ws), "update-state.json");
+}
+
+/**
  * Cross-window lock so only one VS Code window updates a machine at a time.
  * Returns a release function, or null if another live process holds it.
+ *
+ * v0.6.5 (item 11, #54 leftover): the lock file records pid, acquiredAt and the
+ * holder's phase. A lock whose holder pid is gone, or whose holder has been
+ * waiting longer than the defer limit (deferLimit × pollMs — a window stuck in
+ * wait-idle, as seen holding the lock for 3.5 h on 2026-10-26), is stale and is
+ * taken over by the next checker, with the takeover logged and recorded.
+ * Legacy plain-pid lock files are still honoured.
  */
-function acquireLock(lockFile) {
+function acquireLock(lockFile, { staleAfterMs, phase = "check", onTakeover } = {}) {
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const readHolder = () => {
+    try {
+      const raw = fs.readFileSync(lockFile, "utf8").trim();
+      if (!raw) return null;
+      try {
+        const rec = JSON.parse(raw);
+        if (rec && typeof rec.pid === "number") {
+          return { pid: rec.pid, acquiredAt: typeof rec.acquiredAt === "string" ? Date.parse(rec.acquiredAt) : NaN, phase: rec.phase || "unknown", raw: rec };
+        }
+      } catch { /* plain-pid legacy file */ }
+      const pid = Number(raw);
+      return Number.isFinite(pid) ? { pid, acquiredAt: NaN, phase: "unknown", raw: pid } : null;
+    } catch { return null; }
+  };
   try {
-    const held = Number(fs.readFileSync(lockFile, "utf8"));
-    if (held && held !== process.pid && alive(held)) return null;
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true }); // v0.6.8: the runtime root may not exist yet
+    const held = readHolder();
+    if (held && held.pid !== process.pid && alive(held.pid)) {
+      const waitedMs = Number.isFinite(held.acquiredAt) ? Date.now() - held.acquiredAt : NaN;
+      const stale = Number.isFinite(staleAfterMs) && Number.isFinite(waitedMs) && waitedMs > staleAfterMs;
+      if (!stale) return null;
+      onTakeover?.({ ...held, waitedMs });
+    }
   } catch {}
-  fs.writeFileSync(lockFile, String(process.pid));
-  return () => { try { if (Number(fs.readFileSync(lockFile, "utf8")) === process.pid) fs.unlinkSync(lockFile); } catch {} };
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), phase }));
+  return () => {
+    try {
+      const held = readHolder();
+      if (held && held.pid === process.pid) fs.unlinkSync(lockFile);
+    } catch {}
+  };
+}
+
+/**
+ * v0.6.8 (#53): the workspace whose runtime `home` belongs to, or null for a
+ * legacy (home-folder) install. `home` is under <ws>/.agent-bridge/runtime/...
+ * when it was installed there by setup, the updater or doctor --fix.
+ */
+function runtimeRootFor(home) {
+  const abs = path.resolve(home);
+  // .../<ws>/.agent-bridge/runtime/<version>
+  const marker = `${path.sep}.agent-bridge${path.sep}runtime${path.sep}`;
+  const i = abs.indexOf(marker);
+  if (i <= 0) return null;
+  return abs.slice(0, i);
 }
 
 /** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
-const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating"]);
+const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed", "doorbell-swap-failed"]);
 
 const STATUS_REASON = {
+  "skipped-locked": "another live process holds the update lock (a normal state, not a failure)",
   "staging-failed": "the staged build or its tests failed",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
   "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
-  "another-window-updating": "another window is updating",
+  "another-window-updating": "another window is updating (a normal state, not a failure)",
+  "swapped-not-installed": "the new release is swapped in, but the editor has not loaded its extension yet; the install is retried on every check",
+  "doorbell-swap-failed": "the new doorbell failed to start; the previous release's doorbell keeps serving",
 };
+
+/**
+ * v0.7.0 Task 14 (#31): the fingerprint of a release's SHIM — the sha256 of
+ * extension/extension.js plus its package.json `contributes` (manifest
+ * commands and settings). A release whose fingerprint is unchanged needs no
+ * window reload: the running shim simply loads the new doorbell.js. A changed
+ * fingerprint (the shim itself changed) is the only case that reloads.
+ * @param {string} extensionDir the release's extension/ folder (holds
+ *        extension.js and package.json)
+ */
+function shimFingerprint(extensionDir) {
+  const sha = (data) => crypto.createHash("sha256").update(data).digest("hex");
+  let shim = "missing";
+  try { shim = sha(fs.readFileSync(path.join(extensionDir, "extension.js"))); } catch {}
+  let contributes = "missing";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(extensionDir, "package.json"), "utf8"));
+    contributes = sha(JSON.stringify(pkg.contributes ?? null));
+  } catch {}
+  return `${shim}:${contributes}`;
+}
+
+/**
+ * v0.7.0 Part 2 (#54): the aside copies of one folder, oldest first (sorted by
+ * name — the ISO timestamp in the name sorts lexicographically).
+ */
+function asideFolders(parent, base) {
+  try {
+    return fs.readdirSync(parent)
+      .filter((f) => f.startsWith(`${base}-aside-`))
+      .sort()
+      .map((f) => path.join(parent, f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * v0.7.0 Part 2 (#54): is the staging folder already a COMPLETE, verified copy
+ * of `tag` — the tag at HEAD, a clean tree, and a state record that its staged
+ * build/tests passed there? Such a staging is reused (no clone, no delete);
+ * anything less is re-staged from scratch. `state` is the updater's last state
+ * record ({ stagedTag, stagedTestsPassed } written after a passing staged run).
+ */
+function stagedComplete(staging, tag, state) {
+  if (!fs.existsSync(path.join(staging, ".git"))) return false;
+  if (!state || state.stagedTag !== tag || state.stagedTestsPassed !== true) return false;
+  // Synchronous git on purpose: this is a pre-check inside apply(), and the
+  // async run() helper returns a Promise. execFileSync is the same vendor API
+  // with no shell (Node docs, node:child_process).
+  const q = (args) => execFileSync("git", ["-C", staging, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    if (q(["rev-parse", "HEAD"]) !== q(["rev-parse", tag])) return false;
+    // A clean tree: nothing staged, nothing modified, no untracked leftovers
+    // (the marker a test writes survives only through the swap, never a reuse).
+    if (q(["status", "--porcelain"]) !== "") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Default backoff after a failed or deferred check: 1, 2, 5, 15 minutes, then the normal interval. */
 const DEFAULT_BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
@@ -127,11 +357,30 @@ class Updater {
    */
   constructor(o) {
     Object.assign(this, o);
-    this.staging = `${o.home}-staging`;
-    this.previous = `${o.home}-previous`;
-    this.lockFile = path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
-    // The updater's own state (last result), next to the live clone — never in a workspace.
-    this.stateFile = o.stateFile ?? path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`);
+   // #54: the v0.6.2 liveness rule — busy seats by name, not just "stack non-empty".
+   this.busySeats = o.busySeats ?? (() => (this.isIdle() ? [] : ["(a doorbell task is open)"]));
+   // #44: what the editor reports as loaded, and the CLI fallback installer.
+   this.loadedVersion = o.loadedVersion ?? (() => installedVersion(this.home));
+   this.installVsixFallback = o.installVsixFallback ?? null;
+   this.repairCommand = o.repairCommand ?? null;
+   // #63: injectable run stand-in for tests.
+   this.runOverride = o.runOverride ?? null;
+   // Item 11: a lock older than the full idle-wait window (deferLimit × pollMs) is stale.
+   this.staleLockAfterMs = o.staleLockAfterMs ?? (o.deferLimit ?? 3600) * (o.pollMs ?? 1000);
+   // v0.6.8 (#53, spec §11): per-workspace runtime. When `home` sits under a
+   // workspace's .agent-bridge/runtime/ tree (setup, updater and doctor put it
+   // there), staging/previous/lock/state all move under the same runtime root
+   // and nothing lands beside the workspace folder. The legacy home layout
+   // (~/.agent-bridge with -staging/-previous siblings) still works: Part 2's
+   // migration moves it before any new update runs.
+   const wsRuntime = runtimeRootFor(o.home);
+   this.staging = wsRuntime ? runtimeStaging(wsRuntime) : `${o.home}-staging`;
+   this.previous = wsRuntime ? runtimePrevious(wsRuntime) : `${o.home}-previous`;
+   this.lockFile = wsRuntime ? runtimeLockFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
+   // The updater's own state (last result): inside the workspace runtime; for a
+   // legacy home install, next to the live clone as before.
+   this.stateFile = o.stateFile ?? (wsRuntime ? runtimeStateFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`));
+   this.ws = wsRuntime; // the workspace this runtime belongs to (tests and repair read it)
     this.busy = false;
     // Build/verify steps run in the staged clone; injectable for tests.
     this.build = o.build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]];
@@ -143,6 +392,22 @@ class Updater {
     this.deferLimit = o.deferLimit ?? 3600;
     this.reload = o.reload ?? o.promptReload;
     this.confirmReload = !!o.confirmReload;
+    // v0.7.0 Task 14 (#31): the doorbell hot-swap and the shim fingerprint.
+    // applyDoorbell(releaseExtensionDir) is provided by the shim (its
+    // _swapDoorbell); when absent (the CLI, tests of the old contract), the
+    // updater falls back to the v0.6.x VSIX+reload path for every release.
+    this.applyDoorbell = o.applyDoorbell ?? null;
+    this.hookSeatsBusy = o.hookSeatsBusy ?? (() => []);
+    // v0.7.0 Part 2 (#54): at most this many aside copies of one folder are
+    // kept (oldest swept first). From configuration: the asideLimit option, or
+    // the AGENT_BRIDGE_ASIDE_LIMIT env var; default 3.
+    this.asideLimit = o.asideLimit ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_ASIDE_LIMIT ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 3;
+    })();
+    // v0.7.0 Part 2 (#54): aside paths already logged as undeletable (once per
+    // folder, not once per check).
+    this.asideLogged = new Set();
     this.failCount = 0; // consecutive failed/deferred checks
     this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
     this.timer = null;
@@ -188,7 +453,11 @@ class Updater {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       // #57: a window that attached to no workspace says why in every state record.
       const attach = this.attachNote ? { attach: this.attachNote } : {};
-      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...entry, ...attach }, null, 2) + "\n");
+      // v0.7.0 Part 2 (#54): the staged-record fields ride along on every
+      // record written while a complete staged clone waits for its swap, so
+      // recordResult's deferred-busy write cannot drop the reuse evidence.
+      const staged = this._stagedRecord ? { ...this._stagedRecord } : {};
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...entry, ...attach }, null, 2) + "\n");
     } catch (e) {
       this.log(`update state write failed: ${e.message}`);
     }
@@ -200,13 +469,29 @@ class Updater {
     if (r.status === "updated") {
       this.failCount = 0;
       this.alerted.clear();
-      this.writeState({ result: "OK", status: r.status, version: r.to, reason: "" });
+      // #69: an update that archived a diverged install is a success with a
+      // warning attached: doctor reports the archive branch.
+      this.writeState({ result: "OK", status: r.status, version: r.to, reason: "", ...(this._archiveBranch ? { archiveBranch: this._archiveBranch } : {}) });
+      return;
+    }
+    if (r.status === "waiting-idle") {
+      // Transient, written by waitIdle itself while it polls; not a failure.
       return;
     }
     if (RETRY_STATUS.has(r.status)) {
       this.failCount++;
-      const version = r.latest ?? r.current ?? "unknown";
+      // #80: a real failure always names the tag it was updating to, never
+      // "unknown" — fall back to the installed version before giving up.
+      const version = r.latest ?? r.current ?? installedVersion(this.home) ?? "unknown";
       const reason = r.error ?? STATUS_REASON[r.status] ?? r.status;
+      // #80 (v0.6.4 live defect: "UPDATE FAILED unknown: another window is
+      // updating"): a check that finds the lock held by another live process is
+      // a SKIP, not a failure — logged, recorded as "skipped-locked" (doctor
+      // shows it as OK), and never broadcast.
+      if (r.status === "another-window-updating") {
+        this.writeState({ result: "OK", status: "skipped-locked", version, reason: STATUS_REASON["skipped-locked"] });
+        return;
+      }
       const kind = r.status === "deferred-busy" ? "deferred" : "failed";
       const key = `${kind}:${r.status}:${version}`;
       if (!this.alerted.has(key)) {
@@ -229,14 +514,67 @@ class Updater {
   async _check({ force = false } = {}) {
     if (this.busy) return { status: "busy" };
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
-    const release = acquireLock(this.lockFile);
-    if (!release) return { status: "another-window-updating" };
+    // Item 11: the lock records pid/acquiredAt/phase; a stale one is taken over.
+    const release = acquireLock(this.lockFile, {
+      staleAfterMs: this.staleLockAfterMs,
+      phase: "check",
+      onTakeover: (held) => {
+        const why = Number.isFinite(held.waitedMs)
+          ? `held ${Math.round(held.waitedMs / 1000)}s (past the ${Math.round(this.staleLockAfterMs / 1000)}s defer limit) by live pid ${held.pid} in phase ${held.phase}`
+          : `holder pid ${held.pid} is gone`;
+        this.log(`stale update lock taken over: ${this.lockFile} ${why}`);
+        try {
+          fs.appendFileSync(this.takeoverLogFile(), `${new Date().toISOString()} pid ${process.pid} took over from pid ${held.pid}: ${why}\n`);
+        } catch {}
+      },
+    });
+    if (!release) {
+      // #80: the lock is held by another live process. Log it, let recordResult
+      // write the skipped-locked state, and broadcast nothing.
+      this.log(`update lock ${this.lockFile} is held by another live process; this check is skipped`);
+      return { status: "another-window-updating" };
+    }
     this.busy = true;
     try {
+      // #44: a previous swap whose VSIX never installed is retried here, before
+      // anything else — the clone is already at the new version, so "up-to-date"
+      // would otherwise hide a half-applied update forever.
+      // Only when the editor loads an OLDER version than the install: a newer
+      // loaded version (e.g. a dev VSIX) is not a half-applied update.
+      const loaded = this.loadedVersion();
+      const installed = installedVersion(this.home);
+      let older = false;
+      try { older = compareVersions(loaded, installed) < 0; } catch { older = loaded !== installed; }
+      if (older) {
+        this.log(`extension loaded ${loaded} but the install is ${installed}; retrying the VSIX install`);
+        const r = await this.ensureVsixInstalled(`v${installed}`, installed);
+        if (r) return r;
+        // The install caught up: announce, broadcast and reload as after a swap.
+        this.announce(`v${installed}`, loaded);
+        try { this.broadcast?.(`UPDATE APPLIED v${installed}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        if (!this.confirmReload) {
+          this._waitingVersion = `v${installed}`;
+          if (!(await this.waitIdle())) {
+            this.log(`v${installed} installed, but a seat is still busy; window not reloaded yet (reloads on a later check)`);
+            return { status: "updated", from: loaded, to: installed, reload: "deferred-busy" };
+          }
+        }
+        await (this.confirmReload ? this.promptReload(`v${installed}`) : this.reload(`v${installed}`));
+        return { status: "updated", from: loaded, to: installed };
+      }
       // A half-built staging folder left from a deferred or failed run is removed
       // (or renamed aside when locked) before anything else; older renamed-aside
       // copies are swept here too, and never fail the check.
-      this.cleanDir(this.staging);
+      // v0.7.0 Part 2 (#54): a COMPLETE staged clone is kept for apply() to
+      // reuse — apply() knows the target tag and re-verifies it there, so a
+      // deferred run's finished staging is never deleted or re-cloned. Only
+      // the aside sweep runs here (bounded, oldest first).
+      const stagedState = readJson(this.stateFile);
+      if (!stagedComplete(this.staging, stagedState?.stagedTag, stagedState)) {
+        this.cleanDir(this.staging);
+      } else {
+        this.log(`keeping the complete staged ${stagedState.stagedTag} for reuse`);
+      }
       // Older installs may have a narrow fetch refspec (tags only), which leaves
       // refs/remotes/origin/main stale or missing. Repair it to the standard one and
       // fetch origin/main explicitly alongside the tags.
@@ -276,49 +614,171 @@ class Updater {
   cleanDir(dir) {
     const parent = path.dirname(dir);
     const base = path.basename(dir);
-    // Sweep older renamed-aside copies; never fail because of them.
-    try {
-      for (const f of fs.readdirSync(parent)) {
-        if (f.startsWith(`${base}-aside-`)) {
-          try { this.rm(path.join(parent, f), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* still locked; try next check */ }
+    // v0.7.0 Part 2 (#54): bound the asides. Sweep the OLDEST aside copies
+    // first until at most asideLimit remain; never fail because of them. A
+    // folder that still cannot be removed is logged (path and error code)
+    // ONCE per folder, not once per check.
+    const sweepOldest = (reason) => {
+      let asides = asideFolders(parent, base);
+      for (let i = 0; i < asides.length && asides.length > this.asideLimit; i++) {
+        const oldest = asides[i];
+        try {
+          this.rm(oldest, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+          asides = asideFolders(parent, base);
+          i = -1; // the list shrank: restart from the new oldest
+        } catch (e) {
+          if (!this.asideLogged.has(oldest)) {
+            this.asideLogged.add(oldest);
+            this.log(`could not sweep the aside folder ${oldest} (${e.code || e.message}); kept (${reason})`);
+          }
+          // This one is locked: skip it and keep sweeping the next-oldest,
+          // so one locked folder never blocks the whole bound.
         }
       }
-    } catch { /* parent unreadable: nothing to sweep */ }
+    };
+    sweepOldest("retried on a later check");
     if (!fs.existsSync(dir)) return;
     try {
       this.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
     } catch (e) {
+      // v0.7.0 Part 2 (#54): keep the bound - make room by sweeping the oldest
+      // before renaming this one aside.
+      sweepOldest("making room for a new aside");
       const aside = path.join(parent, `${base}-aside-${new Date().toISOString().replace(/[:.]/g, "-")}`);
       fs.renameSync(dir, aside);
+      sweepOldest("after the rename"); // keep the bound once the new aside lands
       this.log(`could not delete ${dir} (${e.code || e.message}); renamed aside to ${aside} (swept on a later check)`);
     }
   }
 
-  /** Wait until isIdle(), polling every pollMs; false after `limit` iterations. */
+  /**
+   * Wait until no seat is busy, polling every pollMs; false after `limit` iterations.
+   * #54 (v0.6.2 liveness rule): "busy" comes from busySeats() — a seat whose
+   * current task has shown no event since activation and is restored-idle by
+   * the host's history is NOT busy, even though its stack is non-empty. While
+   * waiting, the state file records `waiting-idle` with the busy seats' names
+   * (shown by doctor and the status command).
+   */
   waitIdle(limit = this.deferLimit) {
     return new Promise((resolve) => {
       const step = () => {
-        if (this.isIdle()) return resolve(true);
+        const busy = [...this.busySeats(), ...this.hookSeatsBusy()];
+        if (busy.length === 0) return resolve(true);
         if (limit-- <= 0) return resolve(false);
+        this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for busy seat(s): ${busy.join(", ")}` });
         this.sleep(this.pollMs).then(step);
       };
       step();
     });
   }
 
+  /** #44: install the VSIX by the command API, falling back to the editor CLI; retry until the loaded version matches. */
+  /** #44: install the VSIX by the command API, falling back to the editor CLI; retry until the loaded version matches. */
+  async ensureVsixInstalled(tag, version) {
+    const vsix = path.join(this.home, "extension", "agent-bridge.vsix");
+    const attempts = [];
+    try {
+      await this.installVsix(vsix);
+      attempts.push("command-api");
+    } catch (e) {
+      this.log(`VSIX install via the command API failed: ${e.message}`);
+      attempts.push(`command-api failed: ${e.message}`);
+      if (this.installVsixFallback) {
+        try {
+          await this.installVsixFallback(vsix);
+          attempts.push("editor-cli");
+        } catch (e2) {
+          attempts.push(`editor-cli failed: ${e2.message}`);
+        }
+      }
+    }
+    // Retry until the editor reports the new version loaded.
+    if (this.loadedVersion() === version) return null; // installed and loaded
+    const reason = `swapped to ${version} but the editor still loads ${this.loadedVersion()} (${attempts.join("; ")})`;
+    this.log(reason);
+    return { status: "swapped-not-installed", current: version, latest: tag, error: reason };
+  }
+
+  /** Item 11: where stale-lock takeovers are recorded, next to the state file. */
+  takeoverLogFile() {
+    return path.join(path.dirname(this.stateFile), `${path.basename(this.stateFile, ".json")}-takeovers.log`);
+  }
+
+  /** #69: where diverged-install corrections are audited, next to the state file. */
+  archiveLogFile() {
+    return path.join(path.dirname(this.stateFile), `${path.basename(this.stateFile, ".json")}-archive.log`);
+  }
+
+  /**
+   * #69: the live install's local main has diverged (local commits and/or
+   * uncommitted edits). Instead of refusing forever, archive the divergence to
+   * the branch `archive/live-<timestamp>` (committing any edits first so
+   * nothing is lost), then reset --hard to the release tag. The branch is
+   * never deleted. Returns the archive branch name, or null when nothing
+   * needed archiving.
+   */
+  async correctDivergedInstall(tag) {
+    const dirty = (await run("git", ["-C", this.home, "status", "--porcelain"])).trim();
+    const unpushed = (await run("git", ["-C", this.home, "rev-list", "origin/main..HEAD"])).trim();
+    if (!dirty && !unpushed) return null;
+    // Uncommitted edits must be committed on a branch to be archived: commit
+    // them first on the current state, then branch. Nothing is pushed; the
+    // branch stays local to the install.
+    if (dirty) {
+      await run("git", ["-C", this.home, "add", "-A"]);
+      await run("git", ["-C", this.home, "-c", "user.name=agent-bridge", "-c", "user.email=agent-bridge@local", "commit", "-qm", "archive: uncommitted edits from the live install"]);
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const branch = `archive/live-${stamp}`;
+    await run("git", ["-C", this.home, "branch", branch]);
+    // Reset the working tree to the release tag so the update can proceed.
+    await run("git", ["-C", this.home, "reset", "--hard", tag]);
+    const what = [unpushed ? `${unpushed.split("\n").filter(Boolean).length} local commit(s)` : null, dirty ? "uncommitted edits" : null].filter(Boolean).join(" and ");
+    const line = `${new Date().toISOString()} diverged install corrected before ${tag}: ${what} archived on branch ${branch} (never deleted)\n`;
+    this.log(`diverged live install: ${what} archived on ${branch}; reset to ${tag}`);
+    try {
+      fs.mkdirSync(path.dirname(this.archiveLogFile()), { recursive: true });
+      fs.appendFileSync(this.archiveLogFile(), line);
+    } catch (e) { this.log(`archive log write failed: ${e.message}`); }
+    return branch;
+  }
+
   async apply(tag, current) {
     const origin = (await run("git", ["-C", this.home, "remote", "get-url", "origin"])).trim();
-    // F2: the live clone is someone's working copy. Refuse to touch it when it has
-    // uncommitted changes, or local commits that origin/main does not have.
-    const dirty = (await run("git", ["-C", this.home, "status", "--porcelain"])).trim();
-    if (dirty) {
-      this.log(`refusing to update ${this.home}: uncommitted changes:\n${dirty}`);
-      return { status: "local-changes", current, latest: tag };
+    // v0.6.7: vrag data dirs (vrag/data, vrag/.chroma, vrag/.chromadb) are
+    // STATE, not divergence. Set them aside outside the clone so the diverged
+    // -install correction below never archives or resets them away, then
+    // restore them into the live clone for the keep-loop and the migration.
+    const vragSetAside = path.join(path.dirname(this.home), `${path.basename(this.home)}-vrag-keep`);
+    const vragDirs = [];
+    for (const d of ["data", ".chroma", ".chromadb"]) {
+      const src = path.join(this.home, "vrag", d);
+      if (fs.existsSync(src)) {
+        const keep = path.join(vragSetAside, d);
+        fs.mkdirSync(vragSetAside, { recursive: true });
+        fs.renameSync(src, keep);
+        vragDirs.push({ keep, src });
+      }
     }
-    const unpushed = (await run("git", ["-C", this.home, "rev-list", "origin/main..HEAD"])).trim();
-    if (unpushed) {
-      this.log(`refusing to update ${this.home}: local commits not on origin/main:\n${unpushed}`);
-      return { status: "local-changes", current, latest: tag };
+    const restoreVrag = () => {
+      for (const { keep, src } of vragDirs) {
+        try { fs.mkdirSync(path.dirname(src), { recursive: true }); fs.renameSync(keep, src); } catch (e) { this.log(`vrag data restore failed: ${e.message}`); }
+      }
+      try { if (fs.existsSync(vragSetAside) && fs.readdirSync(vragSetAside).length === 0) fs.rmdirSync(vragSetAside); } catch {}
+    };
+    // #69: a diverged live install (local commits or edits) is corrected, not
+    // refused: the divergence is archived to archive/live-<timestamp> (never
+    // deleted), the tree is reset to the release tag, and the correction is
+    // audited. doctor reports a WARN naming the archive branch.
+    let archiveBranch = null;
+    try {
+      archiveBranch = await this.correctDivergedInstall(tag);
+    } finally {
+      restoreVrag();
+    }
+    if (archiveBranch) {
+      this._archiveBranch = archiveBranch;
+      try { this.broadcast?.(`UPDATE CORRECTED ${tag}: the live install had local changes; archived on branch ${archiveBranch} (never deleted) and reset to ${tag}.`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
     }
     // F2: refuse a tag whose commit is not on origin/main (e.g. an orphan tag).
     try {
@@ -327,48 +787,172 @@ class Updater {
       this.log(`refusing to update to ${tag}: its commit is not on origin/main`);
       return { status: "tag-not-on-main", current, latest: tag };
     }
-    // F2: stage a full clone (no --depth) on branch main, not a shallow
-    // detached clone. _check() already cleaned the staging path (including
-    // renaming a locked folder aside), so clone straight into it.
-    this.log(`staging ${tag} (installed ${current})`);
-    await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
-    await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
-    await run("git", ["-C", this.staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
-    await run("git", ["-C", this.staging, "reset", "--hard", tag]);
-    await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    // v0.7.0 Part 2 (#54): REUSE. A staging folder that already holds the
+    // target tag — the tag at HEAD, a clean tree, and its staged build/tests
+    // recorded as passed in the state — is not deleted or re-cloned: the
+    // deferred run left it complete, so go straight to the swap.
+    const lastState = readJson(this.stateFile);
+    if (stagedComplete(this.staging, tag, lastState)) {
+      this.log(`reusing the staged ${tag} (complete and verified; no clone, no delete)`);
+    } else {
+      // F2: stage a full clone (no --depth) on branch main, not a shallow
+      // detached clone. _check() already cleaned the staging path (including
+      // renaming a locked folder aside), so clone straight into it.
+      this.log(`staging ${tag} (installed ${current})`);
+      await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
+      await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+      await run("git", ["-C", this.staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
+      await run("git", ["-C", this.staging, "reset", "--hard", tag]);
+      await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    }
     const staged = installedVersion(this.staging);
     if (`v${staged}` !== tag) {
       this.cleanDir(this.staging);
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
+    // #63: staged build/tests run with a clean env (no ELECTRON_RUN_AS_NODE or
+    // VSCODE_*, which make tests fail only under the extension host) and on the
+    // system node. A failing run's output is saved next to the state file and
+    // the failing test is named in the broadcast and the state record.
     try {
-      for (const [cmd, args] of this.build) await run(cmd, args, { cwd: this.staging });
+      for (const [cmd, args] of this.build) {
+        const realCmd = cmd === "node" ? systemNode() : cmd;
+        if (this.runOverride) await this.runOverride(realCmd, args, { cwd: this.staging, env: cleanEnv() });
+        else await run.call(this, realCmd, args, { cwd: this.staging, env: cleanEnv() });
+      }
     } catch (e) {
+      killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
       this.cleanDir(this.staging);
-      this.log(`${tag} failed build/tests in staging; staying on ${current}`);
-      return { status: "staging-failed", current, latest: tag, error: e.message };
+      const failing = failingTestName(e.message);
+      const outFile = path.join(path.dirname(this.stateFile), `staging-run-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, e.message ?? ""); } catch {}
+      this.log(`${tag} failed build/tests in staging; staying on ${current}${failing ? ` (failing test: ${failing})` : ""}; output saved to ${outFile}`);
+      const reason = failing ? `staged tests failed: ${failing} (full output: ${outFile})` : `staged build/tests failed (full output: ${outFile})`;
+      return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile };
     }
-    // Never swap mid-task: wait until every doorbell host is idle.
+    // v0.7.0 Part 2 (#54): the staged build/tests passed HERE. Recorded so a
+    // later check (this run deferred at the idle wait) can tell a complete,
+    // verified staging from a half-built one and reuse it.
+    this._stagedRecord = { stagedTag: tag, stagedTestsPassed: true };
+    this.writeState({ result: "INFO", status: "staged", version: tag, reason: `staged and verified ${tag}; waiting for the swap` });
+    // #69: carry every archive/live-* branch (this run's and any older one)
+    // into the staged clone so it survives the swap and stays reachable in the
+    // new live install. Never deleted by any later sweep or update.
+    {
+      let archiveBranches = [];
+      try {
+        archiveBranches = (await run("git", ["-C", this.home, "branch", "--list", "archive/live-*"]))
+          .split("\n").map((l) => l.trim().replace(/^\* /, "")).filter(Boolean);
+      } catch {}
+      for (const b of archiveBranches) {
+        try {
+          const bundle = path.join(this.staging, "..", `${path.basename(this.home)}-archive.bundle`);
+          await run("git", ["-C", this.home, "bundle", "create", bundle, b]);
+          await run("git", ["-C", this.staging, "fetch", "--quiet", bundle, `${b}:${b}`]);
+          try { fs.unlinkSync(bundle); } catch {}
+          this.log(`carried archive branch ${b} into the staged clone`);
+        } catch (e) { this.log(`carrying archive branch ${b} into staging failed: ${e.message}`); }
+      }
+    }
+    // Never swap mid-task: wait until no seat is busy under the v0.6.2 liveness rule.
+    this._waitingVersion = tag;
     if (!(await this.waitIdle())) {
-      this.log(`deferring ${tag}: a doorbell task is still open`);
+      this.log(`deferring ${tag}: a seat is still busy`);
+      // v0.7.0 Part 2 (#54): keep the staged-record fields on the deferred
+      // state too, so the next check can reuse the complete staged clone
+      // (no re-clone, no re-delete). recordResult writes its own record;
+      // this one lands after it and carries the reuse evidence.
+      this.writeState({ result: "WARN", status: "deferred-busy", version: tag, reason: "a seat is still busy; the complete staged clone is kept and reused on the next check" });
       return { status: "deferred-busy", current, latest: tag };
     }
-    // Keep local untracked state (e.g. vrag data) by carrying over gitignored data dirs.
+    // v0.6.7 (#69 follow-up, data-loss defect): keep local untracked state by
+    // carrying over gitignored data dirs — and record the install's vrag data
+    // so migrateVragData() can move it into each workspace after the swap.
     for (const keep of ["vrag/data", "vrag/.chroma"]) {
       const src = path.join(this.home, keep);
       if (fs.existsSync(src)) fs.cpSync(src, path.join(this.staging, keep), { recursive: true });
     }
-    this.cleanDir(this.previous);
-    fs.renameSync(this.home, this.previous);
-    fs.renameSync(this.staging, this.home);
-    this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
+    this._installVragDirs = ["vrag/data", "vrag/.chroma"].filter((d) => fs.existsSync(path.join(this.home, d)));
+    // v0.6.8 (#53): in a per-workspace runtime, each release lives in its own
+    // version folder. The old version's folder is left in place (that IS the
+    // previous copy, and the runtime's history); the staged clone becomes
+    // runtime/<new version>. A legacy home install keeps the rename swap.
+    if (this.ws) {
+      const newHome = runtimeHome(this.ws, staged);
+      this.cleanDir(newHome);
+      fs.renameSync(this.staging, newHome);
+      this.log(`installed ${tag} at ${newHome}; previous kept at ${this.home}`);
+      this.previous = this.home; // the old version folder, still in place
+      this.home = newHome;
+    } else {
+      this.cleanDir(this.previous);
+      fs.renameSync(this.home, this.previous);
+      fs.renameSync(this.staging, this.home);
+      this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
+    }
+    this._stagedRecord = null; // the staged clone became the install: no reuse record anymore
+    // #44: post-swap repair, then the v0.6.7 vrag → session-memory migration.
     for (const ws of this.workspaces?.() ?? []) {
       try {
-        await run(process.execPath, [path.join(this.home, "cli", "agent-bridge.mjs"), "init", ws], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
-        this.log(`re-initialised ${ws}`);
-      } catch (e) { this.log(`re-init of ${ws} failed: ${e.message}`); }
+        if (this.repairCommand) await this.repairCommand(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws]);
+        else await run(systemNode(), [path.join(this.home, "cli", "agent-bridge.mjs"), "session-start", "--workspace", ws], { env: cleanEnv() });
+        this.log(`repaired ${ws} (self-heal)`);
+      } catch (e) { this.log(`post-swap repair of ${ws} failed: ${e.message}`); }
+      try { this.migrateVragData(ws); } catch (e) { this.log(`vrag data migration for ${ws} failed: ${e.message}`); }
     }
-    await this.installVsix(path.join(this.home, "extension", "agent-bridge.vsix"));
+    // v0.7.0 Task 14 (#31): the post-swap path. The release is already
+    // installed in the runtime (above). When the SHIM did not change (its
+    // fingerprint: sha256 of extension/extension.js + package.json
+    // contributes), the running extension swaps its doorbell to the new
+    // release with NO window reload and NO VSIX install. Only a changed shim
+    // needs the editor to load a new extension: VSIX install + reload, then
+    // only when every doorbell is idle AND no hook-driven (Claude Code) seat
+    // is busy (waitIdle covers both).
+    const newExt = path.join(this.home, "extension");
+    const oldExt = path.join(this.previous, "extension");
+    const shimChanged = (() => {
+      try { return shimFingerprint(newExt) !== shimFingerprint(oldExt); } catch { return true; }
+    })();
+    const newHome = this.ws ? runtimeHome(this.ws, staged) : this.home;
+    if (!shimChanged && this.applyDoorbell) {
+      // Doorbell-only release (or any release whose shim is unchanged): the
+      // hot swap. In-flight requests and waits survive (Task 13 handover).
+      const r = await this.applyDoorbell(newExt);
+      if (r && r.ok === false) {
+        // Rollback happened inside the shim (the previous release's doorbell
+        // was restarted); report, broadcast UPDATE FAILED, record for doctor.
+        const reason = `the new doorbell failed (${r.reason || "unknown error"}); the previous release's doorbell keeps serving`;
+        this.log(`${tag}: ${reason}`);
+        // v0.7.0 Part 0 (lead review of 990b272): roll the RUNTIME back too.
+        // Before, the bad release stayed installed as the runtime's newest
+        // folder and the updater's current version, so a later window reload
+        // resolved it and died, and the next check said "up-to-date". The bad
+        // release folder is removed and the live home restored to the previous
+        // release, so the updater retries this tag later rather than treating
+        // the bad one as installed. The folder is kept aside (never deleted
+        // outright) for inspection as runtime/<version>-failed-<stamp>.
+        if (this.ws) {
+          try {
+            const failedDir = `${newHome}-failed-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+            try { fs.renameSync(newHome, failedDir); this.log(`the failed release ${staged} was moved aside to ${failedDir} (kept for inspection)`); }
+            catch (e3) { this.cleanDir(newHome); this.log(`the failed release folder ${newHome} could not be kept aside (${e3.message}); removed`); }
+            this.home = runtimeHome(this.ws, current);
+            this.previous = null;
+            this.log(`runtime rolled back to ${current}: the failed release is no longer current, and the tag will be retried`);
+          } catch (e3) { this.log(`runtime rollback failed: ${e3.message}`); }
+        }
+        try { this.broadcast?.(`UPDATE FAILED ${tag}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        this.writeState({ result: "WARN", status: "doorbell-swap-failed", version: tag, reason });
+        return { status: "doorbell-swap-failed", current, latest: tag, error: reason };
+      }
+      this.announce(tag, current);
+      try { this.broadcast?.(`UPDATE APPLIED ${tag} (doorbell hot-swap; no reload needed)`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+      this.writeState({ result: "OK", status: "updated", version: tag, reason: "" });
+      return { status: "updated", from: current, to: tag, reload: "doorbell-swap" };
+    }
+    // #44: install with the CLI fallback, retry until the loaded version matches.
+    const notInstalled = await this.ensureVsixInstalled(tag, staged);
+    if (notInstalled) return notInstalled;
     this.announce(tag, current);
     // #31 interim: broadcast, then reload without a prompt when idle; wait for an
     // open task to end first. The prompt stays behind confirmReload.
@@ -385,9 +969,78 @@ class Updater {
     return { status: "updated", from: current, to: tag };
   }
 
+  /** Total bytes of all files under dir (0 when absent). #69 follow-up. */
+  byteCountOf(dir) {
+    let n = 0;
+    const walk = (d) => {
+      let entries;
+      try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else { try { n += fs.statSync(p).size; } catch {} }
+      }
+    };
+    walk(dir);
+    return n;
+  }
+
+  /**
+   * v0.6.7 (data-loss defect found in review): vrag moved to
+   * registry/session-memory and reads <workspace>/.agent-bridge/session-memory/.
+   * Old data at <workspace>/.agent-bridge/vrag/{data,.chroma} and at the
+   * install root (vrag/{data,.chroma}, recorded in _installVragDirs) is moved
+   * there. The source is never deleted until the copy is verified (byte
+   * counts match); the move is audited in the archive log.
+   */
+  migrateVragData(ws) {
+    const sources = [];
+    // Workspace-level old layout.
+    for (const d of ["data", ".chroma"]) {
+      const src = path.join(ws, ".agent-bridge", "vrag", d);
+      if (fs.existsSync(src)) sources.push({ src, kind: d });
+    }
+    // Install-level old layout, carried through the swap.
+    for (const d of this._installVragDirs ?? []) {
+      const src = path.join(this.home, d);
+      if (fs.existsSync(src)) sources.push({ src, kind: path.basename(d) });
+    }
+    if (sources.length === 0) return;
+    const destRoot = path.join(ws, ".agent-bridge", "session-memory");
+    for (const { src, kind } of sources) {
+      const dest = path.join(destRoot, kind);
+      try {
+        const before = this.byteCountOf(src);
+        fs.cpSync(src, dest, { recursive: true });
+        const after = this.byteCountOf(dest);
+        // Verified copy: the destination holds at least the source's bytes.
+        // Never delete the source otherwise (data-loss defect).
+        if (after < before) {
+          this.log(`vrag ${kind} migration to ${dest} not verified (source ${before} bytes, destination ${after}); source kept`);
+          continue;
+        }
+        fs.rmSync(src, { recursive: true, force: true });
+        this.log(`vrag ${kind} moved to ${dest} (verified, ${before} bytes)`);
+        try {
+          fs.mkdirSync(path.dirname(this.archiveLogFile()), { recursive: true });
+          fs.appendFileSync(this.archiveLogFile(), `${new Date().toISOString()} vrag data migrated: ${src} -> ${dest} (${before} bytes, verified)\n`);
+        } catch {}
+      } catch (e) {
+        this.log(`vrag ${kind} migration failed: ${e.message}; source kept`);
+      }
+    }
+    // Remove the emptied old dir when both children are gone.
+    const oldDir = path.join(ws, ".agent-bridge", "vrag");
+    try { if (fs.existsSync(oldDir) && fs.readdirSync(oldDir).length === 0) fs.rmdirSync(oldDir); } catch {}
+    for (const d of this._installVragDirs ?? []) {
+      const p = path.join(this.home, d);
+      try { if (fs.existsSync(path.dirname(p)) && path.basename(path.dirname(p)) === "vrag" && fs.readdirSync(path.dirname(p)).length === 0) fs.rmdirSync(path.dirname(p)); } catch {}
+    }
+  }
+
   async rollback() {
     if (!fs.existsSync(this.previous)) return { status: "nothing-to-roll-back" };
-    const release = acquireLock(this.lockFile);
+    const release = acquireLock(this.lockFile, { staleAfterMs: this.staleLockAfterMs, phase: "rollback" });
     if (!release) return { status: "another-window-updating" };
     try {
       const from = installedVersion(this.home);
@@ -411,6 +1064,47 @@ module.exports = {
   latestReleaseTag,
   installedVersion,
   acquireLock,
+  cleanEnv,
+  systemNode,
+  failingTestName,
+  killTree,
+  asideFolders,
+  stagedComplete,
   RETRY_STATUS,
+  // v0.7.0 Task 14: the shim-change fingerprint and the doorbell hot-swap.
+  shimFingerprint,
   defaultHome: () => path.join(os.homedir(), ".agent-bridge"),
+  // v0.6.8 (#53): per-workspace runtime paths.
+  runtimeRoot,
+  runtimeHome,
+  runtimeStaging,
+  runtimePrevious,
+  runtimeLockFile,
+  runtimeStateFile,
+  runtimeRootFor,
+  /** Install the runtime into a workspace: clone the release tag, build, test. Used by setup, the updater and doctor --fix. */
+  installRuntime: async (ws, tag, { origin, run: runFn = run, build } = {}) => {
+    const home = runtimeHome(ws, tag.replace(/^v/, ""));
+    if (fs.existsSync(home)) return { home, status: "already-installed" };
+    fs.mkdirSync(runtimeRoot(ws), { recursive: true });
+    const staging = runtimeStaging(ws);
+    if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    await runFn("git", ["clone", "--quiet", "--branch", "main", origin, staging], { timeout: 300000 });
+    await runFn("git", ["-C", staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    await runFn("git", ["-C", staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
+    await runFn("git", ["-C", staging, "reset", "--hard", tag]);
+    await runFn("git", ["-C", staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    const staged = installedVersion(staging);
+    if (`v${staged}` !== tag) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
+    }
+    for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
+      const realCmd = cmd === "node" ? systemNode() : cmd;
+      await runFn(realCmd, args, { cwd: staging, env: cleanEnv() });
+    }
+    fs.mkdirSync(path.dirname(home), { recursive: true });
+    fs.renameSync(staging, home);
+    return { home, status: "installed" };
+  },
 };

@@ -166,27 +166,44 @@ waker per seat (pid lock); a message already announced does not wake it again. P
 
 Keep this in `.claude/settings.local.json` (personal, not committed).
 
-## Install (once per machine)
+## Install
+
+One bridge copy per workspace: the roles and the Bob briefcase are local to a workspace, not global, so
+each workspace installs and updates its own runtime at `<workspace>/.agent-bridge/runtime/<version>/`.
+
+**Once per machine** (the editor extension only):
 
 ```bash
-git clone https://github.com/martinsharkey/agent-bridge.git ~/.agent-bridge
-cd ~/.agent-bridge && npm run setup          # builds the server and packages the extension
-code-insiders --install-extension ~/.agent-bridge/extension/agent-bridge.vsix   # or `code`
+git clone https://github.com/martinsharkey/agent-bridge.git /tmp/agent-bridge   # any throwaway folder
+cd /tmp/agent-bridge && npm run setup
+code-insiders --install-extension /tmp/agent-bridge/extension/agent-bridge.vsix   # or `code`
+```
+
+**Per workspace**, run `init` in the project (it installs the newest release tag from the origin into the
+workspace's own runtime, then writes the configs):
+
+```bash
+node /tmp/agent-bridge/cli/agent-bridge.mjs init /path/to/your/project
 ```
 
 Requires Node.js 20+ and Zoo Code. VS Code activates a newly installed extension without a reload.
 
-**Windows:** the workspace config refers to the bridge as `${HOME}/.agent-bridge/...` (with `/`, so the
-same committed files work on macOS too). Windows does not set `HOME` itself, so set it once for your user
-(`setx HOME %USERPROFILE%`) and then fully quit and reopen VS Code; a window reload keeps the old environment.
+**Migrating from a shared install:** a workspace still using `~/.agent-bridge` (a v0.6.x shared clone)
+keeps running the release it had: the self-heal repair copies it into the workspace runtime
+(`<workspace>/.agent-bridge/runtime/<version>/`) on the next session start, without jumping versions. The
+home copy is left untouched until no workspace uses it. A brand-new workspace never installs from the home
+copy — only from a release tag.
+
+**Windows (releases before v0.6.8 only):** those releases' workspace configs referred to the bridge as
+`${HOME}/.agent-bridge/...` (with `/`, so the same committed files work on macOS too). Windows does not set
+`HOME` itself, so set it once for your user (`setx HOME %USERPROFILE%`) and then fully quit and reopen VS
+Code; a window reload keeps the old environment. From v0.6.8 the configs use the host's own workspace
+variable, so this workaround is no longer needed.
 
 ## Set up a workspace
 
-```bash
-node ~/.agent-bridge/cli/agent-bridge.mjs init /path/to/your/project
-```
-
-This writes (merging with anything already there):
+`agent-bridge init /path/to/your/project` (the per-workspace step above) writes, merging with anything
+already there:
 
 | File | Purpose |
 |---|---|
@@ -196,8 +213,9 @@ This writes (merging with anything already there):
 | `.roo/commands/listen.md` | Fallback `/listen` command for Zoo |
 | `.gitignore` | ignores the `.agent-bridge/` mailbox |
 
-Paths use `${HOME}` / `${env:HOME}` when the bridge is installed under your home folder, so the
-config works on any machine with the bridge at the same place.
+Paths use the host's own workspace variable (`${CLAUDE_PROJECT_DIR}` for Claude Code, `${workspaceFolder}`
+for the roo/bob/vscode formats) into the workspace's own runtime, so the config works on any machine with
+the repository checked out anywhere.
 
 Then restart Claude Code in that workspace and approve the `agent-bridge` project MCP server.
 
@@ -206,14 +224,14 @@ Then restart Claude Code in that workspace and approve the `agent-bridge` projec
 ### policy.json — what workers may do, and who they are
 
 A workspace may declare a policy file, `<workspace>/.agent-bridge/policy.json`. It is **JSON, not
-YAML**: the consensus allowed "policy.yaml or a section of AGENTS.md", but JSON was chosen because
-the extension ships without node_modules, so nothing has to be parsed that `JSON.parse` and a few
-hand-written checks cannot do.
+YAML**: the consensus allowed "policy.yaml or a section of AGENTS.md", but JSON was chosen and kept
+for policy — a single small file read on every send, checked with `JSON.parse`. (YAML is parsed by
+the `yaml` package where the integration bundles need it, v0.6.6; policy stays JSON.)
 
 ```json
 {
-  "workspace": "agenticsquadtemplate",
-  "owner": "Martin Sharkey",
+  "workspace": "example-workspace",
+  "owner": "<the owner's git identity>",
   "handles": { "claude": "bob-briefcase", "zoo": "bob-briefcase/zoo" },
   "workers": { "git": "commit-only", "shell": "plain-only" },
   "lead": "claude"
@@ -327,11 +345,128 @@ approval button (the extension tells the requester when that happens).
 - Zoo's extension API is undocumented; behaviour observed in Zoo Code 3.91 is recorded in
   `docs/zoo-api-observed.md`. A Zoo update could change it.
 
+## The journal and resume (v0.7.0)
+
+Every seat keeps a journal at `.agent-bridge/journal/<seat>.jsonl` — append-only, sha256-chained
+(the same chain helper as the audit trail), with entry kinds goal, step, evidence, decision,
+promise, blocked, done and abandoned. Secrets are redacted before anything is written, entry text
+is capped at 4,096 chars, and a torn last line from a crash is skipped by readers. The bridge, the
+host hooks and the doorbell all journal their events.
+
+- **What a seat notes:** the `note` MCP tool records an intent entry — what you decided, promised,
+  are about to do, or are blocked on. Notes survive reloads, restarts and handovers, and attach to
+  your most recent open goal when no task id is given.
+- **Resuming:** the `resume` MCP tool returns a summary of your journal (or one task's): open goals
+  with their next steps, the evidence so far, and what is blocked. Superseded evidence and resolved
+  blocked entries are pruned from the summary but stay in the journal. Another seat's journal can be
+  read only by the workspace lead or the human seat. After a reload that lost the host task,
+  auto-resume starts exactly one new task from the summary.
+- **Doctor:** the `journals` check verifies every seat's chain (FAIL on a break, WARN on a torn last
+  line or a lingering lock — locks self-break after 10 s) and FAILs on a recorded journal write
+  failure, naming the seat, the time and the error; the failed entries were never written and the
+  journal itself stays intact.
+
+## decide: approving a waiting request (v0.6.6)
+
+A worker stopped at an approval button does not have to wait for the owner: the request's issuer or
+the policy `lead` seat decides it through the bridge.
+
+```bash
+agent-bridge decide <requestId> approve|reject <hash> [reason]
+```
+
+The `zoo-approval` alert carries `approvalHash`, the sha256 of the exact pending prompt. The
+decision is applied only while the prompt with that hash is still the one waiting — a changed or
+gone prompt gives `NOT APPLIED` and nothing is pressed. Commands in policy.json
+`approvals.ownerOnly` are never pressed (`REFUSED: owner-only`). Every decision is audited and
+journaled, and the worker is told who decided and why. Doctor's `command-policy` check shows any
+seat still pending.
+
+## The front end: a hot-swappable MCP server (v0.7.0)
+
+The MCP server is split into a thin front end (`server/src/front.ts`) and a core manager
+(`server/src/core-manager.ts`). Host configs point at `front.js`; the front end starts the core from
+the workspace runtime (`<ws>/.agent-bridge/runtime/<version>/`) and forwards the MCP session to it.
+
+- **During a swap** the agent-side transport never closes: requests already sent finish on the core
+  that received them, new requests go to the newest core, and a changed tool list sends
+  `notifications/tools/list_changed`. A core that fails to start leaves the old core serving, the
+  failure is audited, and `UPDATE FAILED` reaches the lead.
+- **Doctor:** the `front` check compares the front's version with the installed runtime (a mismatch
+  WARNs — a front-end change needs an agent restart) and reports the last swap result from
+  `front-state.json`.
+
+## The shim and doorbell hot swap (v0.7.0)
+
+The extension is a thin shim plus a hot-swappable `doorbell.js`. An update swaps `doorbell.js` in
+place with no window reload; a reload happens only when the shim itself changes. A failed swap rolls
+back to the previous version — and it survives a window reload: a failed swap restores the previous
+release as the runtime's current version, and activation falls back to the next newest release, then
+to the shim's own folder. The failure is audited, reported to the lead, and doctor's `front` check
+shows it.
+
+## interrupt and queue control (v0.7.0)
+
+```bash
+agent-bridge interrupt <seat> [reason] [-- instruction]
+agent-bridge queue <seat>
+agent-bridge queue-drop <seat> <messageId> [reason]
+agent-bridge queue-reorder <seat> <messageId> [beforeId]
+```
+
+The lead can stop a worker now — including a delegated subtask — give it the one "next"
+instruction, and list, drop or reorder its queued requests (MCP tools `interrupt`, `queue`,
+`queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`),
+never self-granted, and every interrupt, drop and reorder is audited in the hash chain.
+
+## Owner notifications (v0.7.0)
+
+One editor notification in the owner's window for each owner-level event — update failed, deferred
+or waiting; a seat gone STALE; a task blocked or interrupted; an approval pending — each carrying
+the one action to take. Repeat ticks raise none.
+
+## The per-workspace runtime (v0.6.8)
+
+One bridge copy per workspace, installed from a release tag. `setup`, the updater and
+`doctor --fix` install and update the bridge into `<workspace>/.agent-bridge/runtime/<version>/`;
+the home, staging, previous, lock and state locations all live under the workspace runtime, and
+nothing is written under the home folder except the editor extension. A workspace still using a
+shared `~/.agent-bridge` is migrated by the self-heal repair (the home copy is left untouched until
+no workspace uses it); a vendored copy committed in the tree is reported by doctor and replaced by
+`doctor --fix`. `init` also reads `.workspace-profile.json` and installs the registry tools and
+opt-in bundles it lists, writing host configs with host variables only.
+
+### Not in this release
+
+The recall and meaning search of the hot-load plan (decision record, embeddings) are not built; they
+need the owner's approval for new dependencies.
+
 ## Test
 
 ```bash
-npm run setup && npm test
+npm run setup
+npm test
 ```
+
+`npm test` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
+with a per-test time limit (`--test-timeout`, default 120000 ms), so a hung test
+FAILS with its name instead of hanging the whole run. Override the limit with
+`AGENT_BRIDGE_TEST_TIMEOUT_MS` (milliseconds).
+
+### Keeping a test log without a redirect
+
+The runner writes its own log, so a gate command never needs `>` (which the host
+asks the owner to approve, stopping an agent's gate for a click):
+
+```bash
+npm --prefix <repo> test -- --log tmp/gate.txt          # relative paths resolve against the repo root
+npx -y -p node@20.12.2 npm --prefix <repo> test -- --log tmp/gate-node20.txt   # Node 20.12.2 gate
+```
+
+With `--log <path>` (or the `AGENT_BRIDGE_TEST_LOG` env var), the full output is
+written to that file — the folder is created when missing — while the summary
+lines (tests/pass/fail/skipped) and the running `node`'s version still print to
+stdout. The exit code is unchanged.
 
 ## Updates
 
