@@ -1036,8 +1036,10 @@ async function start(ctx) {
             const pr98 = mb.loadPolicy(ws);
             pol98WorkerGit = pr98.error ? undefined : (pr98.policy?.workers?.git ?? undefined);
           } catch { pol98WorkerGit = undefined; }
-          const namesMain = containsPath98(next.body, layout98.main);
-          const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && containsPath98(next.body, w));
+          // #98 on Windows: the mailbox matcher also resolves short names and separators.
+          const has98 = typeof mb.containsPath === "function" ? mb.containsPath : containsPath98;
+          const namesMain = has98(next.body, layout98.main);
+          const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
           if (namedWorktree) {
             pin98 = namedWorktree;
           } else if (namesMain && pol98WorkerGit !== "none") {

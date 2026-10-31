@@ -1012,7 +1012,8 @@ export function gitLayout(ws: string): GitLayout | null {
     );
     const worktrees: string[] = [];
     for (const line of out.split("\n")) {
-      if (line.startsWith("worktree ")) worktrees.push(line.slice("worktree ".length).trim());
+      // path.normalize: git prints forward slashes even on Windows (#98).
+      if (line.startsWith("worktree ")) worktrees.push(path.normalize(line.slice("worktree ".length).trim()));
     }
     if (worktrees.length === 0) return null;
     return { main: worktrees[0], worktrees };
@@ -1066,8 +1067,46 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   return false;
 }
 
-/** Does `text` contain `folder` as a path (a path separator or edge at each end)? */
-function containsPath(text: string, folder: string): boolean {
+/**
+ * One spelling for a path, for comparison only (#98 on Windows): the native
+ * realpath of its longest existing prefix (which expands 8.3 short names such
+ * as C:\Users\MARTIN~1 and /var -> /private/var), forward slashes, lower case,
+ * no trailing slash. Git reports worktrees long-named with forward slashes,
+ * while a request may name the same folder short-named with backslashes.
+ */
+function canonPath(p: string): string {
+  let head = p;
+  let tail = "";
+  for (;;) {
+    try {
+      head = fs.realpathSync.native(head);
+      break;
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) break;
+      tail = path.join(path.basename(head), tail);
+      head = parent;
+    }
+  }
+  let s = (tail ? path.join(head, tail) : head).split("\\").join("/").toLowerCase();
+  if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+  return s;
+}
+
+/** The absolute paths a text names, each in canonPath's spelling. */
+function namedPaths(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:[A-Za-z]:[\\/]|\/)[^\s"'`]+/g)) {
+    out.push(canonPath(m[0].replace(/[.,;:)\]]+$/, "")));
+  }
+  return out;
+}
+
+/**
+ * Does `text` contain `folder` as a path (a path separator or edge at each
+ * end)? Exported for the doorbell's #98 worktree pin, so both sides agree.
+ */
+export function containsPath(text: string, folder: string): boolean {
   let at = text.toLowerCase().indexOf(folder.toLowerCase());
   while (at !== -1) {
     const before = at === 0 ? "/" : text[at - 1];
@@ -1076,17 +1115,14 @@ function containsPath(text: string, folder: string): boolean {
     if ("\\/: \t\n\"'`".includes(before) || "\\/: \t\n\"'`".includes(after)) return true;
     at = text.toLowerCase().indexOf(folder.toLowerCase(), at + 1);
   }
-  return false;
+  // #98 on Windows: the same folder spelled differently (short name, separators).
+  const f = canonPath(folder);
+  return namedPaths(text).some((t) => t === f || t.startsWith(`${f}/`));
 }
 
-/** Path equality that tolerates a trailing separator and case on macOS/Windows. */
+/** Path equality across case, separators, trailing slashes and short names. */
 function samePath(a: string, b: string): boolean {
-  const norm = (p: string) => {
-    let s = p;
-    if (s.length > 1 && s.endsWith(path.sep)) s = s.slice(0, -1);
-    return s.toLowerCase();
-  };
-  return norm(a) === norm(b);
+  return canonPath(a) === canonPath(b);
 }
 
 // --- v0.6.6: the lead decides a worker's waiting approval -------------------

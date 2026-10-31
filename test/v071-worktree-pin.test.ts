@@ -45,7 +45,7 @@ async function until(cond: () => boolean, ms = 8000) {
 }
 
 /** A real git repo at `main`, with one worktree at `main/wt-a` on branch wt-a. */
-function gitRepo(): { main: string; worktree: string } {
+function gitRepo(): { main: string; worktree: string; nativeMain: string; nativeWorktree: string } {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wt98-"));
   const main = path.join(base, "repo");
   fs.mkdirSync(main, { recursive: true });
@@ -63,7 +63,16 @@ function gitRepo(): { main: string; worktree: string } {
   git(main, "worktree", "add", "-q", "-b", "wt-a", worktree);
   // macOS: os.tmpdir() is /var/folders but git reports /private/var/folders.
   // A lead's request names the real path, so the test does too.
-  return { main: fs.realpathSync(main), worktree: fs.realpathSync(worktree) };
+  // Windows: realpathSync keeps os.tmpdir()'s 8.3 short name (C:\Users\NAME~1),
+  // while git reports the long name with forward slashes. The requests use the
+  // short spelling, as a lead on Windows may (#98); the pin reports the native
+  // long spelling, which the assertions read from realpathSync.native.
+  return {
+    main: fs.realpathSync(main),
+    worktree: fs.realpathSync(worktree),
+    nativeMain: fs.realpathSync.native(main),
+    nativeWorktree: fs.realpathSync.native(worktree),
+  };
 }
 
 class FakeZoo extends EventEmitter {
@@ -142,14 +151,14 @@ describe("v0.7.1 #98: the doorbell pins and refuses the main checkout", () => {
   const LEAD_POLICY = { workspace: "w", lead: "claude", workers: { git: "commit-only" } };
 
   it("a request that names a worktree gets the pin: work there, never the main checkout", { timeout: 20000 }, async () => {
-    const { main, worktree } = gitRepo();
+    const { main, worktree, nativeMain, nativeWorktree } = gitRepo();
     const { ws, zoo, ext, mb } = await start(main, LEAD_POLICY);
     try {
       mb.sendMessage(ws, "claude", "zoo", `Work in ${worktree} on the fix.`);
       await until(() => zoo.tasks.length === 1);
-      assert.match(zoo.tasks[0], new RegExp(`WORKTREE PIN: work in ${escapeRe(worktree)}`), "the task text pins the worktree");
+      assert.match(zoo.tasks[0], new RegExp(`WORKTREE PIN: work in ${escapeRe(nativeWorktree)}`), "the task text pins the worktree");
       assert.match(zoo.tasks[0], /Never work in, or run git in, the main checkout/, "the pin names the main checkout as forbidden");
-      assert.match(zoo.tasks[0], new RegExp(escapeRe(main)), "the pin names the main checkout path");
+      assert.match(zoo.tasks[0], new RegExp(escapeRe(nativeMain)), "the pin names the main checkout path");
     } finally { ext.deactivate(); }
   });
 
