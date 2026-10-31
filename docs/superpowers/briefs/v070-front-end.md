@@ -20,6 +20,16 @@ Read them in full first, and the vendored MCP SDK docs the plan cites (`client.m
 - Write the tests first and see them fail.
 - If a task is blocked, report it as BLOCKED and go on.
 
+## Part 0 first: a failed doorbell swap must survive a reload (lead review of 990b272)
+- Today a failed hot swap rolls back only in memory. The bad release stays installed as the runtime's current version (`updater.js` `apply()`, the `doorbell-swap-failed` path), and the updater records it as current.
+- On the next window reload, `resolveReleaseDir` (`extension/extension.js:62`) picks the newest runtime folder, which is the bad one. `activate` (`extension/extension.js:155-159`) has no fallback, so the doorbell dies.
+- Fix both ends:
+  - a failed swap restores the previous release as the runtime's current version, so the updater retries later rather than treating the bad one as installed;
+  - `activate` falls back to the next newest release, then to the shim's own folder, when `start` throws, and reports it the way the swap path does.
+- Also stop a new doorbell that threw part-way through `start`, so none of its listeners are left behind before the rollback restarts the old one.
+- Tests first: a reload after a failed swap starts the previous release; a broken newest release at activation falls back.
+- One commit for this part.
+
 ## Must hold
 - The front end resolves the core from the workspace runtime (`<ws>/.agent-bridge/runtime/<version>/`), never the home folder.
 - The agent-side transport never closes during a swap. Requests already sent finish on the core that received them; new requests go to the newest core.
