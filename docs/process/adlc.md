@@ -28,6 +28,7 @@ Tests are written first and seen failing. The worker's own subagent reviews the 
 | **Major** (X.0.0), or anything that changes the update path or the shim | Breaking or risky | The full suite on both Node versions, **and** the Windows run, before the tag | Live acceptance on every machine |
 
 - Releases are cut from a clean worktree; that caught v0.7.0's fresh-clone setup defect. The client-term scan runs with the terms file.
+- **No silent skips** (owner, 2026-10-31: "You can't just skip silently unless it's a requirement for another os"). A missing prerequisite fails the gate, with a NOT RUN line naming what's missing. A test may be skipped only when it can't apply on that operating system, and the reason must name the OS. The client-term scan always runs with the terms file.
 - **The release commit is merged into `main` through a PR, then tagged.** Updaters install only tags whose commit is on `origin/main`. v0.7.0 was first tagged off `main`, and every updater refused it until the merge. The merge needs the owner's review or his direct instruction.
 - Behavioural tests use the fake hosts (Zoo, Bob, VS Code), which are our "high-fidelity simulations". Behaviour only a live editor shows is listed as NOT VERIFIED in the release notes.
 - **Loops back to build:** a failed gate goes back to the worker with the failing lines. It's never patched by hand in the release.
