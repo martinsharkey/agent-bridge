@@ -72,6 +72,11 @@ function notifyOwner(kind, text, action, command) {
 
 /** The one live start() in this module (one window, one doorbell generation). */
 let active = null;
+/** The journal copy, loaded once (ESM) for seatBusy (Task 14's idle wait). */
+let journalMod = null;
+const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)
+  .then((m) => { journalMod = m; })
+  .catch(() => { /* seatBusy falls back to "not busy" */ });
 
 /**
  * Start the doorbell for a workspace. Idempotent: stops a previous start()
@@ -1116,11 +1121,44 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   } else {
     home = process.env.AGENT_BRIDGE_HOME || defaultHome();
   }
+  // v0.7.0 Task 14: the seats whose only busy signal is a host hook (Claude
+  // Code: UserPromptSubmit/Stop markers in the journal, Task 3's seatBusy).
+  // A window reload must wait for them too — the v0.6.0 gap where a reload
+  // could interrupt a Claude turn. The seats come from the registry's
+  // hook-capable hosts, never a literal.
+  const hookSeatsBusy = () => {
+    try {
+      if (!ws || !journalMod?.seatBusy) return [];
+      const seats = hostsMod
+        .loadRegistry(__dirname)
+        .hosts.filter((h) => h.hooksPath && h.defaultSeat)
+        .map((h) => h.defaultSeat);
+      if (seats.length === 0) return [];
+      const busy = [];
+      for (const seat of seats) {
+        try { if (journalMod.seatBusy(ws, seat)) busy.push(seat); } catch {}
+      }
+      return busy;
+    } catch { return []; }
+  };
   const updater = new Updater({
     home,
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => (ws ? [ws] : []),
+    hookSeatsBusy,
+    // v0.7.0 Task 14: a release whose shim is unchanged swaps the doorbell in
+    // place (the shim's _swapDoorbell, with the Task 13 handover) instead of
+    // reinstalling the VSIX and reloading the window. The command is
+    // registered by the shim; if it is missing (an old shim), the swap
+    // reports failure and the updater keeps the old behaviour on retry.
+    applyDoorbell: async (extDir) => {
+      try {
+        return (await vscode.commands.executeCommand("agentBridge._swapDoorbell", extDir)) ?? { ok: false, reason: "the shim returned no result" };
+      } catch (e) {
+        return { ok: false, reason: `the shim swap command is unavailable: ${e && e.message ? e.message : e}` };
+      }
+    },
     ...(attachNote ? { attachNote } : {}),
     confirmReload: typeof vscode.workspace.getConfiguration === "function"
       ? vscode.workspace.getConfiguration("agentBridge").get("update.confirmReload", false)

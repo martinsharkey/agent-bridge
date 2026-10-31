@@ -27,6 +27,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
 
 // #63: the updater may run inside a VS Code extension host, where the process
@@ -216,7 +217,7 @@ function runtimeRootFor(home) {
 }
 
 /** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
-const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed"]);
+const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed", "doorbell-swap-failed"]);
 
 const STATUS_REASON = {
   "staging-failed": "the staged build or its tests failed",
@@ -225,7 +226,29 @@ const STATUS_REASON = {
   "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
   "another-window-updating": "another window is updating (a normal state, not a failure)",
   "swapped-not-installed": "the new release is swapped in, but the editor has not loaded its extension yet; the install is retried on every check",
+  "doorbell-swap-failed": "the new doorbell failed to start; the previous release's doorbell keeps serving",
 };
+
+/**
+ * v0.7.0 Task 14 (#31): the fingerprint of a release's SHIM — the sha256 of
+ * extension/extension.js plus its package.json `contributes` (manifest
+ * commands and settings). A release whose fingerprint is unchanged needs no
+ * window reload: the running shim simply loads the new doorbell.js. A changed
+ * fingerprint (the shim itself changed) is the only case that reloads.
+ * @param {string} extensionDir the release's extension/ folder (holds
+ *        extension.js and package.json)
+ */
+function shimFingerprint(extensionDir) {
+  const sha = (data) => crypto.createHash("sha256").update(data).digest("hex");
+  let shim = "missing";
+  try { shim = sha(fs.readFileSync(path.join(extensionDir, "extension.js"))); } catch {}
+  let contributes = "missing";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(extensionDir, "package.json"), "utf8"));
+    contributes = sha(JSON.stringify(pkg.contributes ?? null));
+  } catch {}
+  return `${shim}:${contributes}`;
+}
 
 /** Default backoff after a failed or deferred check: 1, 2, 5, 15 minutes, then the normal interval. */
 const DEFAULT_BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
@@ -290,6 +313,12 @@ class Updater {
     this.deferLimit = o.deferLimit ?? 3600;
     this.reload = o.reload ?? o.promptReload;
     this.confirmReload = !!o.confirmReload;
+    // v0.7.0 Task 14 (#31): the doorbell hot-swap and the shim fingerprint.
+    // applyDoorbell(releaseExtensionDir) is provided by the shim (its
+    // _swapDoorbell); when absent (the CLI, tests of the old contract), the
+    // updater falls back to the v0.6.x VSIX+reload path for every release.
+    this.applyDoorbell = o.applyDoorbell ?? null;
+    this.hookSeatsBusy = o.hookSeatsBusy ?? (() => []);
     this.failCount = 0; // consecutive failed/deferred checks
     this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
     this.timer = null;
@@ -503,7 +532,7 @@ class Updater {
   waitIdle(limit = this.deferLimit) {
     return new Promise((resolve) => {
       const step = () => {
-        const busy = this.busySeats();
+        const busy = [...this.busySeats(), ...this.hookSeatsBusy()];
         if (busy.length === 0) return resolve(true);
         if (limit-- <= 0) return resolve(false);
         this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for busy seat(s): ${busy.join(", ")}` });
@@ -720,6 +749,37 @@ class Updater {
       } catch (e) { this.log(`post-swap repair of ${ws} failed: ${e.message}`); }
       try { this.migrateVragData(ws); } catch (e) { this.log(`vrag data migration for ${ws} failed: ${e.message}`); }
     }
+    // v0.7.0 Task 14 (#31): the post-swap path. The release is already
+    // installed in the runtime (above). When the SHIM did not change (its
+    // fingerprint: sha256 of extension/extension.js + package.json
+    // contributes), the running extension swaps its doorbell to the new
+    // release with NO window reload and NO VSIX install. Only a changed shim
+    // needs the editor to load a new extension: VSIX install + reload, then
+    // only when every doorbell is idle AND no hook-driven (Claude Code) seat
+    // is busy (waitIdle covers both).
+    const newExt = path.join(this.home, "extension");
+    const oldExt = path.join(this.previous, "extension");
+    const shimChanged = (() => {
+      try { return shimFingerprint(newExt) !== shimFingerprint(oldExt); } catch { return true; }
+    })();
+    if (!shimChanged && this.applyDoorbell) {
+      // Doorbell-only release (or any release whose shim is unchanged): the
+      // hot swap. In-flight requests and waits survive (Task 13 handover).
+      const r = await this.applyDoorbell(newExt);
+      if (r && r.ok === false) {
+        // Rollback happened inside the shim (the previous release's doorbell
+        // was restarted); report, broadcast UPDATE FAILED, record for doctor.
+        const reason = `the new doorbell failed (${r.reason || "unknown error"}); the previous release's doorbell keeps serving`;
+        this.log(`${tag}: ${reason}`);
+        try { this.broadcast?.(`UPDATE FAILED ${tag}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        this.writeState({ result: "WARN", status: "doorbell-swap-failed", version: tag, reason });
+        return { status: "doorbell-swap-failed", current, latest: tag, error: reason };
+      }
+      this.announce(tag, current);
+      try { this.broadcast?.(`UPDATE APPLIED ${tag} (doorbell hot-swap; no reload needed)`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+      this.writeState({ result: "OK", status: "updated", version: tag, reason: "" });
+      return { status: "updated", from: current, to: tag, reload: "doorbell-swap" };
+    }
     // #44: install with the CLI fallback, retry until the loaded version matches.
     const notInstalled = await this.ensureVsixInstalled(tag, staged);
     if (notInstalled) return notInstalled;
@@ -838,6 +898,8 @@ module.exports = {
   systemNode,
   failingTestName,
   RETRY_STATUS,
+  // v0.7.0 Task 14: the shim-change fingerprint and the doorbell hot-swap.
+  shimFingerprint,
   defaultHome: () => path.join(os.homedir(), ".agent-bridge"),
   // v0.6.8 (#53): per-workspace runtime paths.
   runtimeRoot,

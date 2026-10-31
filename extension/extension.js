@@ -160,8 +160,11 @@ async function activate(context) {
   await doorbell.start({ vscode, ws, context, out });
 
   // The window dies with a reload: nothing else to do here. Task 14 wires the
-  // updater's swap to _swapDoorbell(); the reload then applies only to a shim
-  // change.
+  // updater's swap to the registered command; the reload then applies only to
+  // a shim change.
+  try {
+    context.subscriptions.push(vscode.commands.registerCommand("agentBridge._swapDoorbell", (dir) => _swapDoorbell(dir)));
+  } catch { /* command id unchanged */ }
   context.subscriptions.push({ dispose: () => { deactivate(); } });
 }
 
