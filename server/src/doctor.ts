@@ -329,14 +329,21 @@ export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
     const gone = BRIDGE_TOOLS.filter((t) => !allow.includes(t));
     if (gone.length > 0) {
       incomplete++;
-      problems.push(`${host.mcpConfig.path}: ${key} missing ${gone.join(", ")}`);
+      // #110: the front advertises every bridge tool (verified: front.js
+      // tools/list == BRIDGE_TOOLS), so a missing tool was removed by the
+      // HOST's own always-allow toggle (Zoo 3.93 McpHub.updateServerToolList,
+      // reached from the webview's toggleToolAlwaysAllow — Tier B record
+      // corpora/vendor/zoo-code/observed/mcp-alwaysallow-writer-3.93.md),
+      // which rewrites the config pretty-printed. Say so: it is not a bridge
+      // fault, and the doorbell's repair re-appends the tool when idle.
+      problems.push(`${host.mcpConfig.path}: ${key} missing ${gone.join(", ")} (the host removed it via an always-allow toggle in its interface, not a bridge fault; the extension restores it automatically)`);
     }
   }
   if (checked === 0) {
     return warn("alwaysAllow", "no host config with an alwaysAllow key in this workspace", `run agent-bridge init ${ws}, or ignore this if no such host is used here`);
   }
   if (incomplete > 0) {
-    return fail("alwaysAllow", `${incomplete} of ${checked} host config(s) incomplete: ${problems.join("; ")}`, `add the missing tools (the extension also restores them automatically): ${problems.join("; ")}`);
+    return fail("alwaysAllow", `${incomplete} of ${checked} host config(s) incomplete: ${problems.join("; ")}`, `re-allow the missing tools in the host's MCP view, or let the extension restore them: ${problems.join("; ")}`);
   }
   return ok("alwaysAllow", `alwaysAllow covers all ${BRIDGE_TOOLS.length} bridge tools in ${checked} host config(s)`);
 }
