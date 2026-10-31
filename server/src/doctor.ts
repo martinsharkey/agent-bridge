@@ -31,7 +31,7 @@ const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents } from "./mailbox.js";
 import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
-import { verifyJournal, journalFile } from "./journal.js";
+import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
@@ -709,8 +709,24 @@ export function checkJournals(ws: string): CheckResult {
   try {
     seats = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -".jsonl".length));
   } catch {
-    return ok("journals", "no journals yet; nothing to check");
+    // No journal dir yet — write failures can still exist only with a dir, so
+    // the same catch covers both; fall through to the failure record check.
   }
+  // v0.6.9 Part 1 (brief v069-stage1-gaps): a recorded journal write failure
+  // is a FAIL naming the seat, the time and the error (spec §8 says "shown by
+  // doctor"; the brief sharpens it to FAIL). The journal itself stays valid —
+  // the failed entry was simply never written.
+  const failures = readJournalWriteFailures(ws);
+  if (failures.length > 0) {
+    const shown = failures.slice(-5);
+    const more = failures.length - shown.length;
+    return fail(
+      "journals",
+      `${failures.length} journal write failure(s) recorded${more > 0 ? ` (showing the last ${shown.length})` : ""}: ${shown.map((f) => `${f.seat}'s journal append failed at ${f.ts} (${f.error})`).join("; ")}`,
+      `a journal append failed (disk, permissions or a broken chain); fix the cause, then delete ${path.join(dir, "write-failures.jsonl")} once acknowledged — the journal itself is intact and the failed entries were never written`
+    );
+  }
+  if (seats.length === 0) return ok("journals", "no journals yet; nothing to check");
   const warns: string[] = [];
   for (const seat of seats) {
     const v = verifyJournal(ws, seat);

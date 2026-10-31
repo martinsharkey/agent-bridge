@@ -44,6 +44,41 @@ export function journalFile(ws: string, seat: string): string {
   return path.join(bridgeRoot(ws), "journal", `${seat}.jsonl`);
 }
 
+/**
+ * v0.6.9 Part 1 (#31, brief v069-stage1-gaps): the journal write-failure
+ * record, `<workspace>/.agent-bridge/journal/write-failures.jsonl`. Spec §8:
+ * "Journal write fails | The action proceeds; the failure is audited and
+ * shown by doctor; never blocks the agent." One JSON line per failure:
+ * {ts, seat, error}. Plain appendFileSync (best effort; never throws).
+ */
+export function journalWriteFailuresFile(ws: string): string {
+  return path.join(journalDir(ws), "write-failures.jsonl");
+}
+
+/** Record a journal write failure (v0.6.9 Part 1). Best effort: never throws. */
+export function recordJournalWriteFailure(ws: string, seat: string, error: unknown): void {
+  try {
+    const message = error instanceof Error ? `${error.message}` : String(error);
+    fs.mkdirSync(journalDir(ws), { recursive: true });
+    fs.appendFileSync(journalWriteFailuresFile(ws), `${JSON.stringify({ ts: new Date().toISOString(), seat, error: message })}\n`);
+  } catch {
+    // Recording the failure must never break the caller (spec §8).
+  }
+}
+
+/** Read the recorded journal write failures (v0.6.9 Part 1); empty when none. */
+export function readJournalWriteFailures(ws: string): Array<{ ts: string; seat: string; error: string }> {
+  try {
+    return fs
+      .readFileSync(journalWriteFailuresFile(ws), "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .map((l) => JSON.parse(l) as { ts: string; seat: string; error: string });
+  } catch {
+    return [];
+  }
+}
+
 function journalDir(ws: string): string {
   return path.join(bridgeRoot(ws), "journal");
 }
@@ -133,8 +168,10 @@ export function appendJournal(ws: string, seat: string, input: AppendInput): Jou
       fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
       return entry;
     });
-  } catch {
-    // Journaling must not stop the bridge; doctor reports write failures.
+  } catch (e) {
+    // Journaling must not stop the bridge (spec §8); the failure is recorded
+    // for doctor (v0.6.9 Part 1) and the action proceeds.
+    recordJournalWriteFailure(ws, seat, e);
     return null;
   }
 }
