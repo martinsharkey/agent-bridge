@@ -62,13 +62,34 @@ export function parseTestSummary(text) {
 }
 
 /**
- * The lines re-printed to stdout when the run is logged: node:test's own
+ * The lines re-printed to stdout when the run is logged: the OUTER run's own
  * summary lines plus the node that ran them, so a Node 20.12.2 gate run can
  * prove which node executed it.
+ *
+ * v0.7.0 Part 0 (brief v070-update-notices-windows-kill): the child's output
+ * can contain OTHER summary blocks — a test runs a deliberately failing
+ * fixture suite through this same runner, and that fixture's own summary
+ * ("tests 1 / fail 1") lands in the captured output, so the lead's gate
+ * printed a false fail block above the real totals. Fix: print only the last
+ * complete block — the outer run's own summary, which node:test always prints
+ * last. A block is a run of consecutive summary-kind lines; "complete" means
+ * it carries a "tests" count. The exit code stays the authority for pass/fail.
  */
-function summaryLines(output) {
-  const lines = String(output).split(/\r?\n/).filter((l) => /^(?:# |ℹ )(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) \d+/.test(l));
-  return [...lines, `node ${process.version}`];
+export function summaryLines(output) {
+  const kind = /^(?:# |ℹ )(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) \d+(?:\.\d+)?$/;
+  const all = String(output).split(/\r?\n/);
+  const blocks = [];
+  let current = null;
+  for (const line of all) {
+    if (kind.test(line)) {
+      if (!current) { current = []; blocks.push(current); }
+      current.push(line);
+    } else {
+      current = null;
+    }
+  }
+  const own = blocks.filter((b) => b.some((l) => /^(?:# |ℹ )tests \d+$/.test(l))).at(-1) ?? [];
+  return [...own, `node ${process.version}`];
 }
 
 // Runs the given test files through tsx's test runner with a per-test timeout.

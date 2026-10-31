@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseTestSummary, resolveLogPath, runTestFiles } from "../scripts/run-tests.mjs";
+import { parseTestSummary, resolveLogPath, runTestFiles, summaryLines } from "../scripts/run-tests.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -47,6 +47,36 @@ test("parseTestSummary: pulls the counts from node:test summary lines (TAP and s
 
 test("parseTestSummary: missing lines give null counts, never a throw", () => {
   assert.deepEqual(parseTestSummary("nothing here"), { tests: null, pass: null, fail: null, skipped: null });
+});
+
+// Part 0 of brief v070-update-notices-windows-kill: with --log, the runner must
+// print only ITS OWN summary — the last complete block — never a nested fixture
+// suite's summary (a test that runs a deliberately failing fixture through the
+// real runner puts that fixture's "tests 1 / fail 1" into the same output, and
+// the lead's gate printed a false fail block above the real totals).
+test("summaryLines: a nested fixture's summary followed by the real one prints only the real one", () => {
+  const log = [
+    "not ok 1 fixture test",
+    "# tests 1",
+    "# pass 0",
+    "# fail 1",
+    "# skipped 0",
+    "ok 1 real test",
+    "# tests 447",
+    "# pass 446",
+    "# fail 0",
+    "# skipped 1",
+  ].join("\n");
+  const lines = summaryLines(log);
+  assert.deepEqual(
+    lines,
+    ["# tests 447", "# pass 446", "# fail 0", "# skipped 1", `node ${process.version}`],
+    "only the outer run's own summary block (the last complete one) is printed",
+  );
+});
+
+test("summaryLines: output with no summary lines still names the node version", () => {
+  assert.deepEqual(summaryLines("nothing here"), [`node ${process.version}`]);
 });
 
 test("the runner writes its own log and still prints the summary (real entry point)", () => {
