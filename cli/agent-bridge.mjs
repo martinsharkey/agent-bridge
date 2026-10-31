@@ -335,7 +335,7 @@ async function init(ws, opts = {}) {
  ${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
-  code --install-extension ${path.join(HOME_DIR, "extension/agent-bridge.vsix")}`);
+  code --install-extension ${path.join(ws, ".agent-bridge", "runtime", activeRuntimeVersion, "extension", "agent-bridge.vsix")}`);
 }
 
 // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace (no

@@ -77,6 +77,17 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
     assert.ok(!/^\.workspace-profile\.json$/m.test(gi), "the profile is not git-ignored");
   });
 
+  it("init's closing Next hint points at the workspace runtime's VSIX, not the home install", () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-hint-"));
+    const version = seedRuntime(ws);
+    const r = runCli(ws, ["--hosts", "zoo"]);
+    assert.strictEqual(r.code, 0, r.out);
+    // The hint must name <ws>/.agent-bridge/runtime/<version>/extension/agent-bridge.vsix
+    // (the README's once-per-machine install section), never the legacy home path.
+    assert.ok(r.out.includes(path.join(ws, ".agent-bridge", "runtime", version, "extension", "agent-bridge.vsix")), `hint names the runtime VSIX: ${r.out}`);
+    assert.ok(!/extension\/agent-bridge\.vsix/.test(r.out.replace(path.join(ws, ".agent-bridge", "runtime", version, "extension", "agent-bridge.vsix"), "")), `no non-runtime VSIX path in the hint: ${r.out}`);
+  });
+
   it("init writes the registry tool entries the profile lists (session-memory), data under the workspace", () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-reg-"));
     seedRuntime(ws);
