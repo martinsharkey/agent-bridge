@@ -76,8 +76,34 @@ const RUNTIME_VERSION = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "package.
 // runtime when one exists (v0.6.8 M1 migration keeps the installed release),
 // else this CLI's version. Set by ensureRuntime before configs regenerate.
 let activeRuntimeVersion = RUNTIME_VERSION;
+// v0.7.0 Task 12 (#31): the entry every MCP config points at is the FRONT
+// (server/build/front.js), not the core's index.js. The front owns the
+// agent's connection and swaps the core beneath it without dropping the
+// agent; a config pointing at index.js is migrated by the self-heal repair.
+// A runtime that does not ship front.js yet (a pre-0.7 release kept by the
+// v0.6.8 migration) keeps index.js — the writer never points at a file the
+// runtime does not have. The workspace whose runtime the entry targets is
+// set by the command handlers (init / doctor --fix / session-start) before
+// any config is written; without one, the CLI's own tree decides.
+let configTargetWs = null;
+const frontJsShipped = () =>
+  fs.existsSync(
+    path.join(
+      configTargetWs ?? HOME_DIR,
+      ".agent-bridge",
+      "runtime",
+      activeRuntimeVersion,
+      "server",
+      "build",
+      "front.js",
+    ),
+  );
 // The server path written for a host, using that host's own workspace variable.
-const serverFor = (homeVar, wsVar) => `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${activeRuntimeVersion}/server/build/index.js`;
+const serverFor = (homeVar, wsVar) =>
+  `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${activeRuntimeVersion}/server/build/${frontJsShipped() ? "front" : "index"}.js`;
+// The environment the front needs: its workspace (to watch the runtime and
+// record swap state). Passed as --front-workspace after the script.
+const FRONT_WS_FLAG = "--front-workspace";
 // The CLI path written into hooks, workspace-relative.
 const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
 
@@ -144,6 +170,11 @@ function configFor(host) {
   const entryVar = wsVar ?? "${CLAUDE_PROJECT_DIR:-.}";
   const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}", entryVar)] };
   if (wsVar) entry.args.push("--workspace", wsVar);
+  // v0.7.0: the front (not the core) reads this flag — it names the workspace
+  // whose runtime the front watches for a new release. The core's own
+  // --workspace flag is gone with index.js: the front resolves the core's
+  // workspace from the release folder itself, so the flag is not double-purposed.
+  entry.args.push(FRONT_WS_FLAG, entryVar);
   if (host.mcpConfig.format === "roo") entry.timeout = 3600;
   if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = tools;
   const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
@@ -168,6 +199,7 @@ function registryForSync(ws) {
 }
 
 async function init(ws, opts = {}) {
+  configTargetWs = ws; // the runtime the entry targets is this workspace's
   const hosts = opts.hosts; // resolved HostEntry[]
   for (const host of hosts) {
     const { file, mutate } = configFor(host);
@@ -411,6 +443,7 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
   };
   // v0.6.8 (M1): migrate before repairing — the regenerated configs point at
   // the workspace runtime, so it must exist first.
+  configTargetWs = wsDir;
   const runtimeHome = ensureRuntime(wsDir);
   // v0.6.8 Part 3: a vendored bridge copy in the workspace tree. The fix
   // repoints the configs (above); the folder itself is the workspace lead's

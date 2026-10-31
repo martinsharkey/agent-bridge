@@ -41,7 +41,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { InitializeRequestSchema, InitializedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod/v3";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { spawnCore, frontVersion, type CoreHandle } from "./core-manager.js";
+// The SDK-free helpers (newest release, state file) live in their own module
+// so doctor can import them without dragging the MCP SDK in.
+export { newestRuntimeRelease, cmpVersions, frontStateFile, writeFrontState, readFrontState, type FrontState } from "./front-state.js";
+import { newestRuntimeRelease, cmpVersions, writeFrontState } from "./front-state.js";
+import type { FrontState } from "./front-state.js";
 
 /** Default drain cap for the old core after a swap (plan: 300,000 ms, configurable). */
 export const DEFAULT_DRAIN_MS = 300_000;
@@ -67,6 +74,10 @@ export interface StartFrontOpts {
   env?: Record<string, string>;
   /** Called after a swap settles: "swapped" or "failed", with the reason. */
   onSwap?: (result: "swapped" | "failed", reason?: string) => void;
+  /** Task 12: the workspace whose runtime the poll watches (enables the poll). */
+  ws?: string;
+  /** Task 12: the poll interval in ms (default 60,000). */
+  pollMs?: number;
 }
 
 /** A running front end. */
@@ -203,6 +214,53 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
     return /connection closed/i.test(msg);
   };
 
+  // Task 12: record each swap outcome for doctor, and broadcast UPDATE FAILED
+  // through the workspace mailbox (the updater broadcasts UPDATE APPLIED; the
+  // front's own failures must reach the seats the same way — spec §6).
+  const versionOf = (dir: string | null | undefined): string | undefined =>
+    dir ? path.basename(dir) : undefined;
+  const recordSwap = async (result: "swapped" | "failed", version: string | undefined, reason?: string): Promise<void> => {
+    if (!opts.ws) return;
+    if (result === "swapped") {
+      writeFrontState(opts.ws, { at: new Date().toISOString(), result: "OK", version });
+    } else {
+      writeFrontState(opts.ws, { at: new Date().toISOString(), result: "WARN", version, reason });
+      try {
+        // Dynamic import: resolved through the same loader as this module
+        // (tsx maps ./mailbox.js to the TS source in dev; the built file in
+        // production), where a createRequire require() would not.
+        const { sendMessage } = await import("./mailbox.js");
+        sendMessage(opts.ws, "front", "*", `UPDATE FAILED ${version ?? "unknown"}: ${reason ?? "the new core failed to start"}; the previous core keeps serving`, { subject: "update" });
+      } catch { /* mailbox may not exist yet */ }
+    }
+  };
+
+  // Task 12: the poll. When opts.ws is set, watch the workspace runtime: a
+  // release NEWER than the one serving triggers exactly one swap (the release
+  // the current core runs is remembered, so a settled swap never re-fires).
+  let pollTimer: NodeJS.Timeout | null = null;
+  let swapping = false;
+  const poll = async (): Promise<void> => {
+    if (stopping || swapping) return;
+    const newest = newestRuntimeRelease(opts.ws!);
+    if (!newest) return;
+    const serving = current?.releaseDir;
+    if (!serving) return;
+    if (path.resolve(newest) === path.resolve(serving)) return;
+    if (cmpVersions(path.basename(newest), path.basename(serving)) <= 0) return;
+    swapping = true;
+    try {
+      const r = await swapCore();
+      await recordSwap(r, versionOf(opts.releaseDir()), r === "failed" ? "the new core failed to start" : undefined);
+    } finally {
+      swapping = false;
+    }
+  };
+  if (opts.ws) {
+    pollTimer = setInterval(() => { void poll(); }, opts.pollMs ?? 60_000);
+    if (typeof pollTimer === "object" && pollTimer && typeof pollTimer.unref === "function") pollTimer.unref();
+  }
+
   // In production, the agent-side transport is stdio and Node exits when it
   // closes. A core dying in service is NOT the front's death: report and
   // keep the agent connection; the next swap (Task 12's trigger) restores a
@@ -216,6 +274,7 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
     current: () => current,
     stop: async () => {
       stopping = true;
+      if (pollTimer) clearInterval(pollTimer);
       const c = current;
       current = null;
       try { await c?.stop(); } catch { /* already gone */ }
@@ -225,14 +284,22 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
 }
 
 // Entry point: `node front.js` runs the front over stdio, resolving the
-// release folder from the workspace runtime the way the configs point at it
-// (Task 12 wires the real resolver; the front itself never guesses).
+// release folder from the workspace runtime the way the configs point at it.
+// The config writers (cli/agent-bridge.mjs configFor) start the front as
+// `node <release>/server/build/front.js --front-workspace <ws>`, so the poll
+// is on from the first start; AGENT_BRIDGE_RELEASE_DIR names a release
+// directly for a workspace with no runtime yet.
 const invokedDirectly = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
 if (invokedDirectly) {
-  const releaseDir = process.env.AGENT_BRIDGE_RELEASE_DIR;
+  const flag = process.argv.indexOf("--front-workspace");
+  const ws = flag > -1 && process.argv[flag + 1] ? path.resolve(process.argv[flag + 1]) : process.env.AGENT_BRIDGE_WORKSPACE;
+  const releaseDir = process.env.AGENT_BRIDGE_RELEASE_DIR ?? (ws ? newestRuntimeRelease(ws) ?? undefined : undefined);
   if (!releaseDir) {
-    process.stderr.write("front: AGENT_BRIDGE_RELEASE_DIR must name the release folder to start the core from\n");
+    process.stderr.write("front: AGENT_BRIDGE_RELEASE_DIR (or --front-workspace) must name where to start the core from\n");
     process.exit(2);
   }
-  await startFront({ releaseDir: () => releaseDir });
+  await startFront({
+    releaseDir: () => (ws ? newestRuntimeRelease(ws) ?? releaseDir! : releaseDir!),
+    ...(ws ? { ws, coreArgs: ["--workspace", ws] } : {}),
+  });
 }

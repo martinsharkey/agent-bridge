@@ -29,6 +29,20 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents } from "./mailbox.js";
+// SDK-free (front-state, not front: doctor must load in a tree without
+// server/node_modules — a temp repo, a stripped install).
+import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
+export { frontStateFile };
+import { readFileSync } from "node:fs";
+
+/** The server's own version (server/package.json), the source frontVersion() reads. */
+function serverVersion(): string {
+  try {
+    return (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: string }).version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
@@ -243,7 +257,9 @@ export function checkMcpConfigs(
       problems.push(`${e.file}: command is "${e.command}", expected "node"`);
       continue;
     }
-    const script = e.args.find((a) => a.endsWith("index.js") || a.endsWith("agent-bridge.mjs"));
+    // v0.7.0: the entry points at front.js (Task 12); index.js is a
+    // pre-0.7 entry that the self-heal migrates.
+    const script = e.args.find((a) => a.endsWith("front.js") || a.endsWith("index.js") || a.endsWith("agent-bridge.mjs"));
     if (!script) {
       problems.push(`${e.file}: no server script in args [${e.args.join(", ")}]`);
       continue;
@@ -740,6 +756,43 @@ export function checkJournals(ws: string): CheckResult {
   return ok("journals", `${seats.length} journal(s) chain ok`);
 }
 
+// --- v0.7.0 Task 12: the front end's version and last swap -----------------
+
+/**
+ * The front end's health for this workspace (spec §6): the newest runtime
+ * version against the version `frontVersion` names (a mismatch WARNs — a
+ * front change needs an agent restart), plus the last swap result from
+ * front-state.json (a WARN names the failed release and the reason).
+ * `frontVersion` is the version of the front the doctor is running beside
+ * (from the repo's server/package.json, the same source frontVersion() reads).
+ */
+export function checkFront(ws: string, frontVersion: string): CheckResult {
+  const newest = newestRuntimeRelease(ws);
+  if (!newest) {
+    return ok("front", "no workspace runtime yet; the front starts the core from its configured release");
+  }
+  const installed = path.basename(newest);
+  const state = readFrontState(ws);
+  const swapNote = state
+    ? `last swap: ${state.result}${state.version ? ` to ${state.version}` : ""}${state.reason ? ` (${state.reason})` : ""}`
+    : "no swap recorded yet";
+  if (frontVersion !== installed) {
+    return warn(
+      "front",
+      `front ${frontVersion}, runtime ${installed}; ${swapNote}`,
+      `the front end (${frontVersion}) differs from the installed runtime (${installed}); a front-end change needs an agent restart — the configs point at front.js, so restarting the MCP session picks up the new front`,
+    );
+  }
+  if (state && state.result === "WARN") {
+    return warn(
+      "front",
+      `front ${frontVersion}; last swap FAILED${state.version ? ` to ${state.version}` : ""}${state.reason ? `: ${state.reason}` : ""}`,
+      `the failed core keeps the previous one serving; the updater retries the release. ${state.reason ?? ""}`.trim(),
+    );
+  }
+  return ok("front", `front ${frontVersion}, runtime ${installed}; ${swapNote}`);
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
@@ -755,6 +808,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
+    checkFront(ws, serverVersion()),
     checkJournals(ws),
     checkBundles(ws, path.join(input.repo, "extension")),
     checkVendoredCopy(ws, input.repo),
@@ -829,7 +883,7 @@ export function runDoctorFix(
         try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { return false; }
         const entry = cfg?.servers?.["agent-bridge"] ?? cfg?.mcpServers?.["agent-bridge"];
         if (!entry) return false;
-        const script = ((entry.args ?? []) as unknown[]).find((a) => typeof a === "string" && (String(a).endsWith("index.js") || String(a).endsWith("agent-bridge.mjs")));
+        const script = ((entry.args ?? []) as unknown[]).find((a) => typeof a === "string" && (String(a).endsWith("front.js") || String(a).endsWith("index.js") || String(a).endsWith("agent-bridge.mjs")));
         if (typeof script !== "string") return false;
         const expanded = expandConfigPathForHost(script, ws, reg.hosts.find((h) => h.mcpConfig.path === rel)!, process.env);
         const resolved = path.resolve(expanded);

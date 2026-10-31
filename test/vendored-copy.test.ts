@@ -80,11 +80,14 @@ describe("v0.6.8 Part 3: replacing a vendored bridge copy", () => {
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
     const runtime = path.join(ws, ".agent-bridge", "runtime", version);
     assert.ok(fs.existsSync(path.join(runtime, "server", "build", "index.js")), "runtime installed");
-    // The configs point at the runtime, not the vendored folder.
+    // The configs point at the runtime, not the vendored folder. v0.7.0 Task 12:
+    // the entry is front.js when the runtime ships one (this tree's build does),
+    // else index.js — the writer never names a file the runtime lacks.
+    const entry = fs.existsSync(path.join(runtime, "server", "build", "front.js")) ? "front" : "index";
     const claude = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf8")).mcpServers["agent-bridge"].args[0];
     const zoo = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8")).mcpServers["agent-bridge"].args[0];
-    assert.match(claude, new RegExp(`\\.agent-bridge/runtime/${version}/server/build/index\\.js$`));
-    assert.match(zoo, new RegExp(`^\\$\\{workspaceFolder\\}/\\.agent-bridge/runtime/${version}/server/build/index\\.js$`));
+    assert.match(claude, new RegExp(`\\.agent-bridge/runtime/${version}/server/build/${entry}\\.js$`));
+    assert.match(zoo, new RegExp(`^\\$\\{workspaceFolder\\}/\\.agent-bridge/runtime/${version}/server/build/${entry}\\.js$`));
     for (const p of [claude, zoo]) assert.ok(!p.includes("/agent-bridge/server"), `no vendored path left: ${p}`);
     // The vendored folder is left in place.
     assert.ok(fs.existsSync(path.join(vendored, "package.json")), "vendored folder left in place");
