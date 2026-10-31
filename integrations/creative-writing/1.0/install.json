@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "host": "creative-writing",
+  "kind": "workspace",
+  "files": [
+    { "from": "assets/workspace-notes.md", "to": ".agent-bridge/bundles/creative-writing.md" }
+  ]
+}

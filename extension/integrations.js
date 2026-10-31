@@ -349,7 +349,8 @@ function loosensRule(oldVal, newVal) {
 // injectable npm install so tests never hit the network.
 
 /**
- * Install the workspace profile's workspace_tools (registry/tools.json pins).
+ * Install the workspace profile's workspace_tools (registry/tools.json pins),
+ * plus every profile.bundles entry whose bundle is kind "workspace".
  * Returns { tools: [{id, version, path}], bundles: [hostId] }.
  * `opts.npmInstall(prefix, spec)` runs the actual install (default: npm
  * install --prefix <prefix> <spec>); `opts.bundlesRoot` is where the shipped
@@ -393,6 +394,21 @@ async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
         bundles.push(tool.bundle);
       }
     }
+  }
+  // #79 (spec §3.1): every profile.bundles entry whose bundle declares
+  // "kind": "workspace" installs too, through pickBundle (newest version) and
+  // installBundle. Host bundles keep their doorbell path; this is the route
+  // for bundles that ride on no tool and no host extension.
+  const listed = profileBundles(ws) ?? [];
+  for (const host of listed) {
+    if (bundles.includes(host)) continue;
+    const bundleDir = pickBundle(toolsRoot, host, null);
+    if (!bundleDir) continue;
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(path.join(bundleDir, "install.json"), "utf8")); } catch { continue; }
+    if (manifest.kind !== "workspace") continue;
+    installBundle({ ws, bundleDir, host });
+    bundles.push(host);
   }
   return { tools: installed, bundles };
 }
