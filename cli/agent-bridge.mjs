@@ -385,6 +385,12 @@ const ensureRuntime = (wsDir) => {
 // the owner passes --hooks (rules §9).
 const runFix = async (wsDir, { withHooks = false } = {}) => {
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
+  // The workspace's registry hosts (for the gitignore of bridge-owned configs).
+  let regHostsForFix = [];
+  try {
+    const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+    regHostsForFix = hostsMod.loadRegistry(HOME_DIR).hosts;
+  } catch { /* no registry readable: only the mailbox line is ensured */ }
   const broadcast = (what) => {
     try {
       mb.sendMessage(wsDir, "agent-bridge", "*", `BRIDGE HEALED ${what}`, { subject: "bridge-healed" });
@@ -411,12 +417,34 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     withHooks,
     entryFor: configFor,
     ensureGitignore: () => {
-      // The exact append init uses (the .gitignore write in init()).
+      // The exact write init uses: the mailbox plus every bridge-owned host
+      // config (v0.6.8: the configs are generated, so they are git-ignored;
+      // the project repo carries only .workspace-profile.json).
       const gi = path.join(wsDir, ".gitignore");
       const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
-      if (/^\/?\.agent-bridge\/?$/m.test(cur)) return false;
-      fs.appendFileSync(gi, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`);
+      let next = cur;
+      if (!/^\/?\.agent-bridge\/?$/m.test(next)) next += `${next.endsWith("\n") || next === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
+      for (const host of regHostsForFix) {
+        const rel = host.mcpConfig.path;
+        if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(next)) next += `${next.endsWith("\n") ? "" : "\n"}${rel}\n`;
+      }
+      if (next === cur) return false;
+      fs.writeFileSync(gi, next);
       return true;
+    },
+    // v0.6.8 Part 5 (M5): a config that was tracked while carrying a home or
+    // absolute path is removed from the git index without deleting the file;
+    // committing that removal is the workspace lead's, through its review
+    // gate. Returns the removed paths for the fix report.
+    untrackConfigs: (paths) => {
+      const removed = [];
+      for (const rel of paths) {
+        try {
+          execFileSync("git", ["-C", wsDir, "rm", "-q", "--cached", "--ignore-unmatch", "--", rel], { stdio: "ignore" });
+          removed.push(rel);
+        } catch { /* not a git repo or not tracked: nothing to remove */ }
+      }
+      return removed;
     },
     ensureHooks: (host) => {
       // The exact hook write init uses; only reachable with --hooks (owner).

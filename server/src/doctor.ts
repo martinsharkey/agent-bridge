@@ -787,6 +787,8 @@ export function runDoctorFix(
     entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
     /** The init .gitignore append, reused verbatim. */
     ensureGitignore: () => boolean;
+    /** v0.6.8 (M5): git rm --cached the given config paths; returns those removed. */
+    untrackConfigs?: (paths: string[]) => string[];
     /** Restores the SessionStart hook for a host (owner-only path, --hooks). */
     ensureHooks?: (host: HostEntry) => void;
     /** Broadcasts `BRIDGE HEALED <what>` to the workspace's seats. */
@@ -798,6 +800,26 @@ export function runDoctorFix(
   let error: string | undefined;
   const reg = workspaceRegistry(ws, opts.root);
   const recorded = recordedHosts(ws) ?? [];
+  // v0.6.8 (M5): which tracked host configs carry an out-of-workspace
+  // agent-bridge path — snapshotted BEFORE the repair regenerates them.
+  const outsideBefore = new Set(
+    recorded
+      .map((id) => reg.hosts.find((h) => h.id === id))
+      .filter((h): h is HostEntry => Boolean(h))
+      .map((h) => h.mcpConfig.path)
+      .filter((rel) => {
+        const abs = path.join(ws, ...rel.split("/"));
+        let cfg: any;
+        try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { return false; }
+        const entry = cfg?.servers?.["agent-bridge"] ?? cfg?.mcpServers?.["agent-bridge"];
+        if (!entry) return false;
+        const script = ((entry.args ?? []) as unknown[]).find((a) => typeof a === "string" && (String(a).endsWith("index.js") || String(a).endsWith("agent-bridge.mjs")));
+        if (typeof script !== "string") return false;
+        const expanded = expandConfigPathForHost(script, ws, reg.hosts.find((h) => h.mcpConfig.path === rel)!, process.env);
+        const resolved = path.resolve(expanded);
+        return resolved !== ws && !resolved.startsWith(ws + path.sep);
+      })
+  );
   if (recorded.length === 0) {
     warns.push("no hosts recorded in .agent-bridge/policy.json (initHosts): run agent-bridge init to configure this workspace; nothing to repair");
   }
@@ -824,6 +846,37 @@ export function runDoctorFix(
     if (changed) {
       repairs.push(`${file}: agent-bridge entry restored`);
       opts.broadcast?.(file);
+    }
+  }
+  // v0.6.8 (M5, layout spec §5): a host config tracked by git while its
+  // agent-bridge entry carried a home or absolute path is regenerated (above,
+  // through entryFor) and removed from the index without deleting the file.
+  // The removal is committed by the workspace's lead, through its own review
+  // gate — reported, never committed here.
+  if (opts.untrackConfigs) {
+    const tracked = recorded
+      .map((id) => reg.hosts.find((h) => h.id === id))
+      .filter((h): h is HostEntry => Boolean(h))
+      .map((h) => h.mcpConfig.path)
+      .filter((rel) => {
+        if (!outsideBefore.has(rel)) {
+          // The pre-fix read missed it (absent or unreadable before repair):
+          // the reason to untrack is gone either way — the repair already
+          // regenerated the file.
+          return false;
+        }
+        try {
+          execFileSync("git", ["-C", ws, "ls-files", "--error-unmatch", "--", rel], { stdio: "ignore" });
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    if (tracked.length > 0) {
+      const removed = opts.untrackConfigs(tracked);
+      if (removed.length > 0) {
+        repairs.push(`${removed.join(", ")}: regenerated and removed from the git index (not deleted); the workspace's lead commits the removal through its own review gate`);
+      }
     }
   }
   if (opts.ensureGitignore()) repairs.push(".gitignore: .agent-bridge/ line restored");
