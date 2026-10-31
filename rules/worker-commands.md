@@ -84,7 +84,7 @@ Compound commands (pipes, `&&`, `;`, `2>&1`) are never allow-listed. Workers spl
 
 ## 8. Each workspace
 - The effective allow list is this shared list plus the workspace's own additions in its `policy.json`, such as a document build or its own test scripts. A workspace that doesn't list a shared command has not forbidden it.
-- A workspace may forbid more than these rules, never less.
+- A workspace may forbid more than these rules, never less. No workspace allow entry may begin with a §2 entry; for example, `git push origin x` or `rm tmp/`. doctor FAILs a policy that has one, and the bundle `policyKeys` merge refuses it.
 - doctor reports any drift between the policy and the worker's live list.
 - An exception to these rules goes to the owner.
 
