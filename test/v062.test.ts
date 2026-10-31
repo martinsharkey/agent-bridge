@@ -16,6 +16,7 @@ import { execFileSync } from "node:child_process";
 import { loadRegistry, toolsList } from "../server/src/hosts.js";
 import { findInstalledVsix } from "../server/src/doctor.js";
 import { createRequire } from "node:module";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
@@ -29,6 +30,7 @@ describe("H (#42): init writes the shared tool list into every alwaysAllow host"
   for (const host of reg.hosts.filter((h) => h.mcpConfig.alwaysAllowKey)) {
     it(`init --hosts ${host.id}: alwaysAllow equals toolsList()`, () => {
       const ws = tmp("ab-42-");
+      seedRuntime(ws);
       execFileSync(process.execPath, [cli, "init", ws, "--hosts", host.id]);
       const cfg = JSON.parse(fs.readFileSync(path.join(ws, ...host.mcpConfig.path.split("/")), "utf8"));
       const entry = (cfg.servers ?? cfg.mcpServers)["agent-bridge"];

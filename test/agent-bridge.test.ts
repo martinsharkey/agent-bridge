@@ -484,9 +484,11 @@ describe("agent-bridge addressing and identity", () => {
 
 // --- init writes portable workspace config ---
 import { execFileSync } from "node:child_process";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 describe("agent-bridge init", () => {
   it("writes Claude Code + Zoo config, hook, listen command and gitignore without clobbering existing config", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
     execFileSync(process.execPath, [cli, "init", ws]);
@@ -506,6 +508,7 @@ describe("agent-bridge init", () => {
 
   it("v0.6.8 (#53): writes workspace-runtime paths with '/', so config works on macOS and Windows with no home or absolute path", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
     execFileSync(process.execPath, [cli, "init", ws]);

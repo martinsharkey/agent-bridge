@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,6 +56,7 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
 
   it("init with a profile listing backlog writes host configs with host variables only, git-ignores them, and keeps the profile tracked", () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-init-"));
+    seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: [{ id: "backlog.md" }] }));
     const r = runCli(ws, ["--hosts", "claude-code,zoo,ibm-bob"]);
     assert.strictEqual(r.code, 0, r.out);
@@ -77,6 +79,7 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
 
   it("init writes the registry tool entries the profile lists (session-memory), data under the workspace", () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-reg-"));
+    seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ registry: [{ id: "session-memory" }] }));
     const r = runCli(ws, ["--hosts", "zoo"]);
     assert.strictEqual(r.code, 0, r.out);

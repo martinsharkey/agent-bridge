@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 
 const require = createRequire(import.meta.url);
 const Module = require("node:module");
@@ -81,6 +82,7 @@ class FakeAgent extends EventEmitter {
 describe("A: init records the configured host ids (#32)", () => {
   it("init writes initHosts into policy.json, merging, never overwriting other keys", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "claude-code"]);
     const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"));
     assert.deepStrictEqual(pol.initHosts, ["claude-code"], "the configured host id is recorded");
@@ -103,6 +105,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
 
   it("restores a deleted .roo/mcp.json through init's own merge; unrelated servers byte-identical", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     const unrelated = JSON.stringify({ mcpServers: { other: { command: "x", args: ["keep", "me"] } } }, null, 2) + "\n";
     fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), unrelated);
@@ -115,6 +118,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
 
   it("restores the .agent-bridge/ line in .gitignore", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     fs.writeFileSync(path.join(ws, ".gitignore"), "node_modules\n");
     const r = runCli(ws, ["doctor", "--fix"]);
@@ -126,6 +130,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
 
   it("repairs alwaysAllow for the bridge tools", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     const cfg = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8"));
     cfg.mcpServers["agent-bridge"].alwaysAllow = ["whoami"];
@@ -175,6 +180,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
 
   it("run twice: .gitignore and every config byte-identical after the second run", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     fs.rmSync(path.join(ws, ".roo", "mcp.json"));
     runCli(ws, ["doctor", "--fix"]);
@@ -191,6 +197,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
 
   it("broadcasts BRIDGE HEALED to the workspace's seats", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     fs.rmSync(path.join(ws, ".roo", "mcp.json"));
     runCli(ws, ["doctor", "--fix"]);
@@ -221,6 +228,7 @@ describe("C: session-start runs doctor --fix and always exits 0", () => {
 
   it("heals the workspace and reports it on the summary line", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "zoo"]);
     fs.rmSync(path.join(ws, ".roo", "mcp.json"));
     const out = execFileSync(process.execPath, [cli, "--workspace", ws, "session-start"], { encoding: "utf8" });

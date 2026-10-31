@@ -20,6 +20,7 @@ import { sendMessage, readInbox, listAgents, auditFile } from "../server/src/mai
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
 const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-policy-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
+import { seedRuntime } from "./helpers/seed-runtime.js";
 const writePolicy = (ws: string, p: unknown) => {
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(policyFile(ws), JSON.stringify(p, null, 2));
@@ -165,6 +166,7 @@ describe("workspace policy file (F7a/F20)", () => {
 
   it("init --workspace-name/--handle writes policy.json and never overwrites other keys", () => {
     const ws = tmpWs();
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws]);
     execFileSync(
       process.execPath,

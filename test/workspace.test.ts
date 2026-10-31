@@ -11,6 +11,7 @@ import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:c
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 import { sendMessage, heartbeat, discoverWorkspace } from "../server/src/mailbox.js";
 import { chooseWorkspace, requireInitialised, writeInitMarker, initFile, isStray, shippedRegistry } from "../server/src/workspace.js";
 import { checkMailboxes } from "../server/src/doctor.js";
@@ -101,6 +102,7 @@ describe("#57 no mailbox without init", () => {
 
   it("`agent-bridge init` writes the init marker with the bridge version and hosts", () => {
     const ws = tmp("ab57-init-");
+    seedRuntime(ws);
     execFileSync(process.execPath, [CLI, "init", ws, "--hosts", "zoo"]);
     const marker = JSON.parse(fs.readFileSync(initFile(ws), "utf8"));
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;

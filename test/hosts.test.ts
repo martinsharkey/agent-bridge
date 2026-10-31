@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 import {
   loadRegistry,
   mergeHosts,
@@ -111,6 +112,7 @@ describe("host registry (part R)", () => {
 describe("init --hosts (part R)", () => {
   it("writes each selected host's config from the registry, including .bob and .vscode", () => {
     const ws = tmp("ab-init-hosts-");
+    seedRuntime(ws);
     execFileSync(process.execPath, [cli, "init", ws, "--hosts", "claude-code,zoo,ibm-bob,vscode"]);
     const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(ws, ...p), "utf8"));
     assert.ok(read(".mcp.json").mcpServers["agent-bridge"]);
@@ -121,6 +123,7 @@ describe("init --hosts (part R)", () => {
     assert.ok(vscode.args.some((a: string) => a.includes("${workspaceFolder}")));
     // legacy behaviour kept: claude-code + zoo with no --hosts
     const ws2 = tmp("ab-init-def-");
+    seedRuntime(ws2);
     execFileSync(process.execPath, [cli, "init", ws2]);
     assert.ok(fs.existsSync(path.join(ws2, ".mcp.json")));
     assert.ok(fs.existsSync(path.join(ws2, ".roo", "mcp.json")));
@@ -129,11 +132,14 @@ describe("init --hosts (part R)", () => {
 
   it("init output lists seats from the registry, not hard-coded names", () => {
     const ws = tmp("ab-init-out-");
+    seedRuntime(ws);
     const out = execFileSync(process.execPath, [cli, "init", ws, "--hosts", "claude-code,zoo"], { encoding: "utf8" });
     assert.match(out, /Claude Code -> agent-bridge \(agent "claude"\)/);
     assert.match(out, /Zoo Code -> agent-bridge \(agent "zoo"\)/);
     assert.match(out, /\.claude\/settings\.json\s+SessionStart hook \(Claude Code\)/);
-    const outBob = execFileSync(process.execPath, [cli, "init", tmp("ab-init-out2-"), "--hosts", "ibm-bob"], { encoding: "utf8" });
+    const wsBob = tmp("ab-init-out2-");
+    seedRuntime(wsBob);
+    const outBob = execFileSync(process.execPath, [cli, "init", wsBob, "--hosts", "ibm-bob"], { encoding: "utf8" });
     assert.match(outBob, /IBM Bob -> agent-bridge \(agent "bob"\)/, "output seats come from the registry");
     // v0.7.0 Task 3 (#31): Bob gained a hooksPath (.bob/settings.json), so
     // init arms its hooks too. A host genuinely without a hooksPath still

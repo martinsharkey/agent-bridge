@@ -201,6 +201,17 @@ function registryForSync(ws) {
 
 async function init(ws, opts = {}) {
   configTargetWs = ws; // the runtime the entry targets is this workspace's
+  // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace — no
+  // .agent-bridge/ at all — installs its runtime from the newest release tag
+  // on the origin BEFORE any config is written (the configs name the runtime
+  // version they point at). A workspace that already has any .agent-bridge/
+  // state (init marker, policy, runtime) is not fresh: it keeps today's
+  // M1/self-heal behaviour. Offline or no tag: fail with a clear message
+  // naming the missing release; never fall back silently to a home copy.
+  if (!fs.existsSync(path.join(ws, ".agent-bridge"))) {
+    const runtimeHome = await installRuntimeFromRelease(ws);
+    if (!runtimeHome) process.exit(1);
+  }
   const hosts = opts.hosts; // resolved HostEntry[]
   for (const host of hosts) {
     const { file, mutate } = configFor(host);
@@ -320,12 +331,56 @@ async function init(ws, opts = {}) {
     }
   });
   console.log(`agent-bridge initialised in ${ws}
-${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
-${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
-${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
+ ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
+ ${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
+ ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
   code --install-extension ${path.join(HOME_DIR, "extension/agent-bridge.vsix")}`);
 }
+
+// v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace (no
+// .agent-bridge/ at all) gets its runtime from the newest release tag on the
+// repo's origin, through the updater's own staging/verify/test path — never a
+// copy of a legacy home install, which is the defect this fixes (a machine
+// with an old ~/.agent-bridge used to seed brand-new workspaces with it).
+// Reuses extension/updater.js installRuntime: no second installer. The origin
+// is $AGENT_BRIDGE_ORIGIN (tests point it at a local bare repo), else the
+// running CLI's own git origin. Returns the runtime home, or null with a
+// clear message naming the missing release — a silent fallback to a home
+// copy is exactly what must not happen.
+const installRuntimeFromRelease = async (wsDir) => {
+  const updater = requireCjs(path.join(HOME_DIR, "extension", "updater.js"));
+  const origin = process.env.AGENT_BRIDGE_ORIGIN
+    || (() => {
+      try {
+        return execFileSync("git", ["-C", HOME_DIR, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        return null;
+      }
+    })();
+  if (!origin) {
+    console.error(`agent-bridge: no release origin for the workspace runtime (neither $AGENT_BRIDGE_ORIGIN nor this install's git origin); cannot install into ${wsDir}`);
+    return null;
+  }
+  let refs = "";
+  try {
+    refs = execFileSync("git", ["ls-remote", "--tags", "--refs", origin, "v*"], { encoding: "utf8", timeout: 120000, stdio: ["ignore", "pipe", "ignore"], env: updater.cleanEnv() });
+  } catch (e) {
+    console.error(`agent-bridge: cannot reach ${origin} to list release tags (${e instanceof Error ? e.message : String(e)}); cannot install the workspace runtime into ${wsDir}`);
+    return null;
+  }
+  const tags = refs.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.slice(l.lastIndexOf("/") + 1));
+  const latest = updater.latestReleaseTag(tags);
+  if (!latest) {
+    console.error(`agent-bridge: no release tag reachable from ${origin}; cannot install the workspace runtime into ${wsDir} (a fresh workspace installs from a release tag; it never falls back to a home copy)`);
+    return null;
+  }
+  const { home } = await updater.installRuntime(wsDir, latest, { origin });
+  // The configs this init writes must point at the release just installed,
+  // not at the CLI's own (possibly newer, unreleased) tree.
+  activeRuntimeVersion = latest.replace(/^v/, "");
+  return home;
+};
 
 if (cmd === "init") {
   // agent-bridge init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]...
