@@ -183,7 +183,9 @@ async function start(ctx) {
   // --- DEL-21: Backlog.md board auto-open (design section 7) ----------------
   try {
     const boardOpen = require("./board-auto-open.js");
-    const { spawn } = require("node:child_process");
+    const boardWatch = require("./board-watchdog.js");
+    const boardToolMod = require("./board-tool.js");
+    const { spawnBoardServer, runCliOutput } = require("./board-spawn.js");
     const http = require("node:http");
     const boardCfg = vscode.workspace.getConfiguration("agentBridge");
     const urlOf = () => {
@@ -204,38 +206,64 @@ async function start(ctx) {
       }
       return false;
     };
+    // v0.7.0 defect 5: the board tool's id and version come from the shipped
+    // registry/tools.json (the v0.6.8 registry), never a literal.
+    const boardToolEntry = boardToolMod.boardToolFromRegistry(path.join(__dirname, "registry", "tools.json"));
+    const isBoardUpHttp = (url) => new Promise((resolve) => {
+      try {
+        const req = http.get(url, { timeout: 1500 }, (res) => {
+          let body = "";
+          res.on("data", (c) => { body += c; if (body.length > 65536) res.destroy(); });
+          res.on("end", () => resolve(Boolean(body && /backlog/i.test(body))));
+          res.on("error", () => resolve(false));
+        });
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => { req.destroy(); resolve(false); });
+      } catch { resolve(false); }
+    });
+    const trusted = () => {
+      try { return typeof vscode.workspace.isTrusted === "boolean" ? vscode.workspace.isTrusted : true; } catch { return true; }
+    };
+    /** The pinned board CLI path through the profile entry, or null. */
+    const cliForBoard = () => {
+      const ctl = boardOpen.makeBoardAutoOpen({
+        ws, config: boardCfg, workspaceState: context.workspaceState,
+        probe: { isBoardUp: async () => false }, startServer: async () => ({ ok: false }),
+        hasSimpleBrowser: false, showInBrowser: async () => {}, openExternal: async () => {},
+        notify: () => {}, backlogTool: boardToolEntry, log: () => {},
+      });
+      return ctl.boardCli();
+    };
+    // v0.7.0 defect 4: the spawn resolves only after the child's own
+    // `spawn`/`error` event, so a missing binary is {ok:false} and logged,
+    // never silent. The host's own binary is the node that runs the pinned
+    // CLI (process.execPath with ELECTRON_RUN_AS_NODE=1): a `node` looked up
+    // on the extension host's PATH is never assumed.
+    const startServerHttp = async (cmd, args, cwd) => {
+      // `cmd` is "node" from the controller; translate to the host binary.
+      const useCmd = cmd === "node" ? process.execPath : cmd;
+      const useArgs = cmd === "node" ? args : [cmd, ...args];
+      const r = await spawnBoardServer(useCmd, useArgs, {
+        cwd: cwd ?? ws,
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+        log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
+      });
+      if (r.ok && r.child) {
+        A.disposers.push(() => { try { r.child.kill(); } catch {} });
+      }
+      return r.ok ? { ok: true, child: r.child } : { ok: false, error: r.error };
+    };
     const boardCtl = boardOpen.makeBoardAutoOpen({
       ws,
       config: boardCfg,
       workspaceState: context.workspaceState,
-      probe: {
-        isBoardUp: (url) => new Promise((resolve) => {
-          try {
-            const req = http.get(url, { timeout: 1500 }, (res) => {
-              let body = "";
-              res.on("data", (c) => { body += c; if (body.length > 65536) res.destroy(); });
-              res.on("end", () => resolve(Boolean(body && /backlog/i.test(body))));
-              res.on("error", () => resolve(false));
-            });
-            req.on("error", () => resolve(false));
-            req.on("timeout", () => { req.destroy(); resolve(false); });
-          } catch { resolve(false); }
-        }),
-      },
-      startServer: (cmd, args) => new Promise((resolve) => {
-        try {
-          const child = spawn(cmd, args, { cwd: ws, stdio: "ignore" });
-          A.disposers.push(() => { try { child.kill(); } catch {} });
-          resolve({ ok: true });
-        } catch (e) { resolve({ ok: false, error: String(e && e.message ? e.message : e) }); }
-      }),
+      probe: { isBoardUp: isBoardUpHttp },
+      startServer: (cmd, args) => startServerHttp(cmd, args),
       hasSimpleBrowser: (() => {
         try { return vscode.extensions.all.some((e) => String(e.id).toLowerCase() === "vscode.simple-browser"); } catch { return false; }
       })(),
-      backlogTool: { id: "backlog.md", version: "1.55.3" },
-      isWorkspaceTrusted: () => {
-        try { return typeof vscode.workspace.isTrusted === "boolean" ? vscode.workspace.isTrusted : true; } catch { return true; }
-      },
+      backlogTool: boardToolEntry,
+      isWorkspaceTrusted: trusted,
       showInBrowser: async (url) => { await vscode.commands.executeCommand("simpleBrowser.show", url, { preserveFocus: true }); },
       openExternal: async (url) => { await vscode.env.openExternal(vscode.Uri.parse(url)); },
       notify: (message, action) => {
@@ -246,9 +274,39 @@ async function start(ctx) {
         } catch {}
       },
       boardUrl: urlOf,
+      // v0.7.0: the port through the pinned CLI's own `config get defaultPort`
+      // (ADVANCED-CONFIG.md:10,33), run as the host binary; the YAML read in
+      // boardUrl/defaultPort stays as the fallback.
+      readPortThroughCli: async () => {
+        const cli = cliForBoard();
+        if (!cli) return null;
+        const r = await runCliOutput(process.execPath, [cli, "config", "get", "defaultPort"], {
+          cwd: ws, env: { ELECTRON_RUN_AS_NODE: "1" }, timeoutMs: 5000,
+        });
+        if (!r.ok) return null;
+        const port = Number(String(r.stdout).trim());
+        return Number.isInteger(port) && port > 0 ? port : null;
+      },
       log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     });
     A.subs.push(vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()));
+    // v0.7.0 defect 3: the watchdog re-checks every 15 s and restarts a dead
+    // server with a 5/15/30/60 s back-off; a board another window already
+    // serves (the port answers) is left alone. Its timers are stopped by
+    // stop() through the recorder below, so a hot swap leaves no orphan.
+    const boardDog = boardWatch.makeBoardWatchdog({
+      ws,
+      probe: { isBoardUp: isBoardUpHttp },
+      cliPath: cliForBoard,
+      startBoard: (cmd, args, opts) => startServerHttp(cmd, args, opts?.cwd),
+      killBoard: () => { /* only a child we started is killed, by its disposer */ },
+      onRecovered: () => { boardCtl.ensure({ firstInstall: false, mcpConfigured: readMcpConfigured(ws) }).catch(() => {}); },
+      isWorkspaceTrusted: trusted,
+      settings: { autoStart: boardCfg.get("agentBridge.board.autoStart", true) },
+      log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
+    });
+    A.disposers.push(() => boardDog.stop());
+    boardDog.start().catch(() => {});
     let firstInstall = false;
     try {
       const integMod = require("./integrations.js");
