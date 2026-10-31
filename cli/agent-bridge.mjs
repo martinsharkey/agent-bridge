@@ -4,7 +4,8 @@
 //
 //   agent-bridge init [workspace] [--hosts id,id] write host config into a workspace
 //     --workspace-name <name> --handle <seat>=<handle> ...   also write/update .agent-bridge/policy.json
-//   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout)
+//   agent-bridge ask <to> <text|file|-> [secs]   send and wait for the reply (exit 5 on timeout; alerts go to stderr)
+//   agent-bridge wait <messageId> [secs]         resume waiting for the reply to a request (exit 5 on timeout)
 //   agent-bridge send <to> <text|file|->
 //   agent-bridge cancel <messageId> [reason]     cancel a request (as AGENT_BRIDGE_NAME, or the human seat without it)
 //   agent-bridge inbox                            unread messages for me (marks them read)
@@ -504,10 +505,64 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
   return result;
 };
 
+// #49: the doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
+// (v0.6), where <seat> is any registry seat — the names come from the
+// registry, never literals, and the pattern must not stay on the stale
+// `bridge-question`/`bridge-approval` forms.
+const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map((h) => h.defaultSeat).filter(Boolean))].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})-(question|approval)$`);
+
+// #49: ask must not return on the first alert. While waiting for the reply
+// (the message whose replyTo is the request id), every other unread message —
+// an approval alert, a forwarded question, anything — is printed to stderr
+// and the wait continues until the reply or the timeout. The request id is in
+// the JSON output, so a timed-out ask can be resumed with `wait <id>`.
 if (cmd === "ask") {
-  const r = await mb.ask(ws, requireMe(), a1, body(a2), Number(a3 || 3600) * 1000);
-  out(r);
-  process.exit(r.reply ? 0 : 5);
+  const me = requireMe();
+  const timeoutMs = Number(a3 || 3600) * 1000;
+  const sent = mb.sendMessage(ws, me, a1, body(a2));
+  const deadline = Date.now() + timeoutMs;
+  // #49: alerts print to stderr, each once; the wait itself never acks
+  // anything (an acked reply would be lost to the filter below).
+  const isReply = (m) => m.replyTo === sent.id && (m.from === a1 || m.from === "agent-bridge");
+  const seen = new Set();
+  const r = await new Promise((resolve) => {
+    const check = () => {
+      const unread = mb.allMessages(ws).filter((m) => !m.cancelled && (m.to === me || m.to === "*") && m.from !== me);
+      const reply = unread.find(isReply);
+      if (reply) return resolve(reply);
+      for (const m of unread) {
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        console.error(`agent-bridge: alert while waiting for the reply to ${sent.id} (from ${m.from}${m.subject ? ` [${m.subject}]` : ""}, id ${m.id}): ${m.body.slice(0, 600)}`);
+      }
+      if (Date.now() >= deadline) resolve(null);
+      else setTimeout(check, 500);
+    };
+    check();
+  });
+  out({ sent, reply: r ?? null });
+  process.exit(r ? 0 : 5);
+} else if (cmd === "wait") {
+  // #49: resume waiting for the reply to a request an ask gave up on.
+  const me = requireMe();
+  const timeoutMs = Number(a2 || 3600) * 1000;
+  const original = mb.allMessages(ws).find((m) => m.id === a1);
+  if (!original) {
+    console.error(`agent-bridge: no message with id ${a1}`);
+    process.exit(64);
+  }
+  const deadline = Date.now() + timeoutMs;
+  const r = await new Promise((resolve) => {
+    const check = () => {
+      const reply = mb.readInbox(ws, me, { ack: true, filter: (m) => m.replyTo === a1 && (m.from === original.to || m.from === "agent-bridge") })[0];
+      if (reply) resolve(reply);
+      else if (Date.now() >= deadline) resolve(null);
+      else setTimeout(check, 500);
+    };
+    check();
+  });
+  out({ waitedFor: a1, reply: r ?? null });
+  process.exit(r ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
 // F4: cancel a request. With AGENT_BRIDGE_NAME set, the CLI cancels as that
 // seat (and the mailbox enforces issuer-only); with nothing set it acts as the
@@ -535,7 +590,10 @@ else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, r
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
-  const fresh = (m) => !m.replyTo || m.subject === "bridge-question" || m.subject === "bridge-approval";
+  // #49: an unsolicited message is one with no replyTo, or an alert the
+  // doorbell sends while a request of ours is in flight (<seat>-question /
+  // <seat>-approval, matched by the registry-derived pattern above).
+  const fresh = (m) => !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "");
   for (;;) {
     const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
     if (waiting.length > 0) {
@@ -724,6 +782,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }
