@@ -741,6 +741,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
     checkJournals(ws),
     checkBundles(ws, path.join(input.repo, "extension")),
+    checkVendoredCopy(ws, input.repo),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
@@ -892,6 +893,38 @@ export function checkBundles(ws: string, extensionRoot: string): CheckResult {
     );
   }
   return ok("bundles", optedIn.length ? `opted-in bundles intact: ${optedIn.join(", ")}` : "no bundles opted in");
+}
+
+// --- v0.6.8 Part 3: a vendored bridge copy committed in the workspace tree ---
+
+/**
+ * A vendored bridge copy: <ws>/agent-bridge/ (or <ws>/bridge/, <ws>/.agent-bridge-vendored/)
+ * holding a package.json named agent-bridge, while the workspace's own runtime
+ * lives at .agent-bridge/runtime/. WARN: it is the workspace lead's call to
+ * remove a committed folder, never the bridge's (its own review gate).
+ */
+export function checkVendoredCopy(ws: string, repo?: string): CheckResult {
+  const runtimeMarker = path.join(ws, ".agent-bridge", "runtime");
+  for (const dir of ["agent-bridge", "bridge", "agent-bridge-vendored"]) {
+    const pkg = path.join(ws, dir, "package.json");
+    let name: string | undefined;
+    try {
+      name = (JSON.parse(fs.readFileSync(pkg, "utf8")) as { name?: string }).name;
+    } catch {
+      continue;
+    }
+    if (name !== "agent-bridge") continue;
+    // Only a copy OUTSIDE the bridge's own runtime counts: .agent-bridge/runtime/
+    // legitimately holds the same package name.
+    const vendored = path.join(ws, dir);
+    if (runtimeMarker.startsWith(vendored + path.sep)) continue;
+    return warn(
+      "vendored-copy",
+      `${dir}/ is a vendored agent-bridge copy (version ${(JSON.parse(fs.readFileSync(pkg, "utf8")) as { version?: string }).version ?? "unknown"}) committed in this workspace's tree`,
+      `run agent-bridge doctor --fix to install the workspace runtime and repoint the configs; the vendored folder itself is the workspace lead's to remove, through its own review gate`,
+    );
+  }
+  return ok("vendored-copy", "no vendored bridge copy in this workspace");
 }
 
 /** The mergeJson from cli/agent-bridge.mjs, as a local: merge, never overwrite other keys. */

@@ -331,7 +331,19 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
   // v0.6.8 (M1): migrate before repairing — the regenerated configs point at
   // the workspace runtime, so it must exist first.
   const runtimeHome = ensureRuntime(wsDir);
-  return doctor.runDoctorFix(wsDir, {
+  // v0.6.8 Part 3: a vendored bridge copy in the workspace tree. The fix
+  // repoints the configs (above); the folder itself is the workspace lead's
+  // to remove through its own review gate — reported, never deleted.
+  let vendoredNote = null;
+  for (const dir of ["agent-bridge", "bridge", "agent-bridge-vendored"]) {
+    const pkg = path.join(wsDir, dir, "package.json");
+    try {
+      const p = JSON.parse(fs.readFileSync(pkg, "utf8"));
+      if (p?.name === "agent-bridge" && !pkg.startsWith(path.join(wsDir, ".agent-bridge"))) { vendoredNote = dir; break; }
+    } catch { /* not a vendored copy */ }
+  }
+  const result = await doctor.runDoctorFix(wsDir, {
+    ...(runtimeHome ? { runtimeHome } : {}),
     ...(runtimeHome ? { runtimeHome } : {}),
     root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
     withHooks,
@@ -359,6 +371,8 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     },
     broadcast,
   });
+  if (vendoredNote) result.warns.push(`${vendoredNote}/ is a vendored bridge copy: the configs now point at the workspace runtime; the vendored folder is left in place for the workspace's lead to remove through its own review gate`);
+  return result;
 };
 
 if (cmd === "ask") {
