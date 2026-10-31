@@ -13,8 +13,19 @@ The bridge updates itself without losing its place (owner, 2026-10-25: "It is su
 - **Bug sweep 2 (5291951, 1b58725, 4046ddc):** #48 — the approval fallback alert says the prompt was not captured, with the task id and the last message seen; #45 — a held request gets one queued notice to its requester, and `wake <seat>` reports the seat's inbox state and exits non-zero with no waker; #54 — the doorbell's own `isIdle` applies the v0.6.2 liveness rule.
 - **Interrupt and queue control (#59, 66d6d9b):** `agent-bridge interrupt <seat> [reason]`, `queue <seat>`, `queue-drop <seat> <messageId>`, `queue-reorder <seat> <messageId> [beforeId]` (MCP tools `interrupt`, `queue`, `queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`), never self-granted; every interrupt, drop and reorder is audited in the hash chain.
 - **Owner notified on interrupt (#55 interim, 66d6d9b):** one editor notification in the owner's window for each owner-level event (update failed/deferred/waiting, seat gone STALE, task blocked or interrupted, approval pending), each carrying the one action to take.
+- **Board auto-start and recovery (DEL-21, b96c2dc):** the board waits up to 30 s to answer, opens once per window session, is restarted by a 15 s watchdog with back-off (and a board served by another window is left alone), spawns through `process.execPath` with errors reported, and takes its tool pin from the registry.
+- **The test runner writes its own log (817cdbe, b85f582):** `npm test -- --log <file>` writes the full output and prints only the outer run's summary, so no `>` redirect is needed.
+- **The updater reuses a complete staged release and bounds the aside folders (#54, 88d942e):** doctor WARNs with the count; on Windows, the staged run's process tree is killed with `taskkill /T /F` (0e6f548).
+- **A lock-held update check is not a failure (#80, 747cd84):** it records `skipped-locked` and broadcasts nothing; a real failure always names the tag.
+- **A fresh workspace installs its runtime from the newest release tag, never a home copy (#81, aad637e, 589f9ae, a98da6f):** with no reachable tag, `init` fails clearly. The README describes the per-workspace install.
+- **writeAtomic retries a locked rename (#54, 3464881):** it retries on EPERM or EBUSY, then fails naming the file; stale tmp files are swept.
+- **Tests:** spawned TypeScript children reuse the runner's tsx loader, which fixes a clean clone on Windows (#63, 03ab5b4); a flaky shim-update test now polls instead of sleeping (#83, a42e2ad).
+- **The worker-command rulebook (#62):** `rules/worker-commands.md` revision 7, sha256 a5a7fa6a…, approved by the owner on 2026-10-31. It ships as a document; the code that applies it to each worker comes in 0.7.1.
+- **Includes 0.6.6, the lead's `decide` (7509e33),** which wasn't released on its own.
 
-Not in this release: the recall and meaning search of the hot-load plan (Tasks 7 to 10) are not built; they need the owner's approval for new dependencies.
+Not in this release:
+- #62 applying the rulebook, and #84 attaching the doorbell without a reload: built, under review, coming in 0.7.1.
+- Meaning search and recall (plan Tasks 7 to 10): the owner approved the embedding dependency on 2026-10-31; coming in 0.8.0.
 
 ## 0.6.9 (2026-10-30) — close the v0.7.0 stage 1 review gaps
 

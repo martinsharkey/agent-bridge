@@ -12,6 +12,9 @@ function run(cmd, args, cwd) {
   if (r.status !== 0) process.exit(r.status ?? 1);
 }
 
+// The root's own dependencies (yaml, copied into the extension below) come
+// first: a fresh clone has no root node_modules (found cutting v0.7.0).
+run("npm", ["install"], ".");
 run("npm", ["install"], "server");
 run("npm", ["run", "build"], "server");
 if (!win) chmodSync("server/build/index.js", 0o755); // executable bit; Windows has none
