@@ -143,7 +143,9 @@ function writeGuide(ws, { catalog, installed, home }) {
 function ensureLibrary(ws, { version, home } = {}) {
   const src = path.join(home ?? path.resolve(__dirname, ".."), "library");
   if (!fs.existsSync(path.join(src, "CATALOG.json"))) return false;
-  const v = version ?? fs.readdirSync(path.join(ws, ".agent-bridge", "runtime")).sort().at(-1);
+  let dirs = [];
+  try { dirs = fs.readdirSync(path.join(ws, ".agent-bridge", "runtime")); } catch { return false; }
+  const v = version ?? dirs.sort().at(-1);
   if (!v) return false;
   const dest = path.join(ws, ".agent-bridge", "runtime", v, "library");
   let changed = false;
