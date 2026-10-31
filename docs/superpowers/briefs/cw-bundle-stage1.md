@@ -26,9 +26,9 @@ Work through the parts in order. If a part is blocked, report it as BLOCKED with
 - Check that `doctor` lists the bundle's items. Add the test if it doesn't.
 
 ## Part 2: `policyKeys` (spec §3.2; tests 2 to 8)
-- Add a `policyKeys` section to `installBundle`, the JSON twin of `configKeys`. Its template is `policy.template.json`, and its owned keys are `workers.git`, `workers.shell`, `workers.commands` and `approvals.ownerOnly`.
+- Add a `policyKeys` section to `installBundle`, the JSON twin of `configKeys`. Its template is `policy.template.json`, and its owned keys are `workers.git`, `workers.shell`, `workers.commands.allow`, `workers.commands.deny` and `approvals.ownerOnly`.
 - **The target is `.agent-bridge/policy.json`.** Never write any key outside the owned list.
-- **The direction rules are in spec §3.2.** A change that loosens a key is `held-for-owner`. It calls the injected `notify` once (the doorbell passes `notifyOwner`) and sends one bridge message to the policy lead through the existing mailbox API. Do not create a new channel.
+- **The direction rules are in spec §3.2.** A change that loosens a key is `held-for-owner`. It calls the injected `notify` once (from the owner-run `init`, a stderr line; see spec §3.2) and sends one bridge message to the policy lead through the existing mailbox API, once per held value. With no validator injected, write nothing (fail closed), and `doctor` never writes `policy.json`. Do not create a new channel.
 - Validate the merged result with the existing `validatePolicy` before writing. If it is invalid, write nothing and report `skipped` with the error.
 - Ship `integrations/creative-writing/1.0/policy.template.json` with exactly the approved table in spec §3.3.
 
