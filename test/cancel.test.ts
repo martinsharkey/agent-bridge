@@ -42,6 +42,38 @@ describe("cancel (F4): mailbox", () => {
     assert.strictEqual(readInbox(ws, "claude").length, 0);
   });
 
+  // #41: the CANCELLED reply is bridge-generated, so it is signed by the
+  // bridge's own seat with generatedBy recorded — never as the recipient.
+  it("the CANCELLED reply is signed by the bridge seat, not the recipient seat (#41)", async () => {
+    const { BRIDGE_SEAT } = await import("../server/src/mailbox.js");
+    const ws = tmpWs();
+    heartbeat(ws, "zoo");
+    const req = sendMessage(ws, "claude", "zoo", "do work");
+    const result = cancelRequest(ws, "claude", req.id, "done for");
+    assert.strictEqual(result.cancelled, true);
+    assert.strictEqual(result.reply!.from, BRIDGE_SEAT, `from must be the bridge seat (${BRIDGE_SEAT}), not the recipient`);
+    assert.strictEqual(result.reply!.generatedBy, BRIDGE_SEAT, "generatedBy records who wrote it");
+    assert.notStrictEqual(result.reply!.from, "zoo", "never signed as the recipient seat");
+    assert.strictEqual(result.reply!.to, "claude");
+    assert.strictEqual(result.reply!.replyTo, req.id);
+  });
+
+  // #41 + #25: a waiting ask() still resolves with the bridge-signed
+  // CANCELLED reply — the from-filter accepts the bridge seat.
+  it("a waiting ask resolves with the bridge-signed CANCELLED reply (#41)", async () => {
+    const { ask } = await import("../server/src/mailbox.js");
+    const ws = tmpWs();
+    heartbeat(ws, "zoo");
+    const waiting = ask(ws, "claude", "zoo", "long job", 5000);
+    await new Promise((r) => setTimeout(r, 100)); // let the request publish
+    const req = readInbox(ws, "zoo", { ack: true })[0] ?? (await import("../server/src/mailbox.js")).allMessages(ws).find((m) => m.from === "claude" && !m.replyTo)!;
+    cancelRequest(ws, "claude", req.id, "enough");
+    const r = await waiting;
+    assert.ok(r.reply, "the wait resolved with the CANCELLED reply");
+    assert.match(r.reply!.body, /CANCELLED: enough/);
+    assert.strictEqual(r.reply!.from, "agent-bridge");
+  });
+
   it("refuses a cancel from a seat that is neither the issuer nor the human, and audits it", () => {
     const ws = tmpWs();
     heartbeat(ws, "zoo");

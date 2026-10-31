@@ -27,6 +27,8 @@ import * as resumeMod from "./resume.js";
 export { appendJournal };
 export const readForResume = resumeMod.readForResume;
 export const buildResume = resumeMod.buildResume;
+// #41: the bridge's own seat identity (one constant, shared with resume).
+export const BRIDGE_SEAT = resumeMod.BRIDGE_SEAT;
 export { chooseWorkspace, writeInitMarker, requireInitialised, isStray, shippedRegistry, INIT_FILE } from "./workspace.js";
 
 export interface Message {
@@ -46,6 +48,10 @@ export interface Message {
   cancelReason?: string;
   /** F20: the sender's estate-unique handle, when policy.json gives it one. */
   fromHandle?: string;
+  /** #41: the seat that actually generated this message, when the bridge (not
+   *  the named sender) wrote it — bridge-generated replies are never signed as
+   *  the recipient seat. */
+  generatedBy?: string;
   /** True on a refusal bounced back to the sender by policy (F7a); never a task. */
   refusal?: boolean;
   /** Needs the sender declared for this message (F7a: policy beats brief). */
@@ -657,7 +663,10 @@ export async function ask(
   if (to === "*") throw new Error("ask needs a single recipient, not a broadcast");
   const sent = sendMessage(ws, from, to, body, { subject, needs });
   if (sent.refusal) return { sent, reply: sent, refused: true as const };
-  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && m.from === to);
+  // #41: a reply matches when it is from the addressee, OR from the bridge
+  // itself (a bridge-generated CANCELLED reply, which is no longer signed as
+  // the recipient seat). Either resolves the wait.
+  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
   return { sent, reply: replies[0] ?? null };
 }
 
@@ -721,15 +730,18 @@ export function cancelRequest(ws: string, by: string, messageId: string, reason 
   const cancelled: Message = { ...msg, cancelled: true, cancelledBy: by, cancelledAt: now, cancelReason: reason };
   writeAtomic(path.join(messagesDir(ws), file), JSON.stringify(cancelled));
   // Exactly one reply to the issuer, linked so a waiting ask() resolves with it.
-  // From the request's addressee (so ask's from-filter matches), or the bridge
-  // itself for a broadcast, which has no addressee.
+  // #41: a bridge-generated message is signed by the bridge, never the
+  // recipient seat — the doorbell never wrote this reply; rules v2.2 §9. The
+  // generatedBy field marks it in the audit trail, and ask() accepts it as
+  // the request's outcome because it matches on replyTo.
   const reply = publish(ws, {
     id: crypto.randomUUID(),
     ts: now,
-    from: msg.to === "*" ? "agent-bridge" : msg.to,
+    from: BRIDGE_SEAT,
     to: msg.from,
     subject: "cancelled",
     replyTo: msg.id,
+    generatedBy: BRIDGE_SEAT,
     body: `CANCELLED: ${reason}`,
   });
   appendAudit(ws, { event: "message-cancelled", seat: by, pid: process.pid, messageId, reason, replyId: reply.id });

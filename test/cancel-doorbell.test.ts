@@ -165,8 +165,12 @@ describe("agent-bridge doorbell: cancel and delegation", () => {
       s1.zoo.say("task-1", "completion_result", "late result");
       s1.zoo.ask("task-1", "completion_result");
       await sleep(500);
-      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id && m.from === "zoo");
+      // #41: the CANCELLED reply is bridge-generated, so it is signed by the
+      // bridge seat (never as zoo), with generatedBy recorded.
+      const bridgeSeat = (mb2 as any).BRIDGE_SEAT ?? "agent-bridge";
+      const replies = mb2.transcript(s1.ws, 50).filter((m: any) => m.replyTo === req.id && m.from === bridgeSeat);
       assert.strictEqual(replies.length, 1, `only the CANCELLED reply exists, got ${replies.length}`);
+      assert.strictEqual(replies[0].generatedBy, bridgeSeat, "the reply says who generated it");
       assert.match(replies[0].body, /CANCELLED/);
     } finally { ext2.deactivate(); }
   });
