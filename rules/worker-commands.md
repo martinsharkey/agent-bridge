@@ -13,7 +13,8 @@
 - **Owner:** the human.
 - A worker's command runs without a click only if it is on the allow list. Every other command waits for a click, which the lead answers with `decide` within the rules below. Whatever these rules leave undecided goes to the owner.
 
-## 2. Always forbidden (deny wins; no seat may allow these)
+## 2. Always forbidden (no seat may allow these)
+How entries combine: the longest matching entry decides, and on a tie the deny entry wins. §7 must confirm that this is how the worker's matcher behaves. So the allow entry `node --test` in §3 beats the deny entry `node` here, while the deny entry `git push` beats any shorter allow entry. "Bare" means the command with no arguments, or one whose arguments match no longer allow entry.
 - **Git:**
   - `git push`, `git merge`, `git rebase`, `git reset`, `git tag`, `git checkout`, `git switch`, `git stash`, `git clean`, `git config`, `git mv`, `git add -A`, `git worktree add`;
   - anything with `--force` or `--no-verify`.
@@ -32,7 +33,7 @@
 
 ## 4. Commits: allowed only through the lead's gate
 A worker never commits on its own say-so. `git add <path>` and `git commit` stay off the allow list. A worker's commit goes through four steps:
-1. The worker finishes on its own branch, in its own worktree, and reports.
+1. The worker finishes on its own branch, in its own worktree, and reports. The lead creates the branch and the worktree; workers may not, because §2 forbids it.
 2. The lead has the work tested by a subagent, a reviewer independent of the author, which runs the workspace gate and reads the diff.
 3. The lead validates: the gate's result lines, and that the diff is the worker's own.
 4. Only then does the lead approve the worker's `git add <path>` and `git commit` with `decide`, or commit it itself as its own handle.
@@ -45,7 +46,7 @@ Commits never go to the main checkout or the default branch. A worker that tries
 - `pip install`, `brew install` and `npm install <pkg>` are always forbidden for workers.
 
 ## 6. Network and public posting
-- **GitHub comments, issues and PRs:** only on a repository the workspace's lead manages. That list lives in the workspace's `policy.json` as `managedRepos`. A seat posts on its own identity, signed. On any other repository: forbidden. A workspace with no managed repository tracks its work in Backlog.md (the backlog-md bundle) and posts nothing to GitHub.
+- **GitHub comments, issues and PRs:** only on a repository the workspace's lead manages. That list lives in the workspace's `policy.json` as `managedRepos`. A seat posts on its own identity, signed. A contributor may also comment on an issue in a tool repository, such as agent-bridge, when that repository's lead has asked it for that result: for example, a Windows gate run or diagnostics. On any other repository: forbidden. A workspace with no managed repository tracks its work in Backlog.md (the backlog-md bundle) and posts nothing to GitHub.
 - **`curl` and `wget`:** forbidden on the shared list. A workspace may allow a named local service, such as its own RAG hub on `127.0.0.1`, in its own `policy.json`. Fetching outside sources is the lead's job (owner rules §5).
 
 ## 7. Before these rules are enforced
