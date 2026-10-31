@@ -18,3 +18,4 @@ tmp/
 # withdrawn from the shipped registry until v0.8.0 (owner ruling, 2026-10-31)
 .venv/
 extension/integrations/
+extension/library/

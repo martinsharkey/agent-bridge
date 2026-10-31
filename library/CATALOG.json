@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "documents": [
+    {
+      "id": "owner-rules",
+      "file": "owner-rules.md",
+      "title": "Owner rules — binding on every agent, in every workspace",
+      "origin": "copied verbatim from rules/owner-rules.md (owner-approved)",
+      "sha256": "0f41f7ca9fb91cb27ba1b5a91929b8600c08439b3fc954918478062a7648261a"
+    },
+    {
+      "id": "worker-commands",
+      "file": "worker-commands.md",
+      "title": "Worker command rules (agent-bridge)",
+      "origin": "copied verbatim from rules/worker-commands.md (owner-approved by sha)",
+      "sha256": "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada"
+    },
+    {
+      "id": "adlc",
+      "file": "adlc.md",
+      "title": "The ADLC process, applied to agent work",
+      "origin": "adapted from the lead workspace process doc; IBM source facts in read-logs/ibm-adlc.md (licence forbids copying text)",
+      "sha256": "cb72e7322ca1bfd2eee314623b8852095036861ea9550c764bb1ce3814c5764e"
+    },
+    {
+      "id": "ibm-adlc-read-log",
+      "file": "read-logs/ibm-adlc.md",
+      "title": "Read log: IBM ADLC article (facts and URL only)",
+      "origin": "licence forbids copying the text; facts plus URL",
+      "sha256": "78c9d7ee7139add8758953c6ae03663c97a38516c1c12eb70b7da4b6b42dc477"
+    }
+  ]
+}

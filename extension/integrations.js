@@ -347,27 +347,69 @@ function loosensRule(oldVal, newVal) {
 // registry/tools.json. installWorkspaceTools installs each listed tool into
 // <ws>/<defaultPath>/ and its bundle (the v0.6.6 opt-in bundles), through an
 // injectable npm install so tests never hit the network.
+//
+// #95 (owner, 2026-10-31: "The bridge is not enabling the environment tools on
+// first deployment"): the registry's `default: true` tools install on FIRST
+// DEPLOYMENT without the profile naming them — the profile can only ADD tools
+// or opt a default tool out explicitly ({ "id": ..., "optOut": true }).
 
 /**
- * Install the workspace profile's workspace_tools (registry/tools.json pins).
- * Returns { tools: [{id, version, path}], bundles: [hostId] }.
+ * The tool entries this workspace installs: the registry's default tools plus
+ * the profile's additions, minus explicit opt-outs. A profile entry may be a
+ * bare id string, or { id, path?, optOut? }. An optOut entry names a default
+ * tool the workspace refuses; it never installs, and its bundle never rides
+ * along. Returns [{id, path?}] in install order (defaults first).
+ */
+function toolEntriesFor(ws, catalog) {
+  const defaults = (catalog.tools ?? []).filter((t) => t.default === true).map((t) => ({ id: t.id }));
+  let profile = {};
+  try { profile = JSON.parse(readOr(path.join(ws, ".workspace-profile.json"), "{}")); } catch { profile = {}; }
+  const entries = [...defaults];
+  const optedOut = new Set();
+  for (const t of profile.workspace_tools ?? []) {
+    const entry = typeof t === "string" ? { id: t } : (t ?? {});
+    if (!entry.id) continue;
+    if (entry.optOut) {
+      // The profile can only add tools or opt out explicitly (#95): remove
+      // the default and never install it.
+      optedOut.add(String(entry.id));
+      const i = entries.findIndex((e) => e.id === entry.id);
+      if (i >= 0) entries.splice(i, 1);
+      continue;
+    }
+    if (!entries.some((e) => e.id === entry.id)) entries.push(entry);
+  }
+  return entries.filter((e) => !optedOut.has(e.id));
+}
+
+/**
+ * Install the workspace's toolset: the registry's DEFAULT tools (#95) plus the
+ * profile's workspace_tools (registry/tools.json pins). Returns
+ * { tools: [{id, version, path}], bundles: [hostId] }.
  * `opts.npmInstall(prefix, spec)` runs the actual install (default: npm
- * install --prefix <prefix> <spec>); `opts.bundlesRoot` is where the shipped
- * bundles live (default: <bridgeRoot>/integrations).
+ * install --prefix <prefix> <spec>, or the module named by
+ * $AGENT_BRIDGE_NPM_INSTALL whose export `install(prefix, spec)` the CLI's
+ * tests inject so they never touch the network); `opts.bundlesRoot` is where
+ * the shipped bundles live (default: <bridgeRoot>/integrations).
  */
 async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
   const bridgeRoot = path.resolve(__dirname, "..");
   const toolsRoot = bundlesRoot ?? path.join(bridgeRoot, "integrations");
   const catalog = JSON.parse(readOr(path.join(bridgeRoot, "registry", "tools.json"), '{"tools":[]}'));
-  const profile = JSON.parse(readOr(path.join(ws, ".workspace-profile.json"), "{}"));
-  const entries = profile.workspace_tools ?? [];
-  const install = npmInstall ?? ((prefix, spec) => new Promise((resolve, reject) => {
+  const entries = toolEntriesFor(ws, catalog);
+  let install = npmInstall;
+  if (!install && process.env.AGENT_BRIDGE_NPM_INSTALL) {
+    // Injectable for hermetic tests: a module with install(prefix, spec).
+    const mod = require(path.resolve(process.env.AGENT_BRIDGE_NPM_INSTALL));
+    install = mod.install;
+  }
+  install ??= (prefix, spec) => new Promise((resolve, reject) => {
     const { spawn } = require("node:child_process");
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
     const child = spawn(npm, ["install", "--prefix", prefix, spec], { stdio: "ignore", shell: process.platform === "win32" });
     child.on("exit", (code) => (code === 0 ? resolve(null) : reject(new Error(`npm install ${spec} into ${prefix} exited ${code}`))));
     child.on("error", reject);
-  }));
+  });
   const installed = [];
   const bundles = [];
   for (const t of entries) {
@@ -397,4 +439,4 @@ async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
   return { tools: installed, bundles };
 }
 
-module.exports = { installBundle, pickBundle, profileBundles, installWorkspaceTools, _TOOL_TO_HOST: TOOL_TO_HOST };
+module.exports = { installBundle, pickBundle, profileBundles, installWorkspaceTools, toolEntriesFor, _TOOL_TO_HOST: TOOL_TO_HOST };
