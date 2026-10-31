@@ -66,7 +66,6 @@ A worker never commits, or changes branches, on its own say-so. These commands a
 ## 6. Network and public posting
 - **GitHub comments, issues and PRs:**
   - Allowed on a repository the workspace's lead manages, listed in its `policy.json` as `managedRepos`.
-  - Also allowed: a contributor may comment on an issue in a tool repository, such as agent-bridge, when that repository's lead has asked it for that result. Examples: a Windows gate run, or diagnostics.
   - A seat posts on its own identity, signed.
   - On any other repository: forbidden.
   - A workspace with no managed repository tracks its work in Backlog.md (the backlog-md bundle) and posts nothing to GitHub.
