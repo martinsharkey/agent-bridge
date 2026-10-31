@@ -327,6 +327,102 @@ approval button (the extension tells the requester when that happens).
 - Zoo's extension API is undocumented; behaviour observed in Zoo Code 3.91 is recorded in
   `docs/zoo-api-observed.md`. A Zoo update could change it.
 
+## The journal and resume (v0.7.0)
+
+Every seat keeps a journal at `.agent-bridge/journal/<seat>.jsonl` — append-only, sha256-chained
+(the same chain helper as the audit trail), with entry kinds goal, step, evidence, decision,
+promise, blocked, done and abandoned. Secrets are redacted before anything is written, entry text
+is capped at 4,096 chars, and a torn last line from a crash is skipped by readers. The bridge, the
+host hooks and the doorbell all journal their events.
+
+- **What a seat notes:** the `note` MCP tool records an intent entry — what you decided, promised,
+  are about to do, or are blocked on. Notes survive reloads, restarts and handovers, and attach to
+  your most recent open goal when no task id is given.
+- **Resuming:** the `resume` MCP tool returns a summary of your journal (or one task's): open goals
+  with their next steps, the evidence so far, and what is blocked. Superseded evidence and resolved
+  blocked entries are pruned from the summary but stay in the journal. Another seat's journal can be
+  read only by the workspace lead or the human seat. After a reload that lost the host task,
+  auto-resume starts exactly one new task from the summary.
+- **Doctor:** the `journals` check verifies every seat's chain (FAIL on a break, WARN on a torn last
+  line or a lingering lock — locks self-break after 10 s) and FAILs on a recorded journal write
+  failure, naming the seat, the time and the error; the failed entries were never written and the
+  journal itself stays intact.
+
+## decide: approving a waiting request (v0.6.6)
+
+A worker stopped at an approval button does not have to wait for the owner: the request's issuer or
+the policy `lead` seat decides it through the bridge.
+
+```bash
+agent-bridge decide <requestId> approve|reject <hash> [reason]
+```
+
+The `zoo-approval` alert carries `approvalHash`, the sha256 of the exact pending prompt. The
+decision is applied only while the prompt with that hash is still the one waiting — a changed or
+gone prompt gives `NOT APPLIED` and nothing is pressed. Commands in policy.json
+`approvals.ownerOnly` are never pressed (`REFUSED: owner-only`). Every decision is audited and
+journaled, and the worker is told who decided and why. Doctor's `command-policy` check shows any
+seat still pending.
+
+## The front end: a hot-swappable MCP server (v0.7.0)
+
+The MCP server is split into a thin front end (`server/src/front.ts`) and a core manager
+(`server/src/core-manager.ts`). Host configs point at `front.js`; the front end starts the core from
+the workspace runtime (`<ws>/.agent-bridge/runtime/<version>/`) and forwards the MCP session to it.
+
+- **During a swap** the agent-side transport never closes: requests already sent finish on the core
+  that received them, new requests go to the newest core, and a changed tool list sends
+  `notifications/tools/list_changed`. A core that fails to start leaves the old core serving, the
+  failure is audited, and `UPDATE FAILED` reaches the lead.
+- **Doctor:** the `front` check compares the front's version with the installed runtime (a mismatch
+  WARNs — a front-end change needs an agent restart) and reports the last swap result from
+  `front-state.json`.
+
+## The shim and doorbell hot swap (v0.7.0)
+
+The extension is a thin shim plus a hot-swappable `doorbell.js`. An update swaps `doorbell.js` in
+place with no window reload; a reload happens only when the shim itself changes. A failed swap rolls
+back to the previous version — and it survives a window reload: a failed swap restores the previous
+release as the runtime's current version, and activation falls back to the next newest release, then
+to the shim's own folder. The failure is audited, reported to the lead, and doctor's `front` check
+shows it.
+
+## interrupt and queue control (v0.7.0)
+
+```bash
+agent-bridge interrupt <seat> [reason] [-- instruction]
+agent-bridge queue <seat>
+agent-bridge queue-drop <seat> <messageId> [reason]
+agent-bridge queue-reorder <seat> <messageId> [beforeId]
+```
+
+The lead can stop a worker now — including a delegated subtask — give it the one "next"
+instruction, and list, drop or reorder its queued requests (MCP tools `interrupt`, `queue`,
+`queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`),
+never self-granted, and every interrupt, drop and reorder is audited in the hash chain.
+
+## Owner notifications (v0.7.0)
+
+One editor notification in the owner's window for each owner-level event — update failed, deferred
+or waiting; a seat gone STALE; a task blocked or interrupted; an approval pending — each carrying
+the one action to take. Repeat ticks raise none.
+
+## The per-workspace runtime (v0.6.8)
+
+One bridge copy per workspace, installed from a release tag. `setup`, the updater and
+`doctor --fix` install and update the bridge into `<workspace>/.agent-bridge/runtime/<version>/`;
+the home, staging, previous, lock and state locations all live under the workspace runtime, and
+nothing is written under the home folder except the editor extension. A workspace still using a
+shared `~/.agent-bridge` is migrated by the self-heal repair (the home copy is left untouched until
+no workspace uses it); a vendored copy committed in the tree is reported by doctor and replaced by
+`doctor --fix`. `init` also reads `.workspace-profile.json` and installs the registry tools and
+opt-in bundles it lists, writing host configs with host variables only.
+
+### Not in this release
+
+The recall and meaning search of the hot-load plan (decision record, embeddings) are not built; they
+need the owner's approval for new dependencies.
+
 ## Test
 
 ```bash

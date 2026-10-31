@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.7.0 (2026-10-31) — hot load, the front end, interrupt and the owner channel
+
+The bridge updates itself without losing its place (owner, 2026-10-25: "It is supposed to hot load and pull updates itself and not lose where it is."). Written from the git log and the briefs `v070-hot-load`, `v070-front-end`, `v070-bug-sweep`, `v070-bug-sweep-2` and `v070-interrupt-owner-channel`.
+
+- **Shim and doorbell split (#31, Task 13, 6defa6e):** the extension is a thin shim plus a hot-swappable `doorbell.js`. An update swaps `doorbell.js` with no window reload; a reload happens only when the shim itself changes.
+- **The updater swaps the doorbell (Task 14, 990b272):** on update it swaps the doorbell, rolls back a failed swap, and reloads the window only for shim changes.
+- **A failed doorbell swap survives a reload (front-end part 0, d682c90):** a failed swap restores the previous release as the runtime's current version, so the updater retries rather than treating the bad one as installed; activation falls back to the next newest release, then to the shim's own folder, and a doorbell that threw part-way through `start` is stopped so no listeners are left behind.
+- **Hot-swappable MCP front end (Task 11, 2abe968):** `server/src/front.ts` and `server/src/core-manager.ts`. The agent-side transport never closes during a swap; requests already sent finish on the core that received them, new requests go to the newest core, messages sent during a swap arrive exactly once, and a changed tool list sends `notifications/tools/list_changed`. A core that fails to start leaves the old core serving.
+- **Front-end version, triggers and config migration (Task 12, 203cb9b):** the `UPDATE APPLIED` triggers, doctor's `front` check (front version against the installed runtime, plus the last swap result from `front-state.json`), and `init` / `doctor --fix` writing MCP entries that point at `front.js`, with self-heal migrating old entries.
+- **Bug sweep 1 (ff72c47, 52bec29):** #49 — CLI `ask` prints alerts to stderr and keeps waiting, plus a new `wait <messageId>` command, and `watch` matches `<seat>-question`/`<seat>-approval` subjects from the registry; #41 — bridge-generated `CANCELLED` replies are signed by the bridge seat, not the recipient.
+- **Bug sweep 2 (5291951, 1b58725, 4046ddc):** #48 — the approval fallback alert says the prompt was not captured, with the task id and the last message seen; #45 — a held request gets one queued notice to its requester, and `wake <seat>` reports the seat's inbox state and exits non-zero with no waker; #54 — the doorbell's own `isIdle` applies the v0.6.2 liveness rule.
+- **Interrupt and queue control (#59, 66d6d9b):** `agent-bridge interrupt <seat> [reason]`, `queue <seat>`, `queue-drop <seat> <messageId>`, `queue-reorder <seat> <messageId> [beforeId]` (MCP tools `interrupt`, `queue`, `queue_drop`, `queue_reorder`). Authority comes from `policy.json` (`lead`, `interruptibleBy`), never self-granted; every interrupt, drop and reorder is audited in the hash chain.
+- **Owner notified on interrupt (#55 interim, 66d6d9b):** one editor notification in the owner's window for each owner-level event (update failed/deferred/waiting, seat gone STALE, task blocked or interrupted, approval pending), each carrying the one action to take.
+
+Not in this release: the recall and meaning search of the hot-load plan (Tasks 7 to 10) are not built; they need the owner's approval for new dependencies.
+
+## 0.6.9 (2026-10-30) — close the v0.7.0 stage 1 review gaps
+
+Written from the git log and brief `v069-stage1-gaps`.
+
+- **Doctor reports journal write failures (part 1, 07e69cc):** a failed journal append (disk, permissions, a broken chain) is recorded in `write-failures.jsonl` and FAILs `doctor`, naming the seat, the time and the error; the journal itself stays intact.
+- **End-to-end handover-resume (part 2, 8297919):** one seat starts a task, writes notes and steps, its window reloads (simulated with the fake host), auto-resume restores the goal, notes and last step, and `resume` returns them in order with the chain verified. The summary carries decisions and promises; the index keeps each task's first offset.
+- **`resume` prunes (part 3, 94f2405):** evidence superseded by a later entry, and `blocked` entries already resolved, are left out of the resume summary but stay in the journal.
+- **`doctor --fix --hooks` restores every hook (part 4, 4508632):** every hook event the bridge installs for each host (Claude Code's SessionStart, PostToolUse, UserPromptSubmit and Stop, and Bob's equivalents) through the shared `writeHostHooks`, at workspace scope only.
+- **No hard-coded seat name (part 5, 6a03811):** the bridge's seat identity in `resume` comes from `BRIDGE_SEAT`, not the literal `"agent-bridge"`; a renamed bridge identity still works.
+- **Tests (daa6ca8):** two tests asserted the old single-event hooks WARN wording and now match the listed-events text. **Vendored copies (f915b8d):** the vendored journal/resume `.mjs` copies are refreshed from `server/src`.
+
+## 0.6.8 (2026-10-30) — one bridge copy per workspace, installed from a release
+
+The owner's ruling (2026-10-30): "I keep saying that it's one copy per workspace because the Bob brief case is project specific and the roles are local to the workspace and not global." Written from the git log and brief `v068-workspace-runtime`.
+
+- **The runtime installs into the workspace (#53, Task 12b, 323870c):** `setup`, the updater and `doctor --fix` install and update the bridge into `<workspace>/.agent-bridge/runtime/<version>/`, from the GitHub release tag. The home, staging, previous, lock and state locations all move under the workspace runtime; nothing is written under the home folder except the editor extension.
+- **Migrate a shared install (M1, 4432dba):** a workspace still using `~/.agent-bridge` is moved to its own runtime by the self-heal repair; the home copy is left untouched (read-only) until no workspace uses it.
+- **Replace a vendored copy (d83ccb1):** `doctor` WARNs on a vendored bridge copy committed in the tree; `doctor --fix` installs the release runtime, regenerates the host configs to point at it, and leaves the vendored folder for the workspace's lead to remove through its own review gate.
+- **Setup from `.workspace-profile.json` (1d6e9a5):** `init` reads the profile and installs each registry tool it lists, along with the opt-in bundles of v0.6.6; host configs use host variables only and are git-ignored.
+- **Committed host configs (M5, 84909f1):** a workspace that tracks `.mcp.json`, `.roo/mcp.json` or `.bob/mcp.json` containing a home or absolute path fails `doctor`; `doctor --fix` regenerates the file, git-ignores it, and removes it from the index without deleting it.
+
+## 0.6.7 (2026-10-30) — the bundle fixes
+
+Written from the git log and brief `v067-bundle`.
+
+- **#74 (b3b434c):** a client-term scan test (`test/client-terms.test.ts`) reads its terms from a git-ignored `.client-terms` and scans every tracked file plus HEAD's author and committer names, failing on a hit without printing the term; the agency name in the old handle `*-response` is replaced with generic wording ("the bid workspace", `ws-a` in tests). Past commit history stays as it is (owner, 2026-10-30, fix forward only).
+- **#76 (4a5f181):** `agents` shows each seat's in-flight request id and its age in minutes; the doorbell clears an in-flight marker whose host task no longer exists, audits the clear and tells the requester `CLEARED STALE: …`, so the queue moves.
+- **#29 (1c397e4):** the doorbell alerts "waiting for a human approval" only for an ask that is still unanswered after the grace period; the three recorded false-alert cases each have a test.
+- **#69 (d1ff40e):** when the live install's local main has local commits or edits, the updater archives them to `archive/live-<timestamp>`, resets to the release tag, audits it, and `doctor` reports a WARN naming the archive branch. The archive branch is never deleted.
+- **vrag migration (8ada056):** merges `origin/main` (registry/, vrag moved to `registry/session-memory`); the updater moves any `vrag/data` or `vrag/.chroma` into `<workspace>/.agent-bridge/session-memory/`, never deleting the source until the copy is verified (byte counts match), and audits the move. Existing data answers from the new location; registry self-tests are wired into `npm test`.
+
 ## 0.6.6 (2026-10-30) — Bob integration fixes (brief v066-bob-integration-fixes)
 
 PR #68 rebuilt to the lead's review and the owner's two decisions of 2026-10-30 (bundles opt-in per workspace, with deletes respected; the `yaml` package replacing the hand-written parser). All on top of the lead-approve line:
