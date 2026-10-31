@@ -57,7 +57,9 @@ New `install.json` kind, the JSON twin of `configKeys`:
 - **Validated before write.** The merged result passes `validatePolicy`; if it fails, nothing is written and the item is `skipped` with the error. State lives in `.agent-bridge/integrations/creative-writing.json` as for other bundles.
 - Workspace only: no `~` or absolute paths (existing rule in `integrations.js`).
 
-### 3.3 Starter policy — **NEEDS OWNER** for every entry
+### 3.3 Starter policy — **approved by the owner, 2026-10-31**
+
+The owner chose "Approve as listed (Recommended)" for the table below. On renames he chose "Text inside files only (Recommended)", so both `mv` and `git mv` are denied.
 
 Generic prefixes only; a workspace adds its own script commands in its own `policy.json`.
 
@@ -66,15 +68,14 @@ Generic prefixes only; a workspace adds its own script commands in its own `poli
 | `workers.git` | `commit-only` | Worker commits its own edits on its own branch; push and merge stay lead-only (owner rules §7). |
 | `workers.shell` | `plain-only` | Owner rules §7. |
 | `workers.commands.allow` | `pandoc`, `git status`, `git diff`, `git log`, `git show`, `git grep`, `grep`, `ls`, `cat`, `wc`, `diff` | A manuscript build plus read-only sweeps. |
-| `workers.commands.deny` | `git push`, `git merge`, `git rebase`, `git reset`, `git tag`, `git checkout`, `rm`, `rmdir`, `curl`, `wget` | Destructive or outward-facing. Fetching sources is the lead's job (owner rules §5). |
-| `mv` / `git mv` | **NEEDS OWNER:** if the worker's renames include renaming files, `git mv` goes in `allow` and plain `mv` in `deny`; if renames are text-only, both go in `deny`. | The worker's job includes renames; the owner says which kind. |
+| `workers.commands.deny` | `git push`, `git merge`, `git rebase`, `git reset`, `git tag`, `git checkout`, `rm`, `rmdir`, `mv`, `git mv`, `curl`, `wget` | Destructive or outward-facing. Fetching sources is the lead's job (owner rules §5). The worker's renames are text-only (owner, 2026-10-31). |
 | `approvals.ownerOnly` | empty | The owner delegated approval to the lead, 2026-10-30 (`policy.ts:70`). |
 
 ### 3.4 Registry tool entries: `install: "system"`
 
 New install kind in `registry/tools.json`: the bridge **never installs, bundles or redistributes** a system tool (owner rules §3: no new dependency without approval). `doctor` runs `<command> --version`, compares with the pin's `minVersion`, and reports OK or WARN with the pin's `source` URL.
 
-- **Version extraction is parsing that drives a decision (owner rules §3): NEEDS OWNER.** It is one small function, `systemToolVersion(stdout)`, that takes the first `major.minor[.patch]` on the first line, with its own tests over invented outputs. It is the only new parsing.
+- **Version extraction is parsing that drives a decision (owner rules §3).** The owner approved it on 2026-10-31, choosing "Approve parsing, versions and licence reasoning (Recommended)". That ruling covers this function, the floors pandoc 3.12 and python3 3.9, and the licence reasoning below. It is one small function, `systemToolVersion(stdout)`, that takes the first `major.minor[.patch]` on the first line, with its own tests over invented outputs. It is the only new parsing.
 - **No new comparator.** The comparison reuses the existing `compareVersions` (`extension/updater.js:83`) on the extension side, or `cmpVersions` (`server/src/front-state.ts:33`) on the server side, whichever side `doctor` calls from. The implementer names which in the PR.
 - **Licence:** the owner ruled that GPL-3.0 code stays out of the product. pandoc is GPL-2.0-or-later, and python3 is PSF-licensed. Neither is installed, bundled, linked or redistributed: the bridge only runs `--version` on a copy the user already has. No pandoc or python3 code enters agent-bridge, so neither licence reaches the product. This reasoning is recorded for the owner to confirm.
 
@@ -83,7 +84,7 @@ New install kind in `registry/tools.json`: the bridge **never installs, bundles 
 | `pandoc` | 3.12 | GPL-2.0-or-later | https://github.com/jgm/pandoc | `COPYRIGHT` at https://raw.githubusercontent.com/jgm/pandoc/main/COPYRIGHT, read 2026-10-31: "With the exceptions noted below, this code is released under the [GPL], version 2 or later". Local: `pandoc --version` → 3.12.1. |
 | `python3` | 3.9 | PSF-2.0 | https://www.python.org | Local: `python3 --version` → 3.9.6. Licence **to verify** from python.org before merge. |
 
-Both versions above are what one machine reports; **NEEDS OWNER** to confirm the floors.
+The floors are the versions one machine reports, and the owner confirmed them on 2026-10-31.
 
 ### 3.5 Source library (stage 2, separate PR) — **NEEDS OWNER**
 
@@ -124,10 +125,10 @@ A new registry server `registry/source-library/` for corpus retrieval, distinct 
 
 | # | Item | Who |
 |---|---|---|
-| 1 | Approve or change each entry in §3.3, including `mv` / `git mv`. | Owner |
-| 1a | Approve `systemToolVersion`, the one new parsing function (§3.4). | Owner |
-| 1b | Confirm the licence reasoning for pandoc and python3 (§3.4). | Owner |
-| 2 | Confirm the `minVersion` floors in §3.4. | Owner |
+| 1 | ~~§3.3 entries, including `mv` / `git mv`.~~ Approved 2026-10-31; renames are text-only. | — |
+| 1a | ~~`systemToolVersion`.~~ Approved 2026-10-31. | — |
+| 1b | ~~Licence reasoning.~~ Approved 2026-10-31. | — |
+| 2 | ~~`minVersion` floors.~~ Approved 2026-10-31. | — |
 | 3 | Approve stage 2 and its tie to the pending embedding decision (§3.5). | Owner |
 | 4 | Which existing corpus server stage 2 generalises (`innovox-devref` or `innovox-evidence`), and read access to its repo (§3.5). | Owner |
 | 5 | ~~Whether `python3` belongs here.~~ Resolved by bob-briefcase, 2026-10-31: a `system` registry entry like pandoc; "registry = what exists and its version; policy = what is allowed." | — |
