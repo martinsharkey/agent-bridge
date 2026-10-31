@@ -146,17 +146,18 @@ describe("7/#54 waitIdle liveness rule", () => {
     });
     // Deterministic under load: the runner executes test files concurrently, and
     // a blind timer can starve the poller for the whole ~200 ms busy window. The
-    // seat stays busy until the poller has actually SEEN a waiting-idle record
-    // (or a 2 s fallback fires so the check can still finish).
-    setTimeout(() => { busy = false; }, 2000);
+    // seat stays busy until the poller has actually SEEN a waiting-idle record.
+    // No timed fallback: the idle wait only starts after staging, which under a
+    // full Windows run outlasted the old 2 s fallback (#100), so no waiting-idle
+    // record was ever written. A broken updater still finishes: waitIdle gives up
+    // after deferLimit polls and the check reports deferred, failing below.
     const flipWhenSeen = setInterval(() => { if (seen.length > 0) busy = false; }, 5);
-    setTimeout(() => clearInterval(flipWhenSeen), 5000);
     // Poll the state file while the check runs: the waiting-idle record is
     // transient and is overwritten by the final result.
     const seen: string[] = [];
+    let checkDone = false;
     const poller = (async () => {
-      const t0 = Date.now();
-      while (Date.now() - t0 < 3000) {
+      while (!checkDone) {
         try {
           const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
           if (st.status === "waiting-idle") seen.push(st.reason);
@@ -164,7 +165,10 @@ describe("7/#54 waitIdle liveness rule", () => {
         await new Promise((res) => setTimeout(res, 5));
       }
     })();
-    const r = await u.check();
+    const r = await u.check().finally(() => {
+      checkDone = true;
+      clearInterval(flipWhenSeen);
+    });
     assert.strictEqual(r.status, "updated", JSON.stringify(r));
     await poller;
     assert.ok(seen.length > 0, "a waiting-idle state record was written");

@@ -78,10 +78,18 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
       assert.strictEqual(before.content[0].text, "0.7.0", "served by the 0.7.0 core first");
       // The bump: a newer release appears in the runtime.
       installRelease(ws, "0.7.1");
-      // Several poll intervals pass; the swap must fire exactly once.
-      await sleep(700);
-      const after = await agent.callTool({ name: "which", arguments: {} });
+      // Wait for the swap by polling, not a fixed sleep: under a full Windows run
+      // a new core takes well over 700 ms to start (#100). Then let several more
+      // poll intervals pass, so a re-firing swap would show in the count.
+      let after: any;
+      const t0 = Date.now();
+      do {
+        after = await agent.callTool({ name: "which", arguments: {} });
+        if (after.content[0].text === "0.7.1") break;
+        await sleep(100);
+      } while (Date.now() - t0 < 30000);
       assert.strictEqual(after.content[0].text, "0.7.1", "new requests hit the new core");
+      await sleep(700);
       assert.strictEqual(swaps, 1, `exactly one swap, got ${swaps}`);
       // The state file records the successful swap for doctor.
       const state = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "front-state.json"), "utf8"));
