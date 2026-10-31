@@ -1,0 +1,23 @@
+# Backlog.md config fragment for the ADLC board standard.
+# Merge these keys into your board's backlog/config.yml. Adapt
+# project_name and task_prefix to your own board.
+
+project_name: "<your project name>"
+default_status: "Backlog"
+statuses: ["Backlog", "To Do", "In Progress", "In Review", "Done"]
+labels: ["gate", "adlc-plan", "adlc-build", "adlc-test-release", "adlc-deploy", "adlc-operate", "adlc-monitor", "blocked", "needs-approval", "resolution-wont-do", "resolution-duplicate"]
+types: ["bug", "feature", "enhancement", "task", "chore", "docs", "spike", "epic"]
+definition_of_done:
+  - "Acceptance criteria have linked observed evidence; unverified claims are labelled."
+  - "An independent reviewer has checked the owned changes and recorded findings."
+  - "Relevant tests and user-facing evidence are linked to the exact candidate."
+  - "Migration, rollback and residual risks are documented where applicable."
+  - "Required owner approval is recorded; task status alone grants no authority."
+date_format: yyyy-mm-dd
+max_column_width: 20
+auto_open_browser: false
+remote_operations: false
+auto_commit: false
+filesystem_only: true
+bypass_git_hooks: false
+check_active_branches: false

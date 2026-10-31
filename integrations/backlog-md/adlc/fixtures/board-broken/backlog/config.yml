@@ -1,0 +1,15 @@
+# Deliberately NON-conforming config: missing labels, wrong statuses,
+# unsafe settings. The enforcing test must fail against this board.
+project_name: "Fixture board (broken)"
+default_status: "Backlog"
+statuses: ["Backlog", "In Progress", "Done"]
+labels: ["adlc-plan", "adlc-build", "blocked"]
+types: ["bug", "task"]
+definition_of_done: []
+date_format: yyyy-mm-dd
+auto_open_browser: false
+remote_operations: true
+auto_commit: true
+filesystem_only: false
+bypass_git_hooks: false
+check_active_branches: false
