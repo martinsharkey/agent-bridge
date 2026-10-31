@@ -88,17 +88,13 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
     assert.ok(!/extension\/agent-bridge\.vsix/.test(r.out.replace(path.join(ws, ".agent-bridge", "runtime", version, "extension", "agent-bridge.vsix"), "")), `no non-runtime VSIX path in the hint: ${r.out}`);
   });
 
-  it("init writes the registry tool entries the profile lists (session-memory), data under the workspace", () => {
+  it("init skips a profile registry id that is not shipped (session-memory withdrawn until v0.8.0), without failing", () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-reg-"));
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ registry: [{ id: "session-memory" }] }));
     const r = runCli(ws, ["--hosts", "zoo"]);
     assert.strictEqual(r.code, 0, r.out);
     const cfg = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8"));
-    const sm = cfg.mcpServers["session-memory"];
-    assert.ok(sm, "session-memory entry written");
-    assert.match(JSON.stringify(sm.args), /registry\/session-memory\/server\.py/);
-    assert.match(JSON.stringify(sm.args), /\$\{workspaceFolder\}/);
-    assert.ok(!/\/Users\/|~\/|\$\{HOME\}/.test(JSON.stringify(sm)), "no home or absolute path");
+    assert.ok(!cfg.mcpServers?.["session-memory"], "no session-memory entry: withdrawn from the shipped registry until v0.8.0 (owner ruling, 2026-10-31)");
   });
 });

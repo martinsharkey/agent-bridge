@@ -80,6 +80,13 @@ export interface Policy {
    * (2026-10-30, "I do not want to constrain Claude from working on my behalf").
    */
   approvals?: { ownerOnly?: string[] };
+  /**
+   * #102: hold this workspace's runtime at a pinned release version. Absent:
+   * the workspace installs and updates to the newest release tag on the
+   * origin. A pin is the ONLY way a workspace stays behind the newest
+   * release — never a copy of the retired shared home install.
+   */
+  runtime?: { pin?: string };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
   /**
@@ -106,7 +113,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -236,6 +243,16 @@ export function validatePolicy(raw: unknown): Policy {
       throw new Error("initHosts must be an array of host id strings (written by agent-bridge init)");
     }
     out.initHosts = p.initHosts as string[];
+  }
+  if (p.runtime !== undefined) {
+    if (typeof p.runtime !== "object" || p.runtime === null || Array.isArray(p.runtime)) throw new Error("runtime must be an object");
+    const r = p.runtime as Record<string, unknown>;
+    const out2: { pin?: string } = {};
+    if (r.pin !== undefined) {
+      if (typeof r.pin !== "string" || !/^\d+\.\d+\.\d+$/.test(r.pin)) throw new Error(`runtime.pin must be a release version like "0.7.2", got "${String(r.pin)}"`);
+      out2.pin = r.pin;
+    }
+    out.runtime = out2;
   }
   return out;
 }

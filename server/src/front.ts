@@ -291,8 +291,12 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
 // directly for a workspace with no runtime yet.
 const invokedDirectly = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
 if (invokedDirectly) {
-  const flag = process.argv.indexOf("--front-workspace");
-  const ws = flag > -1 && process.argv[flag + 1] ? path.resolve(process.argv[flag + 1]) : process.env.AGENT_BRIDGE_WORKSPACE;
+  // #103: --workspace names the same thing as --front-workspace (every host's
+  // config now passes an explicit --workspace), so both are accepted here.
+  const frontFlag = process.argv.indexOf("--front-workspace");
+  const wsFlag = process.argv.indexOf("--workspace");
+  const wsArg = frontFlag > -1 ? process.argv[frontFlag + 1] : wsFlag > -1 ? process.argv[wsFlag + 1] : undefined;
+  const ws = wsArg ? path.resolve(wsArg) : process.env.AGENT_BRIDGE_WORKSPACE;
   const releaseDir = process.env.AGENT_BRIDGE_RELEASE_DIR ?? (ws ? newestRuntimeRelease(ws) ?? undefined : undefined);
   if (!releaseDir) {
     process.stderr.write("front: AGENT_BRIDGE_RELEASE_DIR (or --front-workspace) must name where to start the core from\n");

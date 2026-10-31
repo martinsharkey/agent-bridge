@@ -147,17 +147,8 @@ describe("v0.6.7 vrag data migration", () => {
   });
 });
 
-describe("v0.6.7 registry session-memory self-test wiring", () => {
-  it("is wired into npm test: runs, or FAILs with a NOT RUN line when the interpreter lacks the dependencies (#96)", async () => {
-    // Run the same command `npm test` runs (test/v067-registry-selftest.test.ts
-    // invokes it); here we assert the wiring exists and behaves. #96 (owner
-    // ruling, 2026-10-31): a missing prerequisite FAILs with a NOT RUN line
-    // naming what is missing; skip is only for another OS, named in the reason.
-    const t = path.join(root, "test", "v067-registry-selftest.test.ts");
-    assert.ok(fs.existsSync(t), "test/v067-registry-selftest.test.ts exists and is picked up by scripts/run-tests.mjs");
-    const src = fs.readFileSync(t, "utf8");
-    assert.match(src, /python3/, "it runs the Python self-test");
-    assert.match(src, /NOT RUN/, "it FAILs with a NOT RUN line when the interpreter cannot run it");
-    assert.doesNotMatch(src, /t\.skip/, "no skip: a missing prerequisite is a FAIL (#96)");
-  });
-});
+// The registry session-memory self-test wiring is gone: session-memory is
+// withdrawn from the shipped registry until v0.8.0 (owner ruling, 2026-10-31),
+// and test/v067-registry-selftest.test.ts was removed with it. Only the vrag
+// data-migration tests above remain — workspaces may still carry vrag-era
+// data that the updater must keep moving into .agent-bridge/session-memory/.

@@ -1408,18 +1408,18 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   // v0.6.8 (#53, spec 2026-10-25 §11): the updater runs per workspace. When a
   // workspace is attached, the runtime is <ws>/.agent-bridge/runtime/<version>;
   // the extension itself (this file) is the one thing still loaded from the
-  // editor's own extension dir, which the host requires per user. A window
-  // attached to no workspace keeps the legacy home updater.
+  // editor's own extension dir, which the host requires per user.
+  // v0.7.3 #102/#103: the legacy home install (~/.agent-bridge) is RETIRED —
+  // never a fallback. A workspace whose runtime folder is missing gets no
+  // updater until doctor --fix installs the runtime from a release tag (the
+  // editor shim is the one per-user piece left, and it only loads this
+  // doorbell from the workspace runtime).
   let home;
   if (ws) {
     const installed = (() => {
       try { return JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version; } catch { return null; }
     })();
     home = process.env.AGENT_BRIDGE_HOME || (installed ? runtimeHome(ws, installed) : defaultHome());
-    if (!fs.existsSync(path.join(home, ".git"))) {
-      const legacy = defaultHome();
-      if (fs.existsSync(path.join(legacy, ".git"))) home = legacy;
-    }
   } else {
     home = process.env.AGENT_BRIDGE_HOME || defaultHome();
   }

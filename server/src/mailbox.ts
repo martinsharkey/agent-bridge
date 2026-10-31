@@ -18,7 +18,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { loadPolicy, handleFor, refusedNeed, outsideWorkspacePath } from "./policy.js";
+import { loadPolicy, handleFor, refusedNeed, outsideWorkspacePath, commandsHash } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
 export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
@@ -146,6 +146,12 @@ export interface AgentInfo {
    * heartbeat from its persisted inflight file; never persisted itself.
    */
   inflight?: { requestId: string; taskId: string; ageMinutes?: number };
+  /**
+   * #93/#103: the server script this seat's process runs from, as the config
+   * that launched it named it (resolved to an absolute path at heartbeat
+   * time). doctor FAILs when a live seat runs from outside the workspace.
+   */
+  serverScript?: string;
   /** Computed by listAgents from lastSeen and beatEveryMs; never persisted. */
   stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
@@ -177,11 +183,11 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight" | "serverScript">
 >;
 // `inflight` is carried on the seat record for `agents` (#76) but is NOT part
 // of the identity digest: it changes every heartbeat by design.
-const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox"] as const;
+const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox", "serverScript"] as const;
 const SEAT_EXTRA_KEYS = ["inflight"] as const;
 
 /** A seat that has missed this many of its own declared beats is shown as stale (#45). */
@@ -1307,6 +1313,62 @@ export function requestUpdateCheck(ws: string, by: string): UpdateCheckResult {
   writeAtomic(file, JSON.stringify({ by, at: new Date().toISOString() }));
   appendAudit(ws, { event: "update-check-requested", seat: by, pid: process.pid });
   return { requested: true, by };
+}
+
+/**
+ * #86 (owner, 2026-10-31: "I have no console or ui way of checking agent
+ * bridge updates or configuration"): one plain per-machine status report the
+ * lead can relay to the owner — the installed version and the workspace's
+ * runtime version, the last update check and its result, the doorbell state
+ * per seat, and the policy lead with the approved rulebook's sha. Pure reads;
+ * nothing is executed here. Any seat may read it (it discloses no messages),
+ * the same authority as whoami.
+ */
+export interface BridgeStatus {
+  serverVersion: string;
+  workspace: string;
+  runtime?: { version: string };
+  lastUpdateCheck?: { at: string; result?: string; status?: string; version?: string };
+  updateCheckWaiting?: boolean;
+  seats: Array<{ name: string; alive: boolean; doorbell?: string; product?: string }>;
+  policy: { lead?: string; commandsHash?: string };
+}
+export function bridgeStatus(ws: string): BridgeStatus {
+  // The runtime version: the newest release folder under the workspace runtime.
+  let runtime: { version: string } | undefined;
+  try {
+    const root = path.join(bridgeRoot(ws), "runtime");
+    const dirs = fs.readdirSync(root)
+      .filter((d) => /^\d+\.\d+\.\d+$/.test(d))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (dirs.length > 0) runtime = { version: dirs[dirs.length - 1] };
+  } catch { /* no runtime yet */ }
+  // The last update check: the updater's state record, when one exists.
+  let lastUpdateCheck: BridgeStatus["lastUpdateCheck"];
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), "runtime", "update-state.json"), "utf8")) as { at?: string; result?: string; status?: string; version?: string };
+    lastUpdateCheck = { at: state.at ?? "", ...(state.result ? { result: state.result } : {}), ...(state.status ? { status: state.status } : {}), ...(state.version ? { version: state.version } : {}) };
+  } catch { /* no state yet */ }
+  const updateCheckWaiting = fs.existsSync(updateCheckFile(ws));
+  // The seats with their doorbell state, from the mailbox's own records.
+  const seats = listAgents(ws).map((a) => ({ name: a.name, alive: !!a.alive, ...(a.doorbell ? { doorbell: a.doorbell } : {}), ...(a.product ? { product: a.product } : {}) }));
+  const pr = loadPolicy(ws);
+  const cHash = pr.error ? undefined : commandsHash(pr.policy);
+  // The server's version, from server/package.json (the same source
+  // index.ts's serverVersion reads; read here directly to avoid the cycle).
+  let version = "0.0.0";
+  try {
+    version = (JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: string }).version ?? "0.0.0";
+  } catch { /* unreadable: 0.0.0 */ }
+  return {
+    serverVersion: version,
+    workspace: ws,
+    ...(runtime ? { runtime } : {}),
+    ...(lastUpdateCheck ? { lastUpdateCheck } : {}),
+    ...(updateCheckWaiting ? { updateCheckWaiting } : {}),
+    seats,
+    policy: { ...(pr.policy?.lead ? { lead: pr.policy.lead } : {}), ...(cHash ? { commandsHash: cHash } : {}) },
+  };
 }
 
 // --- #59: interrupt and queue control ---------------------------------------

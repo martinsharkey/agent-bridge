@@ -170,7 +170,10 @@ function configFor(host) {
   // ${CLAUDE_PROJECT_DIR:-.} in .mcp.json (mcp.md:119,123).
   const entryVar = wsVar ?? "${CLAUDE_PROJECT_DIR:-.}";
   const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}", entryVar)] };
-  if (wsVar) entry.args.push("--workspace", wsVar);
+  // #103 (owner, 2026-10-31): every host gets an explicit --workspace with its
+  // own variable, claude-code included — with none, the server's workspace
+  // depends on the inherited environment. Same code path for every host.
+  entry.args.push("--workspace", entryVar);
   // v0.7.0: the front (not the core) reads this flag — it names the workspace
   // whose runtime the front watches for a new release. The core's own
   // --workspace flag is gone with index.js: the front resolves the core's
@@ -200,6 +203,26 @@ function registryForSync(ws) {
 }
 
 async function init(ws, opts = {}) {
+  // #89 (lead's report, 2026-10-31): validate lead and worker modes up front
+  // through validatePolicy's own rules, so a bad value is refused here with a
+  // clear message instead of landing in policy.json and failing later loads.
+  if (opts.lead !== undefined || opts.workersGit !== undefined || opts.workersShell !== undefined) {
+    const policy = await import(pathToFileURL(path.join(HOME_DIR, "server/build/policy.js")).href);
+    const draft = {};
+    try { Object.assign(draft, JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"))); } catch { /* none yet */ }
+    if (opts.lead !== undefined) draft.lead = opts.lead;
+    if (opts.workersGit !== undefined || opts.workersShell !== undefined) {
+      draft.workers = { ...(draft.workers ?? {}) };
+      if (opts.workersGit !== undefined) draft.workers.git = opts.workersGit;
+      if (opts.workersShell !== undefined) draft.workers.shell = opts.workersShell;
+    }
+    try {
+      policy.validatePolicy(draft);
+    } catch (e) {
+      console.error(`agent-bridge: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(64);
+    }
+  }
   configTargetWs = ws; // the runtime the entry targets is this workspace's
   // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace — no
   // .agent-bridge/ at all — installs its runtime from the newest release tag
@@ -290,12 +313,39 @@ async function init(ws, opts = {}) {
   // Mailbox stays out of git. v0.6.8 Part 4 (layout spec §3 rule 3): the
   // generated host configs are bridge-owned, so they are git-ignored too —
   // the project repo carries only .workspace-profile.json.
+  // #89 (Windows seat, 2026-10-31): a host config that is TRACKED while
+  // holding entries other than agent-bridge's is NOT git-ignored — the file
+  // is the workspace's own, and untracking it is its lead's decision through
+  // the review gate. M5's untracking applies only to files the bridge alone
+  // owns. Each such file gets a WARN naming it.
+  const trackedInGit = (rel) => {
+    try {
+      execFileSync("git", ["-C", ws, "ls-files", "--error-unmatch", "--", rel], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const carriesOthers = (rel) => {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(ws, ...rel.split("/")), "utf8"));
+      const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
+      return Object.keys(servers).some((k) => k !== "agent-bridge");
+    } catch {
+      return false;
+    }
+  };
   const gi = path.join(ws, ".gitignore");
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
   let giNew = cur;
   if (!/^\/?\.agent-bridge\/?$/m.test(giNew)) giNew += `${giNew.endsWith("\n") || giNew === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
   for (const host of hosts) {
     const rel = host.mcpConfig.path;
+    if (trackedInGit(rel) && carriesOthers(rel)) {
+      // #89: tracked and shared — leave .gitignore alone for it and say so.
+      console.error(`agent-bridge: WARN: ${rel} is tracked by git and holds servers other than agent-bridge; left out of .gitignore — this workspace's lead decides, through its own review gate, whether to untrack it`);
+      continue;
+    }
     if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(giNew)) giNew += `${giNew.endsWith("\n") ? "" : "\n"}${rel}\n`;
   }
   if (giNew !== cur) fs.writeFileSync(gi, giNew);
@@ -316,6 +366,14 @@ async function init(ws, opts = {}) {
   // deliberately left out; bob-briefcase's corrected scope, issue #32).
   mergeJson(path.join(ws, ".agent-bridge", "policy.json"), (d) => {
     if (opts.workspaceName) d.workspace = opts.workspaceName;
+    // #89: init writes the policy lead and the worker modes, validated up
+    // front, never overwriting other keys.
+    if (opts.lead !== undefined) d.lead = opts.lead;
+    if (opts.workersGit !== undefined || opts.workersShell !== undefined) {
+      d.workers = { ...(d.workers ?? {}) };
+      if (opts.workersGit !== undefined) d.workers.git = opts.workersGit;
+      if (opts.workersShell !== undefined) d.workers.shell = opts.workersShell;
+    }
     d.initHosts = [...new Set([...(Array.isArray(d.initHosts) ? d.initHosts : []), ...hosts.map((h) => h.id)])];
     if (opts.workspaceName || (opts.handles && opts.handles.length > 0)) {
       d.handles ??= {};
@@ -400,8 +458,21 @@ if (cmd === "init") {
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
     } else if (a === "--hooks") opts.hooks = true; // v0.7.0: owner-only; arms SessionStart + journal hooks
+    // #89: set the policy lead and the worker modes, validated by validatePolicy.
+    else if (a === "--lead") opts.lead = argv[++i];
+    else if (a === "--workers-git") opts.workersGit = argv[++i];
+    else if (a === "--workers-shell") opts.workersShell = argv[++i];
     else if (a === "--json") { /* not for init */ }
     else positional ??= a;
+  }
+  // #89: the worker-command rulebook's decide depends on `lead`, so init warns
+  // when the workspace ends up with no lead set (flag or existing policy).
+  {
+    let existingLead;
+    try { existingLead = JSON.parse(fs.readFileSync(path.join(path.resolve(positional ?? workspace()), ".agent-bridge", "policy.json"), "utf8")).lead; } catch { /* none */ }
+    if ((opts.lead ?? existingLead) === undefined) {
+      console.error("agent-bridge: WARN: no policy lead is set — decide and the update-request authority need one; pass --lead <seat> or set \"lead\" in .agent-bridge/policy.json");
+    }
   }
   const wsDir = path.resolve(positional ?? workspace());
   const reg = await registryFor(wsDir);
@@ -441,50 +512,66 @@ const line = (seat, m) => {
   return `- ${tag} from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`;
 };
 
-// v0.6.8 (M1, layout spec §5): ensure the workspace runtime exists. When
-// <ws>/.agent-bridge/runtime/<version>/ is missing, the legacy home install
-// (~/.agent-bridge, a v0.6.x shared copy) is COPIED into it — never moved, so
-// other workspaces on the machine keep working until each has migrated (the
-// bridge removes the home copy only when no workspace uses it; a later
-// change). Returns the runtime home, or null when no source install exists.
-const ensureRuntime = (wsDir) => {
-  // Source candidates: the legacy shared home install first (the version the
-  // workspace actually runs), else this running CLI's own install.
-  const candidates = [
-    process.env.AGENT_BRIDGE_HOME,
-    path.join(os.homedir(), ".agent-bridge"),
-    HOME_DIR,
-  ].filter(Boolean);
-  for (const src of [...new Set(candidates.map((c) => path.resolve(c)))]) {
-    const srcPkg = path.join(src, "package.json");
-    if (!fs.existsSync(srcPkg)) continue;
-    // The runtime keeps the SOURCE install's own version: the workspace keeps
-    // running the release it ran, and the updater moves it forward from there.
-    const version = JSON.parse(fs.readFileSync(srcPkg, "utf8")).version;
-    if (!version) continue;
-    const home = path.join(wsDir, ".agent-bridge", "runtime", version);
-    if (fs.existsSync(path.join(home, "cli", "agent-bridge.mjs")) || fs.existsSync(path.join(home, "server", "build", "index.js"))) {
-      activeRuntimeVersion = version; // the workspace already runs this release
-      return home;
+// v0.7.3 #102 (owner, 2026-10-31): ensure the workspace runtime exists. An
+// EXISTING workspace with no runtime installs from the newest release tag on
+// the origin, through the updater's own installRuntime — the same path a
+// fresh init uses. The legacy home install (~/.agent-bridge, a v0.6.x shared
+// copy) is NEVER read or copied: it is retired (#103), and an existing
+// workspace that copied it stayed coupled to whatever version another
+// workspace's updater had staged. Holding a workspace at a version is a
+// policy pin (`runtime.pin`), not a home copy. A workspace that already has a
+// runtime keeps it (the updater moves it forward). Returns the runtime home,
+// or null with a clear message when no release is reachable.
+const ensureRuntime = async (wsDir) => {
+  // A workspace that already has any runtime keeps it: the running release is
+  // its own, and the updater (not the repair) moves it forward.
+  const runtimeRoot = path.join(wsDir, ".agent-bridge", "runtime");
+  try {
+    const installed = fs.readdirSync(runtimeRoot)
+      .map((d) => ({ d, pkg: (() => { try { return JSON.parse(fs.readFileSync(path.join(runtimeRoot, d, "package.json"), "utf8")); } catch { return null; } })() }))
+      .filter((x) => x.pkg && x.pkg.name === "agent-bridge" && typeof x.pkg.version === "string" && x.d !== "staging" && x.d !== "previous")
+      .sort((a, b) => requireCjs(path.join(HOME_DIR, "extension", "updater.js")).compareVersions(b.pkg.version, a.pkg.version));
+    if (installed.length > 0) {
+      activeRuntimeVersion = installed[0].pkg.version;
+      return path.join(runtimeRoot, installed[0].d);
     }
-    fs.mkdirSync(path.dirname(home), { recursive: true });
-    fs.cpSync(src, home, {
-      recursive: true,
-      filter: (f) => {
-        // #100: on Windows, cpSync hands the filter long-path names (\\?\C:\...),
-        // which path.relative does not match to src, so rel came out as the whole
-        // path: a source folder named "staging" filtered out everything, and .git
-        // and .agent-bridge/ were never excluded. Strip the prefix first.
-        const plain = f.startsWith("\\\\?\\") ? f.slice(4) : f;
-        const rel = path.relative(src, plain).split(path.sep).join("/");
-        // Never copy the old install's own update scaffolding or gitignored state.
-        return rel !== ".git" && !/^-|\b(staging|previous|aside)/.test(path.basename(rel)) && !rel.startsWith(".agent-bridge/");
-      },
-    });
-    activeRuntimeVersion = version;
-    return home;
+  } catch { /* no runtime root yet */ }
+  // No runtime: install from a release tag (never a home copy). A pin holds
+  // the workspace at the pinned version (#102).
+  let tag = null;
+  try {
+    const pol = JSON.parse(fs.readFileSync(path.join(wsDir, ".agent-bridge", "policy.json"), "utf8"));
+    if (pol?.runtime?.pin && typeof pol.runtime.pin === "string") tag = `v${pol.runtime.pin.replace(/^v/, "")}`;
+  } catch { /* no policy: newest tag */ }
+  const updater = requireCjs(path.join(HOME_DIR, "extension", "updater.js"));
+  const origin = process.env.AGENT_BRIDGE_ORIGIN
+    || (() => {
+      try {
+        return execFileSync("git", ["-C", HOME_DIR, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        return null;
+      }
+    })();
+  if (!origin) {
+    console.error(`agent-bridge: no release origin for the workspace runtime (neither $AGENT_BRIDGE_ORIGIN nor this install's git origin); cannot install into ${wsDir} (#102: never a copy of the retired home install)`);
+    return null;
   }
-  return null;
+  let refs = "";
+  try {
+    refs = execFileSync("git", ["ls-remote", "--tags", "--refs", origin, "v*"], { encoding: "utf8", timeout: 120000, stdio: ["ignore", "pipe", "ignore"], env: updater.cleanEnv() });
+  } catch (e) {
+    console.error(`agent-bridge: cannot reach ${origin} to list release tags (${e instanceof Error ? e.message : String(e)}); cannot install the workspace runtime into ${wsDir} (#102: never a copy of the retired home install)`);
+    return null;
+  }
+  const tags = refs.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => l.slice(l.lastIndexOf("/") + 1));
+  const wanted = tag && tags.includes(tag) ? tag : tag ? null : updater.latestReleaseTag(tags);
+  if (!wanted) {
+    console.error(`agent-bridge: no ${tag ? `tag ${tag} (runtime.pin)` : "release tag"} reachable from ${origin}; cannot install the workspace runtime into ${wsDir} (#102: never a copy of the retired home install)`);
+    return null;
+  }
+  const { home } = await updater.installRuntime(wsDir, wanted, { origin });
+  activeRuntimeVersion = wanted.replace(/^v/, "");
+  return home;
 };
 
 // The repair `doctor --fix` applies, through init's own functions. Shared by
@@ -503,10 +590,10 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
       mb.sendMessage(wsDir, "agent-bridge", "*", `BRIDGE HEALED ${what}`, { subject: "bridge-healed" });
     } catch { /* mailbox may not exist yet */ }
   };
-  // v0.6.8 (M1): migrate before repairing — the regenerated configs point at
-  // the workspace runtime, so it must exist first.
+  // v0.7.3 #102: install the runtime before repairing — the regenerated
+  // configs point at the workspace runtime, so it must exist first.
   configTargetWs = wsDir;
-  const runtimeHome = ensureRuntime(wsDir);
+  const runtimeHome = await ensureRuntime(wsDir);
   // v0.6.8 Part 3: a vendored bridge copy in the workspace tree. The fix
   // repoints the configs (above); the folder itself is the workspace lead's
   // to remove through its own review gate — reported, never deleted.
@@ -662,6 +749,12 @@ else if (cmd === "reload") {
 else if (cmd === "update-check") {
   const seat = me || mb.HUMAN_SEAT;
   out(mb.requestUpdateCheck(ws, seat));
+  process.exit(0);
+}
+// v0.7.3 #86: the plain per-machine status report (any seat; pure reads).
+// agent-bridge status
+else if (cmd === "status") {
+  out(mb.bridgeStatus(ws));
   process.exit(0);
 }
 // #59: interrupt a worker seat and control its queue. With AGENT_BRIDGE_NAME
@@ -922,6 +1015,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

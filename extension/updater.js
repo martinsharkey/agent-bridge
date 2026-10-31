@@ -133,6 +133,28 @@ function run(cmd, args, opts = {}) {
  * injectable so the tests can simulate win32 without a Windows host.
  * Best-effort: never throws.
  */
+/**
+ * #100: the staged smoke suite's files — the release's targeted check
+ * (version, mailbox, front start): the three things a broken release breaks
+ * first. Selected through the test runner's own AB_TEST_FILES env var, so no
+ * second runner exists. The lead's pre-tag gate runs the FULL suite.
+ */
+const SMOKE_TEST_FILES = ["test/agent-bridge.test.ts", "test/workspace.test.ts", "test/front.test.ts"];
+
+/**
+ * #100: the staged run's priority wrap, pure and platform-injectable so the
+ * tests can prove both OS behaviours without spawning. POSIX: `nice -n 10`
+ * (nice(1): "run a program with modified scheduling priority"; 10 is the
+ * conventional "only when nothing else wants the CPU"). Windows: cmd's
+ * `start /b /belownormal /wait` (cmd /? — /belownormal: "start application in
+ * the BELOW NORMAL priority class"). stagedPriority=false disables it.
+ */
+function stagedWrap(cmd, args, { priority = true, platform = process.platform } = {}) {
+  if (!priority) return [cmd, args];
+  if (platform === "win32") return ["cmd", ["/d", "/s", "/c", `start /b /belownormal /wait "" "${cmd}" ${args.map((a) => `"${a}"`).join(" ")}`]];
+  return ["nice", ["-n", "10", cmd, ...args]];
+}
+
 function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
   if (!child || typeof child.pid !== "number") return false;
   try {
@@ -384,8 +406,28 @@ class Updater {
    this.stateFile = o.stateFile ?? (wsRuntime ? runtimeStateFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`));
    this.ws = wsRuntime; // the workspace this runtime belongs to (tests and repair read it)
     this.busy = false;
-    // Build/verify steps run in the staged clone; injectable for tests.
-    this.build = o.build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]];
+    // #100 (owner load concern, 2026-10-31): the staged run a swapper performs
+    // on the owner's machine is the release's TARGETED smoke check, not the
+    // full 467-test suite (which the lead runs before the tag — docs/process/
+    // adlc.md tiers): setup (build + install) plus a small smoke suite
+    // (version, mailbox, front start) selected through AB_TEST_FILES. It runs
+    // at low priority and under a time cap, so it never competes with the
+    // workers for CPU. The full suite remains the lead's pre-tag gate.
+    this.build = o.build ?? [
+      ["npm", ["run", "setup"]],
+      ["npm", ["test", "--", "--log", "tmp/staged-smoke.log"]],
+    ];
+    // #100: the smoke suite's file selection (AB_TEST_FILES, ":"-separated,
+    // the runner's own mechanism) — version, mailbox and the front, the three
+    // things a broken release breaks first.
+    this.smokeFiles = o.smokeFiles ?? SMOKE_TEST_FILES;
+    // #100: staged-run caps. Low priority: `nice` on POSIX (priority 10 =
+    // "run only when nothing else wants the CPU" — nice(1)); Windows
+    // below-normal through cmd's `start /belownormal /wait` wrapper. Time cap:
+    // the whole staged build/test run may not exceed this (default 10 min);
+    // exceeding it aborts the run cleanly through the run() timeout.
+    this.stagedRunTimeoutMs = o.stagedRunTimeoutMs ?? 10 * 60 * 1000;
+    this.stagedPriority = o.stagedPriority ?? true;
     this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
@@ -885,10 +927,20 @@ class Updater {
     // system node. A failing run's output is saved next to the state file and
     // the failing test is named in the broadcast and the state record.
     try {
+      // #100: the staged smoke run — the release's targeted check. AB_TEST_FILES
+      // selects the smoke suite's files (the runner's own env var), the run
+      // gets the time cap, and the priority is lowered (nice on POSIX, start
+      // /belownormal on Windows) so it never freezes the owner's machine
+      // alongside the workers. runOverride sees the UNWRAPPED command (the
+      // tests observe the system node); the wrap is an execution detail.
+      const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: (this.smokeFiles ?? []).join(path.delimiter) };
+      const wrap = (cmd, args) => stagedWrap(cmd, args, { priority: this.stagedPriority });
       for (const [cmd, args] of this.build) {
         const realCmd = cmd === "node" ? systemNode() : cmd;
-        if (this.runOverride) await this.runOverride(realCmd, args, { cwd: this.staging, env: cleanEnv() });
-        else await run.call(this, realCmd, args, { cwd: this.staging, env: cleanEnv() });
+        const [prioCmd, prioArgs] = wrap(realCmd, args);
+        const opts = { cwd: this.staging, env: smokeEnv, timeout: this.stagedRunTimeoutMs };
+        if (this.runOverride) await this.runOverride(realCmd, args, opts);
+        else await run.call(this, prioCmd, prioArgs, opts);
       }
     } catch (e) {
       killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
@@ -1138,6 +1190,7 @@ module.exports = {
   systemNode,
   failingTestName,
   killTree,
+  stagedWrap,
   asideFolders,
   stagedComplete,
   RETRY_STATUS,
@@ -1169,9 +1222,15 @@ module.exports = {
       fs.rmSync(staging, { recursive: true, force: true });
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
+    // #100: the same lighter staged run as the updater's own check — the
+    // release's TARGETED smoke suite (setup + a few files through
+    // AB_TEST_FILES), never the full 467-test suite inside a workspace
+    // install. The lead runs the full suite before the tag.
+    const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: SMOKE_TEST_FILES.join(path.delimiter) };
     for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
       const realCmd = cmd === "node" ? systemNode() : cmd;
-      await runFn(realCmd, args, { cwd: staging, env: cleanEnv() });
+      const [prioCmd, prioArgs] = stagedWrap(realCmd, args);
+      await runFn(prioCmd, prioArgs, { cwd: staging, env: smokeEnv });
     }
     fs.mkdirSync(path.dirname(home), { recursive: true });
     fs.renameSync(staging, home);

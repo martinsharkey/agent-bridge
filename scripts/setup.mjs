@@ -52,3 +52,6 @@ for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/work
   writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/(policy|hosts|workspace|journal|chain|mailbox|resume)\.js"/g, 'from "./$1.mjs"'));
 }
 run("npx", ["--yes", "@vscode/vsce@3", "package", "--no-dependencies", "--skip-license", "-o", "agent-bridge.vsix"], "extension");
+// setup is python-free by construction (owner ruling, 2026-10-31: session-memory
+// is withdrawn from the shipped registry until v0.8.0): no venv, no pip, no
+// python probe — it builds and packages on any machine that has node.

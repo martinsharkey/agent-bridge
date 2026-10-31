@@ -78,7 +78,20 @@ export async function spawnCore(
     stderr: "inherit",
     ...(opts.env ? { env: { ...opts.env } } : {}),
   });
-  const client = new Client({ name: "agent-bridge-front", version: frontVersion() });
+  // #106: the core's seat comes from the AGENT's initialize, never the front's.
+  // client.connect() performs its own initialize handshake with the Client's
+  // clientInfo (dist/esm/client/index.js:274-313), and the core resolves the
+  // seat in oninitialized from THAT handshake (index.ts) — a front named
+  // "agent-bridge-front" there created a phantom seat and mis-attributed the
+  // worker's reports. The Client therefore carries the agent's own clientInfo
+  // (replayed verbatim), falling back to the front's name only before any
+  // agent initialize has been seen (no messages flow until one has).
+  const agentInfo = (initParams as { clientInfo?: { name: string; version?: string } } | null)?.clientInfo;
+  const client = new Client(
+    agentInfo && typeof agentInfo.name === "string" && agentInfo.name
+      ? { name: agentInfo.name, version: agentInfo.version ?? frontVersion() }
+      : { name: "agent-bridge-front", version: frontVersion() },
+  );
   await client.connect(transport); // spawns the child and runs initialize
   // Replay the AGENT's initialize onto the core, so its seat resolution
   // (clientInfo-driven) behaves exactly as a direct connection would.

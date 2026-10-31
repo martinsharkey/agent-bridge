@@ -824,6 +824,89 @@ export function checkFront(ws: string, frontVersion: string): CheckResult {
   return ok("front", `front ${frontVersion}, runtime ${installed}; ${swapNote}`);
 }
 
+// --- #103: nothing bridge-related outside the workspace ----------------------
+
+/**
+ * #93/#103 (owner, 2026-10-31: "files outside this workspace are a secure
+ * breach"): every LIVE seat whose recorded server script resolves outside the
+ * workspace FAILs. The seat's serverScript is written by its own heartbeat
+ * (index.ts seatMeta, from its process.argv), so it names the file actually
+ * running, not what a config claims.
+ */
+export function checkSeatServers(ws: string): CheckResult {
+  const agents = listAgents(ws);
+  const outside = agents.filter((a) => a.alive && a.serverScript && path.resolve(a.serverScript) !== ws && !path.resolve(a.serverScript).startsWith(ws + path.sep));
+  if (outside.length > 0) {
+    return fail(
+      "seat-servers",
+      `${outside.length} live seat(s) run bridge code from outside the workspace: ${outside.map((a) => `${a.name} (${a.serverScript})`).join(", ")}`,
+      "run agent-bridge doctor --fix to point every config at <workspace>/.agent-bridge/runtime/, then restart the agents; the bridge never runs from a shared home install (#103)",
+    );
+  }
+  return ok("seat-servers", agents.length ? `every live seat's server runs from this workspace (${agents.filter((a) => a.alive).length} live)` : "no seats registered yet");
+}
+
+/**
+ * #99/#103: the updater's state, lock, staging and previous folders must live
+ * under the workspace runtime; anything bridge-related beside a home install
+ * FAILs. `home` is the live clone the updater runs against (DoctorInput.home),
+ * and the legacy scaffolding paths are the ones updater.js itself computes for
+ * a non-workspace home (`.<base>-update-state.json`, `-staging`, `-previous`
+ * beside it) — reused here by name, never a second list.
+ */
+export function checkBridgeStatePaths(ws: string, home: string): CheckResult {
+  // The updater home the DOORBELL would use for this workspace: its own
+  // runtime's folder when one is installed (startUpdater), else the passed
+  // `home` (a fallback the doorbell no longer takes — exactly the breach #103
+  // FAILs). The CLI's own tree (DoctorInput.home when no runtime exists) is
+  // not the workspace's updater; the runtime's absence is the failure.
+  const newest = newestRuntimeRelease(ws);
+  const resolved = path.resolve(newest ?? home);
+  const inside = resolved === ws || resolved.startsWith(ws + path.sep);
+  if (!inside) {
+    // The updater's own home is outside the workspace: every path it writes
+    // (state, lock, staging, previous) lands outside too. Name them from the
+    // updater's own layout rules.
+    const dir = path.dirname(resolved);
+    const base = path.basename(resolved);
+    const strays = [
+      path.join(dir, `.${base}-update-state.json`),
+      path.join(dir, `.${base}-update.lock`),
+      path.join(dir, `${base}-staging`),
+      path.join(dir, `${base}-previous`),
+    ].filter((p) => fs.existsSync(p));
+    return fail(
+      "bridge-state",
+      `the bridge's live install is ${resolved}, outside the workspace${strays.length ? `, with state beside it: ${strays.join(", ")}` : ""}`,
+      "run agent-bridge doctor --fix to install the workspace runtime and repoint every config at it; the updater's state, lock, staging and previous folders then live under <workspace>/.agent-bridge/runtime/ (#99, #103)",
+    );
+  }
+  return ok("bridge-state", newest ? "the bridge's state and update folders live under this workspace's runtime" : "no workspace runtime yet; nothing to update outside it");
+}
+
+/**
+ * #102/#103: ~/.agent-bridge is RETIRED. While it still exists doctor WARNs
+ * (never deletes it — the owner removes it himself, per the ruling); the fix
+ * repoints every config and process off it. `env` defaults to process.env.
+ */
+export function checkLegacyHome(env: NodeJS.ProcessEnv = process.env): CheckResult {
+  const home = homeFor(env, process.platform);
+  const legacy = path.join(home, ".agent-bridge");
+  if (fs.existsSync(legacy)) {
+    return warn(
+      "legacy-home",
+      `a retired shared bridge install still exists at ${legacy}`,
+      `run agent-bridge doctor --fix in every workspace on this machine to point its configs at its own runtime, then remove ${legacy} yourself (the bridge never deletes it)`,
+    );
+  }
+  return ok("legacy-home", `no shared bridge install at ${legacy}`);
+}
+
+// session-memory is withdrawn from the shipped registry until v0.8.0 (owner
+// ruling, 2026-10-31), so there is no python runtime to check here. The
+// venv check was removed with it; v0.8.0 reinstates it with search and an
+// owner-approved embedding model.
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
@@ -831,6 +914,9 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMcpConfigs(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
+    checkSeatServers(ws),
+    checkBridgeStatePaths(ws, input.home ?? input.repo),
+    checkLegacyHome(input.env ?? process.env),
     checkDoorbellLive(ws, input.repo),
     checkIpcVars(input.env ?? process.env),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),

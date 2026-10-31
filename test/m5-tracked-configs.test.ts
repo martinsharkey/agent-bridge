@@ -52,8 +52,26 @@ describe("v0.6.8 Part 5 (M5): committed host configs with home paths", () => {
   });
 
   it("doctor --fix regenerates the file with no home path, git-ignores it, and removes it from the index without deleting it", () => {
+    // #102: the regenerated config points at the workspace runtime, which the
+    // fix installs from a release tag on a local origin (never a home copy).
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-m5-origin-"));
+    const origin = path.join(base, "origin.git");
+    const work = path.join(base, "work");
+    git(base, "init", "-q", "--bare", "-b", "main", origin);
+    git(base, "clone", "-q", origin, work);
+    const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+    fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "agent-bridge", version, scripts: { setup: "node -e 0", test: "node -e 0" } }));
+    fs.mkdirSync(path.join(work, "server", "build"), { recursive: true });
+    fs.mkdirSync(path.join(work, "cli"), { recursive: true });
+    fs.writeFileSync(path.join(work, "server", "build", "index.js"), "// server");
+    fs.writeFileSync(path.join(work, "server", "build", "front.js"), "// front");
+    fs.writeFileSync(path.join(work, "cli", "agent-bridge.mjs"), "// cli");
+    git(work, "add", "-A");
+    git(work, "commit", "-qm", `release ${version}`);
+    git(work, "tag", `v${version}`);
+    git(work, "push", "-q", "--tags", "origin", "HEAD:main");
     const ws = trackedWorkspace();
-    const r = runCli(ws, ["doctor", "--fix"]);
+    const r = runCli(ws, ["doctor", "--fix"], { AGENT_BRIDGE_ORIGIN: origin });
     // The file is regenerated: no ${HOME}, points at the workspace runtime.
     const text = fs.readFileSync(path.join(ws, ".mcp.json"), "utf8");
     assert.ok(!text.includes("${HOME}"), `no home path: ${text}`);

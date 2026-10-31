@@ -11,7 +11,7 @@ agent-bridge maintains two registries, each with a distinct job:
 | Catalogue | File | What it describes |
 |---|---|---|
 | **Agent host catalogue** | `hosts/registry.json` | IDE/agent clients that connect to the bridge (Claude Code, Zoo Code, IBM Bob, VS Code, ...) |
-| **MCP server catalogue** | `registry/` | MCP servers a workspace can pull from (session-memory, backlog, future tools) |
+| **MCP server catalogue** | `registry/` | MCP servers a workspace can pull from (backlog, future tools; session-memory is withdrawn until v0.8.0) |
 
 These are complementary. The host catalogue describes *who* connects; the server catalogue describes *what tools* they use.
 

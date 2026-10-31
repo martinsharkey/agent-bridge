@@ -52,6 +52,8 @@ export const BRIDGE_TOOLS: readonly string[] = [
   // window, over the bridge (lead or human seat only, audited).
   "reload",
   "update_check",
+  // v0.7.3 #86: the plain per-machine status report over the bridge.
+  "status",
   // v0.6.6: the lead decides a worker's pending approval (hash-guarded).
   "decide",
   // #59: interrupt a worker and control its queue.
