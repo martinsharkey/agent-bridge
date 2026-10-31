@@ -332,4 +332,18 @@ describe("D: the two #32 doctor WARNs", () => {
     assert.match(hit.detail, /ZOO_CODE_IPC_SOCKET_PATH/);
     assert.match(hit.fix, /owner/);
   });
+
+  it("gives the fix in the host platform's own terms for session-wide IPC variables", async () => {
+    // On Windows the variable is a user environment variable; launchctl does not
+    // exist there, so the macOS instructions are wrong advice.
+    const doctor = await import(pathToFileURL(path.join(root, "server", "build", "doctor.js")).href);
+    const env = { HOME: "/x", ROO_CODE_IPC_SOCKET_PATH: "opstrading-zoo" };
+    const win = doctor.checkIpcVars(env, "win32");
+    assert.strictEqual(win.status, "WARN");
+    assert.doesNotMatch(win.fix, /launchctl/);
+    assert.match(win.fix, /Environment Variables/);
+    assert.match(win.fix, /owner/);
+    const mac = doctor.checkIpcVars(env, "darwin");
+    assert.match(mac.fix, /launchctl unsetenv/);
+  });
 });

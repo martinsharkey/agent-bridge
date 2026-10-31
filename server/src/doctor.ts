@@ -621,18 +621,18 @@ export function sessionEnvVar(name: string, env?: NodeJS.ProcessEnv): string | u
  * so two editor sessions can end up sharing (or fighting over) one IPC socket.
  * That is the owner's machine setting; agents must not change it.
  */
-export function checkIpcVars(env: NodeJS.ProcessEnv = process.env): CheckResult {
+export function checkIpcVars(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): CheckResult {
   const hits: string[] = [];
   for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {
     const v = sessionEnvVar(name, env);
     if (v) hits.push(`${name}=${v}`);
   }
   if (hits.length > 0) {
-    return warn(
-      "ipc-vars",
-      `session-wide: ${hits.join("; ")}`,
-      `these are set for the whole login session (launchctl setenv on macOS). Ask the owner to unset them (launchctl unsetenv <NAME>) and set them per-window instead; agents must not change session settings`
-    );
+    // Windows has no launchctl: there the variable is a user environment variable.
+    const fix = platform === "win32"
+      ? `these are set for the whole Windows user session (a user environment variable). Ask the owner to remove them (Settings → System → About → Advanced system settings → Environment Variables), then fully restart the editor, and set them per-window instead; agents must not change session settings`
+      : `these are set for the whole login session (launchctl setenv on macOS). Ask the owner to unset them (launchctl unsetenv <NAME>) and set them per-window instead; agents must not change session settings`;
+    return warn("ipc-vars", `session-wide: ${hits.join("; ")}`, fix);
   }
   return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");
 }
