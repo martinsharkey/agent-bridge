@@ -1,0 +1,17 @@
+project_name: "Fixture board (conforming)"
+default_status: "Backlog"
+statuses: ["Backlog", "To Do", "In Progress", "In Review", "Done"]
+labels: ["gate", "adlc-plan", "adlc-build", "adlc-test-release", "adlc-deploy", "adlc-operate", "adlc-monitor", "blocked", "needs-approval", "resolution-wont-do", "resolution-duplicate"]
+types: ["bug", "feature", "enhancement", "task", "chore", "docs", "spike", "epic"]
+definition_of_done:
+  - "Acceptance criteria have linked observed evidence; unverified claims are labelled."
+  - "An independent reviewer has checked the owned changes and recorded findings."
+  - "Required owner approval is recorded; task status alone grants no authority."
+date_format: yyyy-mm-dd
+auto_open_browser: false
+remote_operations: false
+auto_commit: false
+filesystem_only: true
+bypass_git_hooks: false
+check_active_branches: false
+task_prefix: "T"
