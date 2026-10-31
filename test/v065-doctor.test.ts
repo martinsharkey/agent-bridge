@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 import { loadRegistry, toolsList } from "../server/src/hosts.js";
 import { findMcpEntries, checkMcpConfigs, checkAlwaysAllow, findInstalledVsix } from "../server/src/doctor.js";
 // #50's new export, imported lazily so its absence fails only its own tests.
@@ -26,7 +27,7 @@ const host = (id: string) => {
 };
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
-const ws = (prefix: string) => (() => { const w = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return w; })();
+const ws = (prefix: string) => (() => { const w = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); seedRuntime(w); return w; })(); // #100: seeded, so no real release install
 
 describe("#50: the MCP home variable resolves on Windows (USERPROFILE)", () => {
   it("expandConfigPathForHost resolves ${HOME} with USERPROFILE when HOME is unset (Windows rules)", () => {

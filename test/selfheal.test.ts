@@ -56,6 +56,7 @@ function makeWs() {
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(TESTFORK_POLICY));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.5", hosts: ["testfork"], at: new Date().toISOString() }));
   fs.mkdirSync(path.join(ws, ".testfork"), { recursive: true });
+  seedRuntime(ws); // #100: a seeded runtime, so doctor --fix never does a real release install
   return ws;
 }
 
@@ -155,6 +156,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
     const ws = tmpWs();
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "bare" }));
+    seedRuntime(ws); // #100: no real release install inside a unit test
     const r = runCli(ws, ["doctor", "--fix"]);
     assert.match(r.out, /no hosts recorded.*run agent-bridge init/);
     assert.ok(!fs.existsSync(path.join(ws, ".mcp.json")), "nothing was written");

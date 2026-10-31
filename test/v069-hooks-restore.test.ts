@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { seedRuntime } from "./helpers/seed-runtime.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
@@ -28,6 +29,7 @@ function ws() {
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(w, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "hk", initHosts: ["claude-code", "ibm-bob"] }));
   fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.9", hosts: ["claude-code", "ibm-bob"], at: new Date().toISOString(), via: "init" }));
+  seedRuntime(w); // #100: a seeded runtime, so doctor --fix never does a real release install
   return w;
 }
 

@@ -104,13 +104,17 @@ function run(cmd, args, opts = {}) {
     cmd = `${cmd}.cmd`;
     opts = { shell: true, ...opts };
   }
+  // #100: lowPriority, setPriority and log are this helper's own options, not execFile's.
+  const { lowPriority, setPriority, log, ...execOpts } = opts;
   return new Promise((resolve, reject) => {
     // v0.7.0 Part 2 (#54): remember the child so killTree can take down the
     // staged test run's tree before a staging cleanup.
-    this._lastRunChild = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
+    const child = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: execOpts.timeout ?? 15 * 60 * 1000, ...execOpts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));
       else resolve(stdout.toString());
     });
+    if (this) this._lastRunChild = child;
+    if (lowPriority) lowerPriority(child, { setPriority, log });
   });
 }
 
@@ -145,17 +149,31 @@ function run(cmd, args, opts = {}) {
 const SMOKE_TEST_FILES = ["test/agent-bridge.test.ts", "test/workspace.test.ts", "test/front.test.ts"];
 
 /**
- * #100: the staged run's priority wrap, pure and platform-injectable so the
- * tests can prove both OS behaviours without spawning. POSIX: `nice -n 10`
- * (nice(1): "run a program with modified scheduling priority"; 10 is the
- * conventional "only when nothing else wants the CPU"). Windows: cmd's
- * `start /b /belownormal /wait` (cmd /? — /belownormal: "start application in
- * the BELOW NORMAL priority class"). stagedPriority=false disables it.
+ * #100: lower a staged-run child's priority with Node's own API. Node docs,
+ * "OS: os.setPriority([pid, ]priority)" and "os.constants.priority",
+ * https://nodejs.org/docs/latest-v20.x/api/os.html (read 2026-10-31):
+ * PRIORITY_BELOW_NORMAL "corresponds to BELOW_NORMAL_PRIORITY_CLASS on
+ * Windows, and a nice value of 10 on all other platforms", and the docs advise
+ * passing the constants. This replaces the earlier `nice` / cmd `start
+ * /belownormal /wait` wrappers: under execFile the Windows one never returned
+ * (Node escapes the quotes in cmd's /c line) and, once quoted verbatim, it
+ * reported a failing step's exit code as 0. The docs name no errors the call
+ * throws, so a refusal is logged once and the run carries on: priority never
+ * fails a run. A grandchild started before the call keeps normal priority.
  */
-function stagedWrap(cmd, args, { priority = true, platform = process.platform } = {}) {
-  if (!priority) return [cmd, args];
-  if (platform === "win32") return ["cmd", ["/d", "/s", "/c", `start /b /belownormal /wait "" "${cmd}" ${args.map((a) => `"${a}"`).join(" ")}`]];
-  return ["nice", ["-n", "10", cmd, ...args]];
+let priorityWarned = false;
+function lowerPriority(child, { setPriority = os.setPriority, log = () => {} } = {}) {
+  if (!child || typeof child.pid !== "number") return false;
+  try {
+    setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    return true;
+  } catch (e) {
+    if (!priorityWarned) {
+      priorityWarned = true;
+      log(`could not lower the staged run's priority (${e instanceof Error ? e.message : String(e)}); it runs at normal priority`);
+    }
+    return false;
+  }
 }
 
 function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
@@ -424,13 +442,14 @@ class Updater {
     // the runner's own mechanism) — version, mailbox and the front, the three
     // things a broken release breaks first.
     this.smokeFiles = o.smokeFiles ?? SMOKE_TEST_FILES;
-    // #100: staged-run caps. Low priority: `nice` on POSIX (priority 10 =
-    // "run only when nothing else wants the CPU" — nice(1)); Windows
-    // below-normal through cmd's `start /belownormal /wait` wrapper. Time cap:
+    // #100: staged-run caps. Low priority: each staged step's process gets
+    // os.setPriority(PRIORITY_BELOW_NORMAL) (lowerPriority; setPriority is
+    // injectable for tests). Time cap:
     // the whole staged build/test run may not exceed this (default 10 min);
     // exceeding it aborts the run cleanly through the run() timeout.
     this.stagedRunTimeoutMs = o.stagedRunTimeoutMs ?? 10 * 60 * 1000;
     this.stagedPriority = o.stagedPriority ?? true;
+    this.setPriority = o.setPriority ?? os.setPriority;
     this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
@@ -932,18 +951,16 @@ class Updater {
     try {
       // #100: the staged smoke run — the release's targeted check. AB_TEST_FILES
       // selects the smoke suite's files (the runner's own env var), the run
-      // gets the time cap, and the priority is lowered (nice on POSIX, start
-      // /belownormal on Windows) so it never freezes the owner's machine
-      // alongside the workers. runOverride sees the UNWRAPPED command (the
-      // tests observe the system node); the wrap is an execution detail.
+      // gets the time cap, and its process gets below-normal priority
+      // (lowerPriority: os.setPriority) so it never freezes the owner's machine
+      // alongside the workers. runOverride sees the command as it is run (the
+      // tests observe the system node).
       const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: (this.smokeFiles ?? []).join(path.delimiter) };
-      const wrap = (cmd, args) => stagedWrap(cmd, args, { priority: this.stagedPriority });
       for (const [cmd, args] of this.build) {
         const realCmd = cmd === "node" ? systemNode() : cmd;
-        const [prioCmd, prioArgs] = wrap(realCmd, args);
         const opts = { cwd: this.staging, env: smokeEnv, timeout: this.stagedRunTimeoutMs };
         if (this.runOverride) await this.runOverride(realCmd, args, opts);
-        else await run.call(this, prioCmd, prioArgs, opts);
+        else await run.call(this, realCmd, args, { ...opts, lowPriority: this.stagedPriority, setPriority: this.setPriority, log: (m) => this.log(m) });
       }
     } catch (e) {
       killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
@@ -1193,7 +1210,7 @@ module.exports = {
   systemNode,
   failingTestName,
   killTree,
-  stagedWrap,
+  lowerPriority,
   asideFolders,
   stagedComplete,
   RETRY_STATUS,
@@ -1232,8 +1249,7 @@ module.exports = {
     const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: SMOKE_TEST_FILES.join(path.delimiter) };
     for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
       const realCmd = cmd === "node" ? systemNode() : cmd;
-      const [prioCmd, prioArgs] = stagedWrap(realCmd, args);
-      await runFn(prioCmd, prioArgs, { cwd: staging, env: smokeEnv });
+      await runFn(realCmd, args, { cwd: staging, env: smokeEnv, lowPriority: true });
     }
     fs.mkdirSync(path.dirname(home), { recursive: true });
     fs.renameSync(staging, home);
