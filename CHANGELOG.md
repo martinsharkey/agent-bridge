@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.2 (2026-10-31) — Windows workspace runtime install
+
+- **The runtime copy works on Windows (#100):** `fs.cpSync` hands its filter long-path names (`\\?\C:\...`) on Windows, so the copy filter in `ensureRuntime` (cli/agent-bridge.mjs) compared the wrong paths. A source folder named `staging`, where `installRuntime` stages, was filtered out entirely, so every staged test run failed `test/vendored-copy.test.ts`, and the `.git` and `.agent-bridge/` exclusions never applied. The filter now strips the prefix first. A new test migrates a home install and checks `.git` is not copied; it is red without the fix on Windows.
+
 ## 0.7.1 (2026-10-31) — Windows can install 0.7.0's features
 
 A test-only hotfix: v0.7.0's own tests failed on Windows (#100: 4 failed, 1 cancelled), so no Windows updater could install it. The product code is unchanged from 0.7.0.
@@ -31,11 +35,11 @@ The bridge updates itself without losing its place (owner, 2026-10-25: "It is su
 - **A fresh workspace installs its runtime from the newest release tag, never a home copy (#81, aad637e, 589f9ae, a98da6f):** with no reachable tag, `init` fails clearly. The README describes the per-workspace install.
 - **writeAtomic retries a locked rename (#54, 3464881):** it retries on EPERM or EBUSY, then fails naming the file; stale tmp files are swept.
 - **Tests:** spawned TypeScript children reuse the runner's tsx loader, which fixes a clean clone on Windows (#63, 03ab5b4); a flaky shim-update test now polls instead of sleeping (#83, a42e2ad).
-- **The worker-command rulebook (#62):** `rules/worker-commands.md` revision 7, sha256 a5a7fa6a…, approved by the owner on 2026-10-31. It ships as a document; the code that applies it to each worker comes in 0.7.2.
+- **The worker-command rulebook (#62):** `rules/worker-commands.md` revision 7, sha256 a5a7fa6a…, approved by the owner on 2026-10-31. It ships as a document; the code that applies it to each worker comes in 0.7.3.
 - **Includes 0.6.6, the lead's `decide` (7509e33),** which wasn't released on its own.
 
 Not in this release:
-- #62 applying the rulebook, and #84 attaching the doorbell without a reload: built, under review, coming in 0.7.2.
+- #62 applying the rulebook, and #84 attaching the doorbell without a reload: built, under review, coming in 0.7.3.
 - Meaning search and recall (plan Tasks 7 to 10): the owner approved the embedding dependency on 2026-10-31; coming in 0.8.0.
 
 ## 0.6.9 (2026-10-30) — close the v0.7.0 stage 1 review gaps
