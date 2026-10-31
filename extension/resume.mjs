@@ -64,10 +64,14 @@ export function readForResume(ws, seat) {
         }
         offset += Buffer.byteLength(line, "utf8") + 1;
     }
-    // Merge: keep the latest offset per task.
+    // Merge: keep the FIRST offset per task (the smallest), so the next read
+    // starts at the task's beginning, never past it (v0.6.9 Part 2).
     const byTask = new Map();
-    for (const e of [...idx, ...newIdx])
-        byTask.set(e.task, e);
+    for (const e of [...idx, ...newIdx]) {
+        const cur = byTask.get(e.task);
+        if (!cur || e.offset < cur.offset)
+            byTask.set(e.task, e);
+    }
     try {
         fs.writeFileSync(idxFile(ws, seat), JSON.stringify([...byTask.values()]));
     }
@@ -127,9 +131,19 @@ export function buildResume(entries, opts = {}) {
         const goal = open.get(t);
         goalsLines.push(`- ${goal.text}${t ? ` (task ${t})` : ""}`);
         const onTask = entries.filter((e) => e.task === t && e.kind !== "goal");
-        const lastNote = [...onTask].reverse().find((e) => e.source === "agent" && ["decision", "promise", "step"].includes(e.kind));
+        // Spec §4.1: "Open goals — status, latest decisions and promises, the
+        // agent's own next step (else the last observed step)". Each of decision
+        // and promise shows its LATEST entry on the goal (a same-kind note that a
+        // later one superseded is left out — Part 3 pins this); then the next
+        // step: the agent's own last step, else the last observed step.
+        for (const kind of ["decision", "promise"]) {
+            const last = [...onTask].reverse().find((e) => e.source === "agent" && e.kind === kind);
+            if (last)
+                goalsLines.push(`  ${kind}: ${last.text}`);
+        }
+        const lastAgentStep = [...onTask].reverse().find((e) => e.source === "agent" && e.kind === "step");
         const lastStep = [...onTask].reverse().find((e) => e.kind === "step");
-        const next = lastNote ?? lastStep;
+        const next = lastAgentStep ?? lastStep;
         if (next)
             goalsLines.push(`  next: ${next.text}`);
         for (const e of onTask) {
