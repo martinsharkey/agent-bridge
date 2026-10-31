@@ -86,16 +86,82 @@ New install kind in `registry/tools.json`: the bridge **never installs, bundles 
 
 The floors are the versions one machine reports, and the owner confirmed them on 2026-10-31.
 
-### 3.5 Source library (stage 2, separate PR) — **NEEDS OWNER**
+### 3.5 Source library (stage 2, separate PR) — **approved by the owner, 2026-10-31**
 
-A new registry server `registry/source-library/` for corpus retrieval, distinct from `session-memory`.
+**Owner rulings (2026-10-31):**
+- The route: the owner chose "Yes, generalise innovox-evidence (Recommended)". `innovox-devref` is the same server.
+- The scope: "local read populated with the sources i provided you with and agents adhering to workspace rulles", and this comes before any other work in the requesting workspace.
 
-- **Data in the workspace:** source files under the workspace's own sources folder; index under `<workspace>/.agent-bridge/source-library/` (git-ignored). Nothing in agent-bridge.
-- **Catalogue** `<workspace>/sources/catalogue.json`, one entry per source: `id`, `title`, `edition` (translator, publisher, year), `version`, `licence`, `url`, `retrieved` (date), `sha256`, `lastLine`, `form` (`full-text` | `read-log`). Copyrighted editions are `read-log` only: the location, the passages consulted and notes, never the text (owner rules §5).
-- **Tools:** `search_text(query)` (exact text, with the passage reference), `search_meaning(query)`, `get(id, ref)`, `catalogue()`. Every hit returns its catalogue entry so the writer cites edition and licence.
-- **Exact-text search** can ship first with no new dependency, if the workspace interpreter's `sqlite3` has FTS5 (to verify).
-- **Meaning search** reuses the embedding decision already pending for hot-load Tasks 7–10. This bundle does not choose a second model. Until that is approved, `catalogue()` and `search_meaning` report the gap plainly.
-- **Prior art first (owner rules §3, no shadow tools):** bob-briefcase reports two existing owner corpus servers: `innovox-devref` (`query_corpus`, `export_evidence_pack`, `verify_ledger`, handback validation) and `innovox-evidence` (named by hot-load plan Task 10 for meaning search). Stage 2 generalises one of them into the registry rather than building a new server. Until the owner chooses which, and grants read access to its repo, stage 2 is fixed at the interface only: catalogue fields, exact-text search, and meaning search through the pending embedding decision.
+**Prior art, read in full (owner rules §2)**
+- Repository and commit: agenticsquadtemplate @ `21005dbb69592cf32cedb10e4704eacf37534172` (2026-10-25), folder `.bob/mcp-servers/innovox-evidence/`. It is read-only and its code is not copied; stage 2 rebuilds it in this registry.
+- Files read, every line, with sha256:
+
+  | File | Lines | sha256 |
+  |---|---|---|
+  | `package.json` | 17 | `246bd6e0…` |
+  | `tsconfig.json` | 15 | `032ef46f…` |
+  | `src/index.ts` | 309 | `e5e9fba2…` |
+  | `src/corpus.ts` | 394 | `82ab4ce5…` |
+  | `src/validator.ts` | 123 | `d7fc7d7d…` |
+  | `src/ledger.ts` | 256 | `18a14158…` |
+  | `src/evidence-pack.ts` | 229 | `b98709fa…` |
+  | `src/hooks/ledger-hook.ts` | 218 | `d1ab7285…` |
+
+- `package-lock.json` was checked only for its two runtime versions (`@modelcontextprotocol/sdk` 1.32.1, `zod` 3.25.76), not read in full.
+
+**What is reused, and from where**
+
+| Part | Source @21005db | Change |
+|---|---|---|
+| Heading chunker with fence handling, slug-path chunk ids and per-chunk sha256 | `corpus.ts:62-152` | none |
+| Corpus-root loader: `sources.json` (array or `{sources}`), relative paths only, no `..`, no symlinks, first duplicate id wins with a warning | `corpus.ts:235-295` | roots come from configuration (below); the plugin and vault discovery is dropped |
+| BM25 (k1 1.5, b 0.75, deterministic tie-break) | `corpus.ts:331-394` | **new Unicode tokenizer** (below) |
+| Citation format `[S:<source>#<chunk>@<8 hex>]`, the validator, `[UNVERIFIED]` counting | `validator.ts` (whole) | none |
+| Hash-chained ledger with lock, verify and canonical JSON | `ledger.ts` (whole) | path `<ws>/.agent-bridge/source-library/ledger.jsonl`; payload capture from configuration, not an `INNOVOX_*` env var; `mode` from configuration |
+| MCP tools `query_corpus`, `validate_handback`, `record_handback`, `verify_ledger` | `index.ts:126-270` | names and descriptions made generic |
+
+**What is not carried over**
+- `.bob/plugins` discovery and the brand profile (`index.ts:50-73`): product-specific.
+- The customer vault (`corpus.ts:186-216`, `evidence-pack.ts` vault logic): product-specific.
+- `ledger-hook.ts`: agent-bridge already journals tool calls (v0.7.0 journal), so a second hook would be a shadow tool.
+- `export_evidence_pack`: deferred. It is not needed for a source library and can come later as its own item.
+
+**Required changes**
+1. **Unicode tokenizer.**
+   - The problem: `tokenize` at `corpus.ts:334-336` keeps only `[a-z0-9]`. A heading such as "Ālaya-vijñāna" is indexed as `laya vij ana`, and Chinese or Coptic text yields no tokens at all.
+   - The new tokenizer:
+     - normalises to NFC, then makes a folded copy (NFKD, combining marks removed, lower-cased);
+     - indexes `\p{L}\p{N}` runs from both forms;
+     - indexes Han, Hiragana, Katakana and Hangul one character at a time, plus adjacent bigrams.
+   - The result: "alaya", "Ālaya" and "ālaya" all find the same chunk.
+   - This is retrieval only and drives no decision. It is listed here because owner rules §3 count text matching.
+2. **Exact-phrase search.**
+   - A new tool, `search_text(phrase, limit)`: case-insensitive, NFC-normalised, a literal substring over chunk text, also matched against the folded form.
+   - Every hit returns its citation and catalogue entry.
+   - This is the "exact text" half of owner rules §4.
+3. **Configuration, not hard-coding.**
+   - Corpus roots are listed in the workspace's `.workspace-profile.json` registry entry (`{ "id": "source-library", "roots": ["<relative dir>"] }`). Each root must resolve inside the workspace; one that escapes is skipped with a warning.
+   - The server takes `--workspace`, like `session-memory`.
+4. **Catalogue fields.**
+   - `sources.json` entries gain `edition`, `version`, `url`, `retrieved`, `sha256`, `lastLine` and `form` (`full-text` | `read-log`).
+   - At load, a `sha256` that does not match the file is a warning in the index, and `doctor` reports it as FAIL.
+   - A `read-log` source holds the reader's own notes and passage locations, never copyrighted text. Hits are marked `form: read-log`.
+5. **Meaning search: an open gap.**
+   - `search_meaning` is registered and returns `{ gap: "meaning search not built: needs the owner's embedding decision (hot-load Tasks 7–10)" }`.
+   - `catalogue()` reports the same gap.
+   - No model is chosen here.
+6. **Dependencies: none new.**
+   - The server builds against agent-bridge's own `@modelcontextprotocol/sdk` (^1.32.1) and `zod` (^4.6.7).
+   - innovox-evidence locked `zod` 3.25.76, so input schemas follow the `zod` 4 usage already in `server/src`.
+   - No second `node_modules`.
+   - It is built by `npm run setup`.
+7. **The registry entry.**
+   - `registry/source-library/manifest.json` (runtime `node`, `startArgs` `--workspace ${workspace}`, `dataPath` `.agent-bridge/source-library`), a README following `registry/README.md`, and a self-test that uses a temporary workspace.
+   - The README table in `registry/README.md` gets a row.
+
+**Data stays in the workspace.**
+- The source texts, read logs and `sources.json` belong to each workspace.
+- agent-bridge ships only the server and invented test data.
 
 ## 4. Test list (each seen failing before its change)
 
@@ -118,6 +184,12 @@ A new registry server `registry/source-library/` for corpus retrieval, distinct 
 13. A `read-log` source never returns stored text, only its location and notes.
 14. A catalogue entry whose file sha256 no longer matches is reported by `doctor` as FAIL.
 15. With no approved embedding model, `search_meaning` reports the open gap and `search_text` still works.
+16. Tokenizer: with invented text, "Ālaya", "alaya" and "ĀLAYA" each find the same chunk; a heading "Ériu" is found by "eriu"; a Han-only chunk is found by a two-character query; ASCII results are unchanged from the original BM25 on an invented English corpus.
+17. `search_text` finds an exact phrase containing diacritics and punctuation, and does not match across chunk boundaries.
+18. A root in the profile that resolves outside the workspace is skipped with a warning; absolute paths, `..` and symlinks are rejected as in the original loader (ported tests).
+19. Citations: `validate_handback` passes a fresh citation, reports `stale_hash` after the chunk text changes, and `unknown_source` for an id not in the catalogue (ported tests).
+20. Ledger: append, verify, a truncated last line and a tampered entry each report as in the original (ported tests); the ledger file is under `.agent-bridge/source-library/`.
+21. The server builds and runs with agent-bridge's own `@modelcontextprotocol/sdk` and `zod` and adds nothing to any `package.json`; `noliterals`, `client-terms` and `sweep-hardcoding` stay clean.
 
 **Gate:** `npm run setup`, `npm test` on Node 24, `npx -y -p node@20.12.2 npm test -- --log tmp/gate-node20.txt`; result lines go in the PR description.
 
@@ -129,6 +201,8 @@ A new registry server `registry/source-library/` for corpus retrieval, distinct 
 | 1a | ~~`systemToolVersion`.~~ Approved 2026-10-31. | — |
 | 1b | ~~Licence reasoning.~~ Approved 2026-10-31. | — |
 | 2 | ~~`minVersion` floors.~~ Approved 2026-10-31. | — |
-| 3 | Approve stage 2 and its tie to the pending embedding decision (§3.5). | Owner |
-| 4 | Which existing corpus server stage 2 generalises (`innovox-devref` or `innovox-evidence`), and read access to its repo (§3.5). | Owner |
+| 3 | ~~Approve stage 2.~~ Approved 2026-10-31; meaning search stays an open gap until the embedding decision. | — |
+| 4 | ~~Which corpus server.~~ innovox-evidence, chosen 2026-10-31; its source was read at `21005db`. | — |
+| 6 | The embedding model for meaning search, the one decision shared with hot-load Tasks 7–10. | Owner |
+| 7 | Whether `export_evidence_pack` is wanted in the source library later. | Owner |
 | 5 | ~~Whether `python3` belongs here.~~ Resolved by bob-briefcase, 2026-10-31: a `system` registry entry like pandoc; "registry = what exists and its version; policy = what is allowed." | — |
