@@ -154,10 +154,15 @@ describe("v0.7.0 Task 14: swap on update (updater level)", () => {
       applyDoorbell: null, // no swap path: the shim changed, the VSIX+reload path applies
     });
     const checking = u.check();
-    // While the Claude seat is busy, no reload happens...
-    await sleep(300);
+    // While the Claude seat is busy, no reload happens... #83: poll for the
+    // waiting-idle state instead of a fixed sleep — check() does real git work
+    // (fetch, staging clone, reset) before waitIdle() ever writes the state
+    // file, and that work can take longer than any fixed delay.
+    await until(() => {
+      try { return JSON.parse(fs.readFileSync(u.stateFile, "utf8")).status === "waiting-idle"; } catch { return false; }
+    }, 20000);
     assert.ok(!events.some((e) => e.startsWith("reload ")), "no reload while a Claude seat is busy");
-    assert.strictEqual(u.stateFile && JSON.parse(fs.readFileSync(u.stateFile, "utf8")).status, "waiting-idle", "the wait is recorded for doctor");
+    assert.strictEqual(JSON.parse(fs.readFileSync(u.stateFile, "utf8")).status, "waiting-idle", "the wait is recorded for doctor");
     // ...the Stop marker lands (seatBusy turns false): the reload happens.
     claudeBusy = false;
     const r = await checking;
