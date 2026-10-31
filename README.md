@@ -166,27 +166,44 @@ waker per seat (pid lock); a message already announced does not wake it again. P
 
 Keep this in `.claude/settings.local.json` (personal, not committed).
 
-## Install (once per machine)
+## Install
+
+One bridge copy per workspace: the roles and the Bob briefcase are local to a workspace, not global, so
+each workspace installs and updates its own runtime at `<workspace>/.agent-bridge/runtime/<version>/`.
+
+**Once per machine** (the editor extension only):
 
 ```bash
-git clone https://github.com/martinsharkey/agent-bridge.git ~/.agent-bridge
-cd ~/.agent-bridge && npm run setup          # builds the server and packages the extension
-code-insiders --install-extension ~/.agent-bridge/extension/agent-bridge.vsix   # or `code`
+git clone https://github.com/martinsharkey/agent-bridge.git /tmp/agent-bridge   # any throwaway folder
+cd /tmp/agent-bridge && npm run setup
+code-insiders --install-extension /tmp/agent-bridge/extension/agent-bridge.vsix   # or `code`
+```
+
+**Per workspace**, run `init` in the project (it installs the newest release tag from the origin into the
+workspace's own runtime, then writes the configs):
+
+```bash
+node /tmp/agent-bridge/cli/agent-bridge.mjs init /path/to/your/project
 ```
 
 Requires Node.js 20+ and Zoo Code. VS Code activates a newly installed extension without a reload.
 
-**Windows:** the workspace config refers to the bridge as `${HOME}/.agent-bridge/...` (with `/`, so the
-same committed files work on macOS too). Windows does not set `HOME` itself, so set it once for your user
-(`setx HOME %USERPROFILE%`) and then fully quit and reopen VS Code; a window reload keeps the old environment.
+**Migrating from a shared install:** a workspace still using `~/.agent-bridge` (a v0.6.x shared clone)
+keeps running the release it had: the self-heal repair copies it into the workspace runtime
+(`<workspace>/.agent-bridge/runtime/<version>/`) on the next session start, without jumping versions. The
+home copy is left untouched until no workspace uses it. A brand-new workspace never installs from the home
+copy — only from a release tag.
+
+**Windows (releases before v0.6.8 only):** those releases' workspace configs referred to the bridge as
+`${HOME}/.agent-bridge/...` (with `/`, so the same committed files work on macOS too). Windows does not set
+`HOME` itself, so set it once for your user (`setx HOME %USERPROFILE%`) and then fully quit and reopen VS
+Code; a window reload keeps the old environment. From v0.6.8 the configs use the host's own workspace
+variable, so this workaround is no longer needed.
 
 ## Set up a workspace
 
-```bash
-node ~/.agent-bridge/cli/agent-bridge.mjs init /path/to/your/project
-```
-
-This writes (merging with anything already there):
+`agent-bridge init /path/to/your/project` (the per-workspace step above) writes, merging with anything
+already there:
 
 | File | Purpose |
 |---|---|
@@ -196,8 +213,9 @@ This writes (merging with anything already there):
 | `.roo/commands/listen.md` | Fallback `/listen` command for Zoo |
 | `.gitignore` | ignores the `.agent-bridge/` mailbox |
 
-Paths use `${HOME}` / `${env:HOME}` when the bridge is installed under your home folder, so the
-config works on any machine with the bridge at the same place.
+Paths use the host's own workspace variable (`${CLAUDE_PROJECT_DIR}` for Claude Code, `${workspaceFolder}`
+for the roo/bob/vscode formats) into the workspace's own runtime, so the config works on any machine with
+the repository checked out anywhere.
 
 Then restart Claude Code in that workspace and approve the `agent-bridge` project MCP server.
 
