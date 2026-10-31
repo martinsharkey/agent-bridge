@@ -503,7 +503,7 @@ export function checkPolicy(ws: string): CheckResult {
   const bits: string[] = [];
   if (p.workspace) bits.push(`workspace ${p.workspace}`);
   if (p.lead) bits.push(`lead ${p.lead}`);
-  if (p.workers) bits.push(`git ${p.workers.git ?? "unset"}, shell ${p.workers.shell ?? "unset"}`);
+  if (p.workers) bits.push(`git ${p.workers.git ?? "unset"}, shell ${p.workers.shell ?? "unset"}, files ${p.workers.files ?? "unchecked"}`);
   if (p.handles) bits.push(`handles ${Object.keys(p.handles).length}`);
   const preamble = workerInstructions(p, defaultWorkerSeat(ws, p));
   return ok("policy", `${bits.join("; ")}; doorbell preamble it would produce: "${preamble}"`);

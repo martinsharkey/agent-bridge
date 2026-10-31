@@ -30,6 +30,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 
@@ -44,6 +45,13 @@ export interface Policy {
   workers?: {
     git?: "none" | "commit-only" | "full";
     shell?: "plain-only" | "any";
+    /**
+     * #78: keep workers inside the workspace. "workspace-only" (the only mode
+     * today) refuses a worker brief that names an absolute path outside the
+     * workspace — the sender is told to raise the outside read with the lead
+     * instead of sending the worker there. Absent means unchecked.
+     */
+    files?: "workspace-only";
     /**
      * #62: the owner's approved command lists for roo-family hosts' auto-approval
      * (allowedCommands / deniedCommands). Applied by the doorbell; deny wins.
@@ -142,7 +150,7 @@ export function validatePolicy(raw: unknown): Policy {
     if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
     const w = p.workers as Record<string, unknown>;
     for (const key of Object.keys(w)) {
-      if (key !== "git" && key !== "shell" && key !== "commands") throw new Error(`workers.${key} is not a known policy key (expected git, shell or commands)`);
+      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands or files)`);
     }
     const workers: NonNullable<Policy["workers"]> = {};
     if (w.git !== undefined) {
@@ -152,6 +160,10 @@ export function validatePolicy(raw: unknown): Policy {
     if (w.shell !== undefined) {
       if (typeof w.shell !== "string" || !(SHELL_MODES as readonly string[]).includes(w.shell)) throw new Error(`workers.shell must be one of ${SHELL_MODES.join(" | ")}`);
       workers.shell = w.shell as Policy["workers"] extends { shell?: infer S } ? S : never;
+    }
+    if (w.files !== undefined) {
+      if (typeof w.files !== "string" || w.files !== "workspace-only") throw new Error('workers.files must be "workspace-only"');
+      workers.files = "workspace-only";
     }
     if (w.commands !== undefined) {
       const c = w.commands as Record<string, unknown>;
@@ -308,6 +320,12 @@ export function workerInstructions(policy: Policy | undefined, seat: string): st
         `Commit identity: git -c user.name=${handle} -c user.email=${handleSlug(handle)}@users.noreply.github.com commit ...`
     );
   }
+  if (workers.files === "workspace-only") {
+    parts.push(
+      "Stay inside the workspace: read or run nothing outside it. If a task needs something outside the workspace, " +
+        `raise it as a bridge question to the lead${policy.lead ? ` (${policy.lead})` : ""}, not as an approval prompt to the owner.`,
+    );
+  }
   return parts.join(" ");
 }
 
@@ -344,6 +362,42 @@ export function refusedNeed(policy: Policy | undefined, seat: string, needs: str
   return null;
 }
 
+
+/**
+ * #78: workers.files = "workspace-only". Returns the first absolute path the
+ * brief names that lies outside the workspace, or null when the brief stays
+ * inside. Applied at send/ask to worker seats (not the lead), the same point
+ * refusedNeed gates capabilities.
+ *
+ * What is detected: absolute paths (POSIX /... and Windows drive-letter
+ * X:\... or X:/...) and a home-dir "~" prefix. Relative paths are left
+ * alone — a brief may legitimately name "src/foo.ts"; only a path that
+ * already escapes the workspace by itself is refused. Windows separators
+ * are accepted in the same token (/ and \).
+ */
+export function outsideWorkspacePath(ws: string, body: string): string | null {
+  const wsNorm = path.resolve(ws);
+  // The path must START a token: a "/" that follows a word character is a
+  // relative path's separator ("corpora/inbox/a.md"), not an absolute path.
+  const re = /(?<![\w.$~-])(?:~\/[^\s`"'(),;:]*|(?:[A-Za-z]:[\/\\][^\s`"'(),;:]*)|(?:[\/\\][^\s`"'(),;:]*))/g;
+  for (const m of body.matchAll(re)) {
+    const raw = m[0];
+    let abs: string;
+    if (raw.startsWith("~/")) abs = path.join(os.homedir(), raw.slice(2));
+    else abs = raw;
+    if (/^[A-Za-z]:[\/\\]/.test(abs)) {
+      // Drive-letter path: compare case-insensitively on the drive and
+      // separator-insensitively (path.resolve normalises separators on POSIX
+      // only, so do it by hand here).
+      const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+      if (!norm(path.resolve(abs)).startsWith(norm(wsNorm) + "/") && norm(path.resolve(abs)) !== norm(wsNorm)) return raw;
+    } else {
+      const resolved = path.resolve(abs);
+      if (resolved !== wsNorm && !resolved.startsWith(wsNorm + path.sep)) return raw;
+    }
+  }
+  return null;
+}
 
 /**
  * #62: a stable hash of the owner's approved command lists, so the doorbell

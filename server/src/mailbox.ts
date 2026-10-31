@@ -18,7 +18,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
+import { loadPolicy, handleFor, refusedNeed, outsideWorkspacePath } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
 export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
@@ -678,6 +678,37 @@ export function sendMessage(
   // with a refusal naming the rule, so a worker never stalls on it.
   const pr = loadPolicy(ws);
   const policy = pr.error ? undefined : pr.policy;
+  // #78: workers.files = "workspace-only". A brief to a worker (not the lead,
+  // not a broadcast) naming an absolute path outside the workspace bounces
+  // back to the sender, the same way a refused need does — the owner never
+  // sees one-approval-at-a-time prompts for outside reads. The sender is told
+  // to raise the outside work with the lead instead.
+  if (to !== "*" && policy?.workers?.files === "workspace-only" && to !== policy.lead) {
+    const outside = outsideWorkspacePath(ws, body);
+    if (outside) {
+      const refusal = publish(ws, {
+        id: crypto.randomUUID(),
+        ts: new Date().toISOString(),
+        from: "agent-bridge",
+        to: from,
+        subject: "refused",
+        refusal: true,
+        body:
+          `REFUSED by workspace policy: your request to ${to} names a path outside the workspace ("${outside}"), ` +
+          `but workers.files is "workspace-only". The request was not delivered. Raise the outside read or run with the ` +
+          `lead${policy.lead ? ` (${policy.lead})` : ""} as a bridge question, not as an approval prompt to the owner.`,
+      });
+      appendAudit(ws, {
+        event: "message-refused",
+        seat: from,
+        pid: process.pid,
+        to,
+        rule: 'workers.files is "workspace-only"',
+        refusalId: refusal.id,
+      });
+      return refusal;
+    }
+  }
   if (opts.needs && opts.needs.length > 0 && to !== "*") {
     const refused = refusedNeed(policy, to, opts.needs);
     if (refused) {
