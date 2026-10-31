@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.3 (2026-10-31) — the owner's controls: approved worker commands, the data-loss guard, workspace-only workers, update and reload on request
+
+Touches the updater, the front end and the shim, so it gets the major test tier: the full suite on Node 24 and 20.12.2 and a Windows run before the tag (docs/process/adlc.md).
+
+- **The owner-approved worker-command rulebook is applied to every roo-family worker (#62):** `rules/worker-commands.md` revision 7 (sha256 a5a7fa6a…), machine-readable in `rules/worker-commands.json`. Deny wins. It's applied through the task configuration, never `setConfiguration`. doctor reports drift.
+- **The data-loss guard (#98):** a request naming the main checkout is refused. The worker is pinned to its worktree. `decide` won't approve a git write in the main checkout.
+- **Workers stay inside the workspace (#78):** under `workers.files: workspace-only`, a brief naming a path outside the workspace is refused and bounced to the sender.
+- **The doorbell attaches without a reload (#84),** when a window opened before `init`. Its own heartbeat means doctor and `agents` no longer report a worker as live when only its MCP server is.
+- **A lead can apply an update and reload a window over the bridge (#86, #88):** the `update_check` and `reload` tools, lead or human only. An approval-stuck worker no longer blocks a reload forever. There's a `status` tool and CLI, and the palette commands work in idle windows.
+- **The front end passes the worker's identity through (#106):** no more phantom `agent-bridge-front` seat.
+- **`init --lead`, `--workers-git` and `--workers-shell` (#89).** A tracked host config holding other servers isn't git-ignored.
+- **Per-workspace runtime, nothing outside the workspace (#102, #103):** an existing workspace's runtime comes from the newest release tag, not the home install. doctor FAILs on a bridge config, process or state path outside the workspace.
+- **A lighter staged run on update (#100):** the updater runs a small, low-priority, time-capped smoke check, not the full suite.
+- **No silent skips (#96):** a missing prerequisite fails the gate. The client-term scan needs its terms file.
+- **session-memory is withdrawn from the shipped registry until v0.8.0** (owner, 2026-10-31). Meaning search returns with the approved embedding model. The vrag data migration stays.
+- **Tests:** spawned TypeScript children reuse the runner's tsx loader (#63). A flaky test now polls (#83).
+
+Not in this release:
+- the first-install default toolset and agent guide (#95);
+- the front-end and alwaysAllow rewrite (#110);
+- the registry backlog.md entry (#109);
+- init writing hooks only with `--hooks` (#111);
+- the watchdog (#108).
+
 ## 0.7.2 (2026-10-31) — Windows workspace runtime install
 
 - **The runtime copy works on Windows (#100):** `fs.cpSync` hands its filter long-path names (`\\?\C:\...`) on Windows, so the copy filter in `ensureRuntime` (cli/agent-bridge.mjs) compared the wrong paths. A source folder named `staging`, where `installRuntime` stages, was filtered out entirely, so every staged test run failed `test/vendored-copy.test.ts`, and the `.git` and `.agent-bridge/` exclusions never applied. The filter now strips the prefix first. A new test migrates a home install and checks `.git` is not copied; it is red without the fix on Windows.

@@ -39,6 +39,9 @@ function cleanEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (k === "ELECTRON_RUN_AS_NODE" || k.startsWith("VSCODE_")) continue;
+    // An npx-launched parent exports npm_config_package; every npx inside the
+    // staged build would then install that package instead of its own (#92).
+    if (k === "npm_config_package") continue;
     out[k] = v;
   }
   return out;
