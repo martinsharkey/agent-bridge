@@ -53,23 +53,39 @@ let activeCtx = null;
 /** #55: the doorbell's own test hooks re-exported (notifyOwner et al.). */
 let hooks = {};
 
-/** v0.7.0 Task 13: resolve the release folder the doorbell is loaded from.
- * The workspace runtime (v0.6.8 #53) holds one folder per version under
- * <ws>/.agent-bridge/runtime/; the newest one whose extension/doorbell.js
- * exists wins. A workspace with no runtime (a dev tree, a pre-0.6.8 install
- * not yet migrated) loads the copy beside the shim — this file's own folder,
- * which IS the installed release for a VSIX-only install. */
+/** v0.7.0 Task 13: resolve the release folders the doorbell can be loaded
+ * from, NEWEST FIRST. The workspace runtime (v0.6.8 #53) holds one folder per
+ * version under <ws>/.agent-bridge/runtime/; the newest one whose
+ * extension/doorbell.js exists wins. A workspace with no runtime (a dev tree,
+ * a pre-0.6.8 install not yet migrated) loads the copy beside the shim — this
+ * file's own folder, which IS the installed release for a VSIX-only install.
+ *
+ * v0.7.0 Part 0 (lead review of 990b272): a LIST, not one folder. A failed
+ * doorbell swap used to leave the bad release installed as the runtime's
+ * newest folder, and the next window reload then died in activate() with no
+ * fallback. activate() now walks this list: the newest release first, then
+ * each older one, then the shim's own folder. */
+function resolveReleaseDirs(ws) {
+  const dirs = [];
+  if (ws) {
+    const runtime = path.join(ws, ".agent-bridge", "runtime");
+    try {
+      const versions = fs
+        .readdirSync(runtime)
+        .filter((d) => /^\d+\.\d+\.\d+$/.test(d) && fs.existsSync(path.join(runtime, d, "extension", "doorbell.js")))
+        .sort(cmpVersions);
+      for (const v of versions) dirs.push(path.join(runtime, v, "extension"));
+    } catch { /* no runtime yet */ }
+  }
+  // Newest first (the sort is ascending), and the shim's own folder as the
+  // last resort so activation survives even a fully broken runtime.
+  dirs.reverse();
+  if (dirs[dirs.length - 1] !== __dirname) dirs.push(__dirname);
+  return dirs;
+}
+/** Back-compat single-folder view of resolveReleaseDirs (the newest one). */
 function resolveReleaseDir(ws) {
-  if (!ws) return __dirname;
-  const runtime = path.join(ws, ".agent-bridge", "runtime");
-  try {
-    const versions = fs
-      .readdirSync(runtime)
-      .filter((d) => /^\d+\.\d+\.\d+$/.test(d) && fs.existsSync(path.join(runtime, d, "extension", "doorbell.js")))
-      .sort(cmpVersions);
-    if (versions.length > 0) return path.join(runtime, versions[versions.length - 1], "extension");
-  } catch { /* no runtime yet */ }
-  return __dirname;
+  return resolveReleaseDirs(ws)[0];
 }
 
 /** Newest-last semver comparison for folder names (x.y.z). */
@@ -153,11 +169,37 @@ async function activate(context) {
   if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
 
   // --- Task 13: load the hot-swappable doorbell from the release folder ----
-  releaseDir = resolveReleaseDir(ws);
-  doorbell = await loadDoorbell(releaseDir);
-  out.appendLine(`doorbell loaded from ${path.join(releaseDir, "doorbell.js")}`);
+  // v0.7.0 Part 0: fall back to the next newest release, then to the shim's
+  // own folder, when a start throws, and report it the way the swap path
+  // does ("doorbell rollback: ..."). A partially-started doorbell is stopped
+  // first, so none of its listeners are left behind.
   activeCtx = { ws, context };
-  await doorbell.start({ vscode, ws, context, out });
+  const candidates = resolveReleaseDirs(ws);
+  let started = false;
+  let lastErr = null;
+  for (let i = 0; i < candidates.length && !started; i++) {
+    const dir = candidates[i];
+    let mod;
+    try {
+      mod = await loadDoorbell(dir);
+      await mod.start({ vscode, ws, context, out });
+      started = true;
+      releaseDir = dir;
+      doorbell = mod;
+      out.appendLine(`doorbell loaded from ${path.join(dir, "doorbell.js")}`);
+    } catch (e) {
+      lastErr = e;
+      // Stop the partially-started doorbell: a module whose start() threw
+      // part-way through may have added listeners on host APIs already.
+      try { await mod.stop(); } catch { /* nothing further to clean */ }
+      const next = candidates[i + 1] ? `; falling back to ${path.join(candidates[i + 1], "doorbell.js")}` : "";
+      out.appendLine(`doorbell rollback: the doorbell at ${path.join(dir, "doorbell.js")} failed (${e && e.message ? e.message : e})${next}`);
+      try {
+        vscode.window.showWarningMessage(`Agent Bridge: the doorbell at ${dir} failed (${e && e.message ? e.message : e})${next}`);
+      } catch {}
+    }
+  }
+  if (!started) throw lastErr;
 
   // The window dies with a reload: nothing else to do here. Task 14 wires the
   // updater's swap to the registered command; the reload then applies only to
@@ -184,7 +226,15 @@ async function _swapDoorbell(newReleaseDir) {
   const startCtx = () => ({ vscode, ...(activeCtx ?? { ws: null, context: undefined }), out, handover });
   const restart = async (d) => {
     const mod = await loadDoorbell(d);
-    await mod.start(startCtx());
+    try {
+      await mod.start(startCtx());
+    } catch (e) {
+      // v0.7.0 Part 0: the new doorbell threw part-way through start() —
+      // stop THIS module instance (the one that may have added listeners and
+      // timers already) so none of them are left behind, then rethrow.
+      try { await mod.stop(); } catch { /* nothing further to clean */ }
+      throw e;
+    }
     return mod;
   };
   let mod;

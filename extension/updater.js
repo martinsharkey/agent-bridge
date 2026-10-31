@@ -762,6 +762,7 @@ class Updater {
     const shimChanged = (() => {
       try { return shimFingerprint(newExt) !== shimFingerprint(oldExt); } catch { return true; }
     })();
+    const newHome = this.ws ? runtimeHome(this.ws, staged) : this.home;
     if (!shimChanged && this.applyDoorbell) {
       // Doorbell-only release (or any release whose shim is unchanged): the
       // hot swap. In-flight requests and waits survive (Task 13 handover).
@@ -771,6 +772,24 @@ class Updater {
         // was restarted); report, broadcast UPDATE FAILED, record for doctor.
         const reason = `the new doorbell failed (${r.reason || "unknown error"}); the previous release's doorbell keeps serving`;
         this.log(`${tag}: ${reason}`);
+        // v0.7.0 Part 0 (lead review of 990b272): roll the RUNTIME back too.
+        // Before, the bad release stayed installed as the runtime's newest
+        // folder and the updater's current version, so a later window reload
+        // resolved it and died, and the next check said "up-to-date". The bad
+        // release folder is removed and the live home restored to the previous
+        // release, so the updater retries this tag later rather than treating
+        // the bad one as installed. The folder is kept aside (never deleted
+        // outright) for inspection as runtime/<version>-failed-<stamp>.
+        if (this.ws) {
+          try {
+            const failedDir = `${newHome}-failed-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+            try { fs.renameSync(newHome, failedDir); this.log(`the failed release ${staged} was moved aside to ${failedDir} (kept for inspection)`); }
+            catch (e3) { this.cleanDir(newHome); this.log(`the failed release folder ${newHome} could not be kept aside (${e3.message}); removed`); }
+            this.home = runtimeHome(this.ws, current);
+            this.previous = null;
+            this.log(`runtime rolled back to ${current}: the failed release is no longer current, and the tag will be retried`);
+          } catch (e3) { this.log(`runtime rollback failed: ${e3.message}`); }
+        }
         try { this.broadcast?.(`UPDATE FAILED ${tag}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
         this.writeState({ result: "WARN", status: "doorbell-swap-failed", version: tag, reason });
         return { status: "doorbell-swap-failed", current, latest: tag, error: reason };
