@@ -6,6 +6,7 @@
       "description": "Backlog.md board CLI and MCP server",
       "install": "npm",
       "defaultPath": "tools/backlog.md",
+      "default": true,
       "bundle": "backlog-md",
       "mcp": {
         "command": "node",

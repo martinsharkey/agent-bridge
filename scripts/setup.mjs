@@ -41,6 +41,11 @@ copyFileSync("node_modules/yaml/package.json", "extension/node_modules/yaml/pack
 // Host integration bundles (modes, rules, skills) ship inside the extension.
 rmSync("extension/integrations", { recursive: true, force: true });
 cpSync("integrations", "extension/integrations", { recursive: true });
+// #85/#95: the shared library (owner rules, worker-command rulebook, ADLC
+// process, read logs, catalogue) ships with the extension too — the runtime
+// install carries it into every workspace, and guide.js reads it from there.
+rmSync("extension/library", { recursive: true, force: true });
+cpSync("library", "extension/library", { recursive: true });
 // The copied modules are ESM; their compiled imports of sibling .js modules must name the .mjs copies.
 for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/workspace.mjs", "extension/journal.mjs", "extension/chain.mjs", "extension/resume.mjs"]) {
   // mailbox⇄journal import each other (journal needs bridgeRoot; mailbox

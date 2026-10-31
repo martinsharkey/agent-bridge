@@ -793,6 +793,68 @@ export function checkFront(ws: string, frontVersion: string): CheckResult {
   return ok("front", `front ${frontVersion}, runtime ${installed}; ${swapNote}`);
 }
 
+// --- #95: the default toolset and the generated GUIDE ------------------------
+
+/**
+ * The workspace's toolset (#95): the registry's DEFAULT tools (plus the
+ * profile's additions) are installed, and the generated GUIDE.md exists. A
+ * default tool missing from disk (an install that failed or was torn down)
+ * WARNs with the fix; the board is also reported by name so `doctor --json`
+ * "shows the tools" (the #95 acceptance test). A workspace that opted a
+ * default tool out is OK — an explicit opt-out is a choice, not drift.
+ */
+export function checkToolset(ws: string, repo?: string): CheckResult {
+  const home = repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  // Not a bridge install that ships the extension folder (a stripped test
+  // root): nothing to check, exactly like checkBundles.
+  if (!fs.existsSync(path.join(home, "extension", "integrations.js"))) {
+    return ok("toolset", "no extension installer shipped; nothing to check");
+  }
+  // integrations.js is CommonJS; doctor.ts is ESM — load it through
+  // createRequire (the same route the CLI uses).
+  const integ = require(path.join(home, "extension", "integrations.js")) as {
+    toolEntriesFor: (ws: string, catalog: any) => Array<{ id: string; path?: string }>;
+  };
+  let catalog: { tools?: Array<{ id: string; version?: string; default?: boolean; defaultPath?: string }> };
+  try {
+    catalog = JSON.parse(fs.readFileSync(path.join(home, "registry", "tools.json"), "utf8"));
+  } catch {
+    return ok("toolset", "no tool catalog shipped; nothing to check");
+  }
+  let entries: Array<{ id: string; path?: string }> = [];
+  try {
+    entries = integ.toolEntriesFor(ws, catalog);
+  } catch {
+    entries = [];
+  }
+  const byId = new Map((catalog.tools ?? []).map((t) => [t.id, t]));
+  const missing: string[] = [];
+  const present: string[] = [];
+  for (const e of entries) {
+    const c = byId.get(e.id);
+    if (!c) continue; // not a registry tool: the workspace's own business
+    const dir = e.path ?? c.defaultPath ?? `tools/${e.id}`;
+    let have: string | null = null;
+    try {
+      have = (JSON.parse(fs.readFileSync(path.join(ws, dir, "node_modules", e.id, "package.json"), "utf8")) as { version?: string }).version ?? null;
+    } catch {
+      have = null;
+    }
+    if (have === (c.version ?? null)) present.push(`${e.id}@${have}`);
+    else missing.push(`${e.id}@${c.version ?? "?"} (found ${have ?? "nothing"} at ${dir})`);
+  }
+  const guide = fs.existsSync(path.join(ws, ".agent-bridge", "GUIDE.md"));
+  if (missing.length > 0) {
+    return warn(
+      "toolset",
+      `installed: ${present.join(", ") || "none"}; missing: ${missing.join(", ")}`,
+      `run agent-bridge doctor --fix to install the default toolset (the board and the shared library install with it)`,
+    );
+  }
+  const guideNote = guide ? "" : "; GUIDE.md missing";
+  return ok("toolset", `installed: ${present.join(", ") || "none"}${guideNote}${guide ? "; GUIDE.md present" : ""}`);
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
@@ -813,6 +875,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkJournals(ws),
     checkBundles(ws, path.join(input.repo, "extension")),
     checkVendoredCopy(ws, input.repo),
+    checkToolset(ws, input.repo),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };

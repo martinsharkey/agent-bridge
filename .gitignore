@@ -13,3 +13,4 @@ extension/registry.json
 .client-terms
 tmp/
 extension/integrations/
+extension/library/

@@ -943,11 +943,17 @@ async function start(ctx) {
         if (policyResult.error) log(`policy.json invalid, using default instructions: ${policyResult.error}`);
         const instructions = mb.workerInstructions(pol, SEAT);
         const where = pol && pol.workspace ? `${ws} (workspace "${pol.workspace}")` : ws;
+        // #95: every worker task preamble points at the generated GUIDE — the
+        // workspace's tools (the board), the rules and the ADLC process — so a
+        // new worker knows what the workspace has and how to work in it.
+        const guideNote = fs.existsSync(path.join(ws, ".agent-bridge", "GUIDE.md"))
+          ? `Read .agent-bridge/GUIDE.md first: this workspace's tools (the backlog board), the rules and the ADLC process. `
+          : "";
         const text =
           `${youAre()}\n\n` +
           `This request was sent to you, ${SEAT}, by the seat ${next.from}${next.fromHandle ? ` (handle ${next.fromHandle})` : ""} via agent-bridge (message id ${next.id}). ` +
           `${next.from} is another agent, not you. ` +
-          `Work in ${where}. ${instructions} ` +
+          `Work in ${where}. ${instructions} ${guideNote}` +
           `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
           `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
         const repaired = ensureAlwaysAllow(host);
