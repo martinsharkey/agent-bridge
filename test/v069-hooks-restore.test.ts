@@ -80,6 +80,6 @@ describe("v0.6.9 Part 4: doctor --fix --hooks restores every hook", () => {
     const r = runCli(w, ["doctor", "--fix"]);
     assert.ok(!fs.existsSync(path.join(w, ".claude", "settings.json")), "no hooks written without --hooks");
     assert.ok(!fs.existsSync(path.join(w, ".bob", "settings.json")), "no hooks written without --hooks (bob)");
-    assert.match(r.out, /SessionStart hook missing.*doctor --fix --hooks yourself/);
+    assert.match(r.out, /SessionStart\b[^\n]*hook\(s\) missing.*doctor --fix --hooks yourself/);
   });
 });

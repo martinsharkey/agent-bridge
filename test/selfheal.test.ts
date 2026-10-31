@@ -166,7 +166,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(pol));
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
     const warn = runCli(ws, ["doctor", "--fix"]);
-    assert.match(warn.out, /SessionStart hook missing.*doctor --fix --hooks yourself/);
+    assert.match(warn.out, /SessionStart\b[^\n]*hook\(s\) missing.*doctor --fix --hooks yourself/);
     assert.ok(!fs.existsSync(path.join(ws, ".claude", "settings.json")), "still not written without --hooks");
     runCli(ws, ["doctor", "--fix", "--hooks"]);
     const hooks = JSON.parse(fs.readFileSync(path.join(ws, ".claude", "settings.json"), "utf8")).hooks.SessionStart;
