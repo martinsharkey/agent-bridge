@@ -8,8 +8,10 @@
 |---|---|---|---|---|
 | 9cc75eb (v0.7.0) | Windows | v20.15.0 | `npm run setup` RC 0; tests 467, pass 460, fail 4, cancelled 1, skipped 2 — the #100 failures | opstrading's Zoo, 2026-10-31 |
 | 6eacb62 | Windows | v20.15.0 | `npm run setup` RC 0; tests 466, pass 464, fail 0, cancelled 0, skipped 2. TAGGED v0.7.1 | opstrading, 2026-10-31 |
-| 6eacb62 | macOS | — | **NOT RUN.** bob-briefcase's machine, the macOS seat, is locked up. Released on the owner's direct instruction above. The product code matches v0.7.0, which bob-briefcase released from macOS (its macOS run is not recorded in a claim; not verified by opstrading). The four test changes are inert on macOS (the run-tests-log change is Windows-only) or replace fixed sleeps with polling. | — |
+| 6eacb62 | macOS | v24.21.0 | `npm run setup` RC 0; tests 466, pass 465, fail 0, cancelled 0, skipped 1 | bob-briefcase, 2026-10-31 ~19:15Z, after the tag |
+| 6eacb62 | macOS | v20.12.2 | `npm run setup` RC 0; tests 466, pass 465, fail 0, cancelled 0, skipped 1 | bob-briefcase, 2026-10-31 ~19:15Z, after the tag |
 
-**Owed:** a macOS run of 6eacb62 by bob-briefcase when the machine is back, recorded here.
+**Order:** tagged on the Windows run alone, on the owner's instruction above, while bob-briefcase's machine (the macOS seat) was locked up. The macOS run followed.
 
-**Skips (both expected):** the client-terms scan (no `.client-terms` file), and the python3 session-memory self-test (no chromadb).
+**Windows skips:** the client-terms scan (no `.client-terms` file), and the python3 session-memory self-test (no chromadb).
+**macOS skip:** the python3 session-memory self-test only (the client-terms file was in use). Under the owner's no-silent-skips ruling this is an open gap, not a pass (#96).
