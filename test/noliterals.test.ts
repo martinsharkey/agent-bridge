@@ -37,6 +37,7 @@ const ALLOW: Array<[string, string]> = [
   ["server/src/mailbox.ts", "ibm-bob→bob"],
   // server/src/doctor.ts default preamble seat
   ["extension/extension.js", 'const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";'], // v0.6.8: documented Claude Code variable (mcp.md:119,123), not a seat
+  ["extension/doorbell.js", 'const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";'], // v0.7.0 Task 13: same documented Claude Code variable, moved with the self-heal code
   ["server/src/doctor.ts", 'if (v === "CLAUDE_PROJECT_DIR") return env[v] ?? ws;'], // v0.6.8: documented Claude Code variable (mcp.md:119), not a seat
   ["server/src/doctor.ts", 'workerInstructions(p, p.lead ?? "zoo")'],
   ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
@@ -70,6 +71,9 @@ function check(file: string): string[] {
 describe("no hard-coded agent names (part R)", () => {
   it("extension.js contains no zoo/claude literals outside comments", () => {
     assert.deepStrictEqual(check("extension/extension.js"), []);
+  });
+  it("doorbell.js (the hot-swappable half) contains no zoo/claude literals outside comments", () => {
+    assert.deepStrictEqual(check("extension/doorbell.js"), []);
   });
   it("cli/agent-bridge.mjs contains no zoo/claude literals outside the default hosts and allow-list", () => {
     assert.deepStrictEqual(check("cli/agent-bridge.mjs"), []);
