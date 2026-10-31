@@ -70,10 +70,14 @@ const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(
 // alike, and Node accepts '/' on Windows (a '\' written on Windows cannot be
 // resolved on a Mac).
 const RUNTIME_VERSION = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "package.json"), "utf8")).version;
+// The runtime version the current repair targets: the workspace's own
+// runtime when one exists (v0.6.8 M1 migration keeps the installed release),
+// else this CLI's version. Set by ensureRuntime before configs regenerate.
+let activeRuntimeVersion = RUNTIME_VERSION;
 // The server path written for a host, using that host's own workspace variable.
-const serverFor = (homeVar, wsVar) => `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${RUNTIME_VERSION}/server/build/index.js`;
+const serverFor = (homeVar, wsVar) => `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${activeRuntimeVersion}/server/build/index.js`;
 // The CLI path written into hooks, workspace-relative.
-const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${RUNTIME_VERSION}/cli/agent-bridge.mjs`;
+const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
 
 function mergeJson(file, mutate) {
   let data = {};
@@ -273,6 +277,47 @@ const line = (seat, m) => {
   return `- ${tag} from ${m.from}${m.subject ? ` [${m.subject}]` : ""} (id ${m.id}${m.replyTo ? `, reply to ${m.replyTo}` : ""}): ${m.body.slice(0, 600)}`;
 };
 
+// v0.6.8 (M1, layout spec §5): ensure the workspace runtime exists. When
+// <ws>/.agent-bridge/runtime/<version>/ is missing, the legacy home install
+// (~/.agent-bridge, a v0.6.x shared copy) is COPIED into it — never moved, so
+// other workspaces on the machine keep working until each has migrated (the
+// bridge removes the home copy only when no workspace uses it; a later
+// change). Returns the runtime home, or null when no source install exists.
+const ensureRuntime = (wsDir) => {
+  // Source candidates: the legacy shared home install first (the version the
+  // workspace actually runs), else this running CLI's own install.
+  const candidates = [
+    process.env.AGENT_BRIDGE_HOME,
+    path.join(os.homedir(), ".agent-bridge"),
+    HOME_DIR,
+  ].filter(Boolean);
+  for (const src of [...new Set(candidates.map((c) => path.resolve(c)))]) {
+    const srcPkg = path.join(src, "package.json");
+    if (!fs.existsSync(srcPkg)) continue;
+    // The runtime keeps the SOURCE install's own version: the workspace keeps
+    // running the release it ran, and the updater moves it forward from there.
+    const version = JSON.parse(fs.readFileSync(srcPkg, "utf8")).version;
+    if (!version) continue;
+    const home = path.join(wsDir, ".agent-bridge", "runtime", version);
+    if (fs.existsSync(path.join(home, "cli", "agent-bridge.mjs")) || fs.existsSync(path.join(home, "server", "build", "index.js"))) {
+      activeRuntimeVersion = version; // the workspace already runs this release
+      return home;
+    }
+    fs.mkdirSync(path.dirname(home), { recursive: true });
+    fs.cpSync(src, home, {
+      recursive: true,
+      filter: (f) => {
+        const rel = path.relative(src, f).split(path.sep).join("/");
+        // Never copy the old install's own update scaffolding or gitignored state.
+        return rel !== ".git" && !/^-|\b(staging|previous|aside)/.test(path.basename(rel)) && !rel.startsWith(".agent-bridge/");
+      },
+    });
+    activeRuntimeVersion = version;
+    return home;
+  }
+  return null;
+};
+
 // The repair `doctor --fix` applies, through init's own functions. Shared by
 // the doctor command and session-start (C, #32). Never writes hooks unless
 // the owner passes --hooks (rules §9).
@@ -283,7 +328,11 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
       mb.sendMessage(wsDir, "agent-bridge", "*", `BRIDGE HEALED ${what}`, { subject: "bridge-healed" });
     } catch { /* mailbox may not exist yet */ }
   };
+  // v0.6.8 (M1): migrate before repairing — the regenerated configs point at
+  // the workspace runtime, so it must exist first.
+  const runtimeHome = ensureRuntime(wsDir);
   return doctor.runDoctorFix(wsDir, {
+    ...(runtimeHome ? { runtimeHome } : {}),
     root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
     withHooks,
     entryFor: configFor,
