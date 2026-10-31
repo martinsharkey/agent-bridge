@@ -128,14 +128,14 @@ The floors are the versions one machine reports, and the owner confirmed them on
 
 **Required changes**
 1. **Unicode tokenizer, built on the platform's own segmenter (owner rules §3, native before custom).**
-   - The problem: `tokenize` at `corpus.ts:334-336` keeps only `[a-z0-9]`. A heading such as "Ālaya-vijñāna" is indexed as `laya vij ana`, and Chinese or Coptic text yields no tokens at all.
+   - The problem: `tokenize` at `corpus.ts:334-336` keeps only `[a-z0-9]`. A heading such as "naïve-café" is indexed as `na ve caf`, and Chinese or Coptic text yields no tokens at all.
    - **Native first:**
      - Words come from `Intl.Segmenter` with `{ granularity: "word" }`, keeping segments where `isWordLike` is true.
      - Normalisation uses `String.prototype.normalize` (NFC for the stored form, NFKD for the folded form).
      - The reference is MDN, "Intl.Segmenter() constructor", https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter/Segmenter. The page was last modified 2025-09-24 and was read 2026-10-31. It says `"word"`: "Split the input into segments at word boundaries, as determined by the locale", and its Japanese example segments a text with no spaces into words.
    - **Measured on the gate's runtimes on 2026-10-31,** with an invented Han string and an invented accented string:
      - Node 24.21.0 (ICU 78.3) and Node 20.12.2 (ICU 74.2) both give `天地玄黃宇宙洪荒` → `天地|玄黃|宇宙|洪荒`.
-     - Both give `Ālaya-vijñāna and Ériu` → `Ālaya|vijñāna|and|Ériu`.
+     - Both give `naïve-café and Ångström` → `naïve|café|and|Ångström` (re-measured on both versions on 2026-10-31).
      - So the full ICU word data is present on both gate versions.
    - **The only custom code:**
      - Folding: NFKD, then removing `\p{M}` combining marks, then lower-casing.
@@ -144,7 +144,7 @@ The floors are the versions one machine reports, and the owner confirmed them on
      - Each word is indexed in both its NFC form and its folded form.
      - Han bigrams are a fallback only: they are used if test 16 shows the segmenter's word breaks are too coarse for retrieval. A single-character Han query that falls inside a two-character word is covered by `search_text` (substring).
    - The written justification above goes in the code comment as well.
-   - The result: "alaya", "Ālaya" and "ālaya" all find the same chunk.
+   - The result: "cafe", "Café" and "café" all find the same chunk.
    - This is retrieval only and drives no decision. It is listed here because owner rules §3 count text matching.
 2. **Exact-phrase search.**
    - A new tool, `search_text(phrase, limit)`: case-insensitive, NFC-normalised, a literal substring over chunk text, also matched against the folded form.
@@ -196,8 +196,9 @@ The floors are the versions one machine reports, and the owner confirmed them on
 14. A catalogue entry whose file sha256 no longer matches is reported by `doctor` as FAIL.
 15. With no approved embedding model, `search_meaning` reports the open gap and `search_text` still works.
 16. Tokenizer:
-    - with invented text, "Ālaya", "alaya" and "ĀLAYA" each find the same chunk;
-    - a heading "Ériu" is found by "eriu";
+    - with invented text, "Ångström", "angstrom" and "ÅNGSTRÖM" each find the same chunk;
+    - a heading "Café" is found by "cafe";
+    - test data is invented and generic: no word from any workspace's own sources or canon (owner rules §3);
     - an invented Han string is segmented by `Intl.Segmenter` into the expected words, and a Han-only chunk is found by a two-character word query;
     - an invented accented Latin string is segmented into whole words;
     - ASCII results are unchanged from the original BM25 on an invented English corpus.
