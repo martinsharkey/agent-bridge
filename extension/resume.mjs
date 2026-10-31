@@ -146,10 +146,20 @@ export function buildResume(entries, opts = {}) {
         const next = lastAgentStep ?? lastStep;
         if (next)
             goalsLines.push(`  next: ${next.text}`);
+        // v0.6.9 Part 3 (spec §4.4, "Pruned"): a later entry on the same goal
+        // supersedes an earlier same-kind one — only the LATEST of each kind
+        // (step, decision, promise, evidence) is summarised; both stay in the
+        // journal. A `blocked` entry is resolved (and left out) when any later
+        // non-blocked, non-goal entry exists on the goal: work moved past it.
+        const lastOfKind = new Map();
+        for (const e of onTask)
+            if (["step", "decision", "promise", "evidence"].includes(e.kind))
+                lastOfKind.set(e.kind, e);
+        const activityAfter = (seq) => onTask.some((e) => e.seq > seq && e.kind !== "blocked" && e.kind !== "goal");
         for (const e of onTask) {
-            if (e.kind === "evidence")
+            if (e.kind === "evidence" && lastOfKind.get("evidence") === e)
                 evidenceLines.push(`- ${e.text} (task ${t})`);
-            if (e.kind === "blocked")
+            if (e.kind === "blocked" && !activityAfter(e.seq))
                 blockedLines.push(`- ${e.text} (task ${t}${e.data?.kind ? `, waiting on ${e.data.kind}` : ""})`);
         }
     }
