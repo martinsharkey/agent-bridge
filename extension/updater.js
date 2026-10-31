@@ -28,7 +28,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { execFile } = require("node:child_process");
+const { execFile, execFileSync } = require("node:child_process");
 
 // #63: the updater may run inside a VS Code extension host, where the process
 // env carries ELECTRON_RUN_AS_NODE and VSCODE_* variables that change how child
@@ -102,11 +102,35 @@ function run(cmd, args, opts = {}) {
     opts = { shell: true, ...opts };
   }
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
+    // v0.7.0 Part 2 (#54): remember the child so killTree can take down the
+    // staged test run's tree before a staging cleanup.
+    this._lastRunChild = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));
       else resolve(stdout.toString());
     });
   });
+}
+
+/**
+ * v0.7.0 Part 2 (#54): kill a run() child's process tree. The staged test
+ * run's own descendants (an npm install's bin shims, a hung tsx) can hold
+ * handles into the staging folder and make every later delete fail with
+ * EPERM on Windows. Node offers no child.pid -> descendant pids API
+ * (node:child_process docs: the ChildProcess class exposes only pid, kill,
+ * killed, exitCode, signalCode), and Windows has no signallable process
+ * groups (node:process docs: Windows does not support sending signals;
+ * taskkill /T is the vendor's own tree-kill but needs a shell). What the
+ * code owns and fixes: POSIX group kill of the staged run's tree. The
+ * Windows equivalent is reported as NEEDS WINDOWS. Best-effort: never throws.
+ */
+function killTree(child) {
+  if (!child || typeof child.pid !== "number") return false;
+  try {
+    if (process.platform === "win32") return false; // NEEDS WINDOWS: taskkill /PID <pid> /T /F
+    try { process.kill(-child.pid, "SIGTERM"); return true; } catch {}
+    try { child.kill("SIGTERM"); return true; } catch {}
+  } catch {}
+  return false;
 }
 
 function readJson(file) {
@@ -250,6 +274,46 @@ function shimFingerprint(extensionDir) {
   return `${shim}:${contributes}`;
 }
 
+/**
+ * v0.7.0 Part 2 (#54): the aside copies of one folder, oldest first (sorted by
+ * name — the ISO timestamp in the name sorts lexicographically).
+ */
+function asideFolders(parent, base) {
+  try {
+    return fs.readdirSync(parent)
+      .filter((f) => f.startsWith(`${base}-aside-`))
+      .sort()
+      .map((f) => path.join(parent, f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * v0.7.0 Part 2 (#54): is the staging folder already a COMPLETE, verified copy
+ * of `tag` — the tag at HEAD, a clean tree, and a state record that its staged
+ * build/tests passed there? Such a staging is reused (no clone, no delete);
+ * anything less is re-staged from scratch. `state` is the updater's last state
+ * record ({ stagedTag, stagedTestsPassed } written after a passing staged run).
+ */
+function stagedComplete(staging, tag, state) {
+  if (!fs.existsSync(path.join(staging, ".git"))) return false;
+  if (!state || state.stagedTag !== tag || state.stagedTestsPassed !== true) return false;
+  // Synchronous git on purpose: this is a pre-check inside apply(), and the
+  // async run() helper returns a Promise. execFileSync is the same vendor API
+  // with no shell (Node docs, node:child_process).
+  const q = (args) => execFileSync("git", ["-C", staging, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    if (q(["rev-parse", "HEAD"]) !== q(["rev-parse", tag])) return false;
+    // A clean tree: nothing staged, nothing modified, no untracked leftovers
+    // (the marker a test writes survives only through the swap, never a reuse).
+    if (q(["status", "--porcelain"]) !== "") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Default backoff after a failed or deferred check: 1, 2, 5, 15 minutes, then the normal interval. */
 const DEFAULT_BACKOFF_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000];
 const DEFAULT_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -319,6 +383,16 @@ class Updater {
     // updater falls back to the v0.6.x VSIX+reload path for every release.
     this.applyDoorbell = o.applyDoorbell ?? null;
     this.hookSeatsBusy = o.hookSeatsBusy ?? (() => []);
+    // v0.7.0 Part 2 (#54): at most this many aside copies of one folder are
+    // kept (oldest swept first). From configuration: the asideLimit option, or
+    // the AGENT_BRIDGE_ASIDE_LIMIT env var; default 3.
+    this.asideLimit = o.asideLimit ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_ASIDE_LIMIT ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 3;
+    })();
+    // v0.7.0 Part 2 (#54): aside paths already logged as undeletable (once per
+    // folder, not once per check).
+    this.asideLogged = new Set();
     this.failCount = 0; // consecutive failed/deferred checks
     this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
     this.timer = null;
@@ -364,7 +438,11 @@ class Updater {
       fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
       // #57: a window that attached to no workspace says why in every state record.
       const attach = this.attachNote ? { attach: this.attachNote } : {};
-      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...entry, ...attach }, null, 2) + "\n");
+      // v0.7.0 Part 2 (#54): the staged-record fields ride along on every
+      // record written while a complete staged clone waits for its swap, so
+      // recordResult's deferred-busy write cannot drop the reuse evidence.
+      const staged = this._stagedRecord ? { ...this._stagedRecord } : {};
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...entry, ...attach }, null, 2) + "\n");
     } catch (e) {
       this.log(`update state write failed: ${e.message}`);
     }
@@ -463,7 +541,16 @@ class Updater {
       // A half-built staging folder left from a deferred or failed run is removed
       // (or renamed aside when locked) before anything else; older renamed-aside
       // copies are swept here too, and never fail the check.
-      this.cleanDir(this.staging);
+      // v0.7.0 Part 2 (#54): a COMPLETE staged clone is kept for apply() to
+      // reuse — apply() knows the target tag and re-verifies it there, so a
+      // deferred run's finished staging is never deleted or re-cloned. Only
+      // the aside sweep runs here (bounded, oldest first).
+      const stagedState = readJson(this.stateFile);
+      if (!stagedComplete(this.staging, stagedState?.stagedTag, stagedState)) {
+        this.cleanDir(this.staging);
+      } else {
+        this.log(`keeping the complete staged ${stagedState.stagedTag} for reuse`);
+      }
       // Older installs may have a narrow fetch refspec (tags only), which leaves
       // refs/remotes/origin/main stale or missing. Repair it to the standard one and
       // fetch origin/main explicitly alongside the tags.
@@ -503,20 +590,39 @@ class Updater {
   cleanDir(dir) {
     const parent = path.dirname(dir);
     const base = path.basename(dir);
-    // Sweep older renamed-aside copies; never fail because of them.
-    try {
-      for (const f of fs.readdirSync(parent)) {
-        if (f.startsWith(`${base}-aside-`)) {
-          try { this.rm(path.join(parent, f), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* still locked; try next check */ }
+    // v0.7.0 Part 2 (#54): bound the asides. Sweep the OLDEST aside copies
+    // first until at most asideLimit remain; never fail because of them. A
+    // folder that still cannot be removed is logged (path and error code)
+    // ONCE per folder, not once per check.
+    const sweepOldest = (reason) => {
+      let asides = asideFolders(parent, base);
+      for (let i = 0; i < asides.length && asides.length > this.asideLimit; i++) {
+        const oldest = asides[i];
+        try {
+          this.rm(oldest, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+          asides = asideFolders(parent, base);
+          i = -1; // the list shrank: restart from the new oldest
+        } catch (e) {
+          if (!this.asideLogged.has(oldest)) {
+            this.asideLogged.add(oldest);
+            this.log(`could not sweep the aside folder ${oldest} (${e.code || e.message}); kept (${reason})`);
+          }
+          // This one is locked: skip it and keep sweeping the next-oldest,
+          // so one locked folder never blocks the whole bound.
         }
       }
-    } catch { /* parent unreadable: nothing to sweep */ }
+    };
+    sweepOldest("retried on a later check");
     if (!fs.existsSync(dir)) return;
     try {
       this.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
     } catch (e) {
+      // v0.7.0 Part 2 (#54): keep the bound - make room by sweeping the oldest
+      // before renaming this one aside.
+      sweepOldest("making room for a new aside");
       const aside = path.join(parent, `${base}-aside-${new Date().toISOString().replace(/[:.]/g, "-")}`);
       fs.renameSync(dir, aside);
+      sweepOldest("after the rename"); // keep the bound once the new aside lands
       this.log(`could not delete ${dir} (${e.code || e.message}); renamed aside to ${aside} (swept on a later check)`);
     }
   }
@@ -657,15 +763,24 @@ class Updater {
       this.log(`refusing to update to ${tag}: its commit is not on origin/main`);
       return { status: "tag-not-on-main", current, latest: tag };
     }
-    // F2: stage a full clone (no --depth) on branch main, not a shallow
-    // detached clone. _check() already cleaned the staging path (including
-    // renaming a locked folder aside), so clone straight into it.
-    this.log(`staging ${tag} (installed ${current})`);
-    await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
-    await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
-    await run("git", ["-C", this.staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
-    await run("git", ["-C", this.staging, "reset", "--hard", tag]);
-    await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    // v0.7.0 Part 2 (#54): REUSE. A staging folder that already holds the
+    // target tag — the tag at HEAD, a clean tree, and its staged build/tests
+    // recorded as passed in the state — is not deleted or re-cloned: the
+    // deferred run left it complete, so go straight to the swap.
+    const lastState = readJson(this.stateFile);
+    if (stagedComplete(this.staging, tag, lastState)) {
+      this.log(`reusing the staged ${tag} (complete and verified; no clone, no delete)`);
+    } else {
+      // F2: stage a full clone (no --depth) on branch main, not a shallow
+      // detached clone. _check() already cleaned the staging path (including
+      // renaming a locked folder aside), so clone straight into it.
+      this.log(`staging ${tag} (installed ${current})`);
+      await run("git", ["clone", "--quiet", "--branch", "main", origin, this.staging], { timeout: 300000 });
+      await run("git", ["-C", this.staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+      await run("git", ["-C", this.staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
+      await run("git", ["-C", this.staging, "reset", "--hard", tag]);
+      await run("git", ["-C", this.staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    }
     const staged = installedVersion(this.staging);
     if (`v${staged}` !== tag) {
       this.cleanDir(this.staging);
@@ -679,9 +794,10 @@ class Updater {
       for (const [cmd, args] of this.build) {
         const realCmd = cmd === "node" ? systemNode() : cmd;
         if (this.runOverride) await this.runOverride(realCmd, args, { cwd: this.staging, env: cleanEnv() });
-        else await run(realCmd, args, { cwd: this.staging, env: cleanEnv() });
+        else await run.call(this, realCmd, args, { cwd: this.staging, env: cleanEnv() });
       }
     } catch (e) {
+      killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
       this.cleanDir(this.staging);
       const failing = failingTestName(e.message);
       const outFile = path.join(path.dirname(this.stateFile), `staging-run-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
@@ -690,6 +806,11 @@ class Updater {
       const reason = failing ? `staged tests failed: ${failing} (full output: ${outFile})` : `staged build/tests failed (full output: ${outFile})`;
       return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile };
     }
+    // v0.7.0 Part 2 (#54): the staged build/tests passed HERE. Recorded so a
+    // later check (this run deferred at the idle wait) can tell a complete,
+    // verified staging from a half-built one and reuse it.
+    this._stagedRecord = { stagedTag: tag, stagedTestsPassed: true };
+    this.writeState({ result: "INFO", status: "staged", version: tag, reason: `staged and verified ${tag}; waiting for the swap` });
     // #69: carry every archive/live-* branch (this run's and any older one)
     // into the staged clone so it survives the swap and stays reachable in the
     // new live install. Never deleted by any later sweep or update.
@@ -713,6 +834,11 @@ class Updater {
     this._waitingVersion = tag;
     if (!(await this.waitIdle())) {
       this.log(`deferring ${tag}: a seat is still busy`);
+      // v0.7.0 Part 2 (#54): keep the staged-record fields on the deferred
+      // state too, so the next check can reuse the complete staged clone
+      // (no re-clone, no re-delete). recordResult writes its own record;
+      // this one lands after it and carries the reuse evidence.
+      this.writeState({ result: "WARN", status: "deferred-busy", version: tag, reason: "a seat is still busy; the complete staged clone is kept and reused on the next check" });
       return { status: "deferred-busy", current, latest: tag };
     }
     // v0.6.7 (#69 follow-up, data-loss defect): keep local untracked state by
@@ -740,6 +866,7 @@ class Updater {
       fs.renameSync(this.staging, this.home);
       this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
     }
+    this._stagedRecord = null; // the staged clone became the install: no reuse record anymore
     // #44: post-swap repair, then the v0.6.7 vrag → session-memory migration.
     for (const ws of this.workspaces?.() ?? []) {
       try {
@@ -916,6 +1043,9 @@ module.exports = {
   cleanEnv,
   systemNode,
   failingTestName,
+  killTree,
+  asideFolders,
+  stagedComplete,
   RETRY_STATUS,
   // v0.7.0 Task 14: the shim-change fingerprint and the doorbell hot-swap.
   shimFingerprint,

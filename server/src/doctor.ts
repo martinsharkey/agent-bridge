@@ -807,6 +807,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkPolicy(ws),
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
+    checkAsideFolders(input.home ?? input.repo),
     checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
     checkFront(ws, serverVersion()),
     checkJournals(ws),
@@ -1085,6 +1086,30 @@ export interface UpdaterState {
   reason?: string;
   /** #69: the branch a diverged install's local changes were archived on. */
   archiveBranch?: string;
+}
+
+/**
+ * v0.7.0 Part 2 (#54): how many aside folders (renamed-aside staging copies
+ * the updater could not delete, e.g. a Windows EPERM lock) sit next to the
+ * live install. OK when none; WARN with the count when any survive — they are
+ * bounded (oldest swept first, at most the configured limit) but each one is
+ * disk the owner may want back once the lock is gone.
+ */
+export function checkAsideFolders(home: string): CheckResult {
+  // The updater's asideFolders is reused (never a second lister). Both
+  // server/src (tsx) and server/build sit two levels below the bridge root.
+  const { asideFolders } = require("../../extension/updater.js") as { asideFolders: (parent: string, base: string) => string[] };
+  const resolved = path.resolve(home);
+  const parent = path.dirname(resolved);
+  const base = path.basename(resolved);
+  const stagingBase = `${base}-staging`;
+  const asides = [...asideFolders(parent, stagingBase), ...asideFolders(parent, base)];
+  if (asides.length === 0) return ok("asides", "no renamed-aside update folders");
+  return warn(
+    "asides",
+    `${asides.length} renamed-aside update folder(s) next to ${base} (a Windows lock kept them from being deleted; the updater sweeps the oldest and keeps at most the configured limit)`,
+    `once no process holds them, they are swept on the next update check; to reclaim the disk now, close editors and run: remove ${path.join(parent, stagingBase + "-aside-*")} and ${path.join(parent, base + "-aside-*")}`,
+  );
 }
 
 /**

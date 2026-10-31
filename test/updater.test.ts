@@ -200,11 +200,16 @@ describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
   it("a locked staging folder (rmSync throws EPERM) still updates via rename-aside, and older aside copies are swept", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    // An older renamed-aside copy, and a locked staging folder left by a failed run.
+    // Older renamed-aside copies, and a locked staging folder left by a failed run.
     fs.mkdirSync(f.home + "-staging", { recursive: true });
     fs.writeFileSync(path.join(f.home + "-staging", "half-built.txt"), "x");
+    // v0.7.0 Part 2 (#54): the asides are bounded, oldest swept first, at most
+    // N (default 3) kept — so seed three older ones and expect only the newest
+    // of them to survive alongside the new one.
     const asideOld = f.home + "-staging-aside-2026-01-01T00-00-00-000Z";
     fs.mkdirSync(asideOld, { recursive: true });
+    fs.mkdirSync(f.home + "-staging-aside-2026-01-02T00-00-00-000Z", { recursive: true });
+    fs.mkdirSync(f.home + "-staging-aside-2026-01-03T00-00-00-000Z", { recursive: true });
     const eperm = Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
     let calls = 0;
     const rm = (dir: string, opts: object) => {
@@ -235,8 +240,11 @@ describe("updater recovery and no-prompt reload (E, #30/#31)", () => {
     // An aside copy exists for the locked folder (renamed aside at least once).
     const asides = fs.readdirSync(path.dirname(f.home)).filter((d) => d.includes("aside-"));
     assert.ok(asides.length >= 1, `expected a renamed-aside folder, got ${asides.join(", ")}`);
-    // The older aside copy was swept.
-    assert.ok(!fs.existsSync(asideOld), "older aside copy removed on the check");
+    // v0.7.0 Part 2 (#54): the asides stay BOUNDED — oldest swept first, at
+    // most the configured limit (default 3) kept. The oldest seeded aside is
+    // gone; the bound holds after the check.
+    assert.ok(!fs.existsSync(asideOld), "oldest aside copy swept on the check");
+    assert.ok(asides.length <= 3, `at most N asides survive, got ${asides.join(", ")}`);
     // UPDATE APPLIED was broadcast, and the window reloaded without a prompt.
     assert.ok(broadcasts.some((b) => /update: UPDATE APPLIED v0\.2\.0/.test(b)), JSON.stringify(broadcasts));
     assert.ok(events.some((e) => e === "reload v0.2.0"), JSON.stringify(events));
