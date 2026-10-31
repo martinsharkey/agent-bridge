@@ -118,6 +118,44 @@ function installedVersion(home) {
 }
 
 /**
+ * v0.6.8 (#53, spec 2026-10-25 §11): one bridge copy per workspace. The
+ * runtime install root for a workspace and version:
+ * <workspace>/.agent-bridge/runtime/<version>/. The staging folder, previous
+ * copy, update lock and update state live alongside under
+ * <workspace>/.agent-bridge/runtime/ (staging/previous as sibling version-named
+ * folders, lock and state in the runtime root). Nothing but the editor
+ * extension is written under the home directory.
+ */
+function runtimeRoot(ws) {
+  return path.join(ws, ".agent-bridge", "runtime");
+}
+
+/** The runtime install path for one workspace and version. */
+function runtimeHome(ws, version) {
+  return path.join(runtimeRoot(ws), String(version));
+}
+
+/** The runtime's staging clone path (a sibling version-named folder, not "-staging": one dir per runtime root). */
+function runtimeStaging(ws) {
+  return path.join(runtimeRoot(ws), "staging");
+}
+
+/** The runtime's previous copy (kept for rollback inside the same runtime root). */
+function runtimePrevious(ws) {
+  return path.join(runtimeRoot(ws), "previous");
+}
+
+/** The runtime's cross-window update lock. */
+function runtimeLockFile(ws) {
+  return path.join(runtimeRoot(ws), "update.lock");
+}
+
+/** The updater's state file inside the workspace runtime. */
+function runtimeStateFile(ws) {
+  return path.join(runtimeRoot(ws), "update-state.json");
+}
+
+/**
  * Cross-window lock so only one VS Code window updates a machine at a time.
  * Returns a release function, or null if another live process holds it.
  *
@@ -145,6 +183,7 @@ function acquireLock(lockFile, { staleAfterMs, phase = "check", onTakeover } = {
     } catch { return null; }
   };
   try {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true }); // v0.6.8: the runtime root may not exist yet
     const held = readHolder();
     if (held && held.pid !== process.pid && alive(held.pid)) {
       const waitedMs = Number.isFinite(held.acquiredAt) ? Date.now() - held.acquiredAt : NaN;
@@ -160,6 +199,20 @@ function acquireLock(lockFile, { staleAfterMs, phase = "check", onTakeover } = {
       if (held && held.pid === process.pid) fs.unlinkSync(lockFile);
     } catch {}
   };
+}
+
+/**
+ * v0.6.8 (#53): the workspace whose runtime `home` belongs to, or null for a
+ * legacy (home-folder) install. `home` is under <ws>/.agent-bridge/runtime/...
+ * when it was installed there by setup, the updater or doctor --fix.
+ */
+function runtimeRootFor(home) {
+  const abs = path.resolve(home);
+  // .../<ws>/.agent-bridge/runtime/<version>
+  const marker = `${path.sep}.agent-bridge${path.sep}runtime${path.sep}`;
+  const i = abs.indexOf(marker);
+  if (i <= 0) return null;
+  return abs.slice(0, i);
 }
 
 /** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
@@ -212,11 +265,20 @@ class Updater {
    this.runOverride = o.runOverride ?? null;
    // Item 11: a lock older than the full idle-wait window (deferLimit × pollMs) is stale.
    this.staleLockAfterMs = o.staleLockAfterMs ?? (o.deferLimit ?? 3600) * (o.pollMs ?? 1000);
-    this.staging = `${o.home}-staging`;
-    this.previous = `${o.home}-previous`;
-    this.lockFile = path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
-    // The updater's own state (last result), next to the live clone — never in a workspace.
-    this.stateFile = o.stateFile ?? path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`);
+   // v0.6.8 (#53, spec §11): per-workspace runtime. When `home` sits under a
+   // workspace's .agent-bridge/runtime/ tree (setup, updater and doctor put it
+   // there), staging/previous/lock/state all move under the same runtime root
+   // and nothing lands beside the workspace folder. The legacy home layout
+   // (~/.agent-bridge with -staging/-previous siblings) still works: Part 2's
+   // migration moves it before any new update runs.
+   const wsRuntime = runtimeRootFor(o.home);
+   this.staging = wsRuntime ? runtimeStaging(wsRuntime) : `${o.home}-staging`;
+   this.previous = wsRuntime ? runtimePrevious(wsRuntime) : `${o.home}-previous`;
+   this.lockFile = wsRuntime ? runtimeLockFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update.lock`);
+   // The updater's own state (last result): inside the workspace runtime; for a
+   // legacy home install, next to the live clone as before.
+   this.stateFile = o.stateFile ?? (wsRuntime ? runtimeStateFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`));
+   this.ws = wsRuntime; // the workspace this runtime belongs to (tests and repair read it)
     this.busy = false;
     // Build/verify steps run in the staged clone; injectable for tests.
     this.build = o.build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]];
@@ -632,10 +694,23 @@ class Updater {
       if (fs.existsSync(src)) fs.cpSync(src, path.join(this.staging, keep), { recursive: true });
     }
     this._installVragDirs = ["vrag/data", "vrag/.chroma"].filter((d) => fs.existsSync(path.join(this.home, d)));
-    this.cleanDir(this.previous);
-    fs.renameSync(this.home, this.previous);
-    fs.renameSync(this.staging, this.home);
-    this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
+    // v0.6.8 (#53): in a per-workspace runtime, each release lives in its own
+    // version folder. The old version's folder is left in place (that IS the
+    // previous copy, and the runtime's history); the staged clone becomes
+    // runtime/<new version>. A legacy home install keeps the rename swap.
+    if (this.ws) {
+      const newHome = runtimeHome(this.ws, staged);
+      this.cleanDir(newHome);
+      fs.renameSync(this.staging, newHome);
+      this.log(`installed ${tag} at ${newHome}; previous kept at ${this.home}`);
+      this.previous = this.home; // the old version folder, still in place
+      this.home = newHome;
+    } else {
+      this.cleanDir(this.previous);
+      fs.renameSync(this.home, this.previous);
+      fs.renameSync(this.staging, this.home);
+      this.log(`swapped in ${tag}; previous kept at ${this.previous}`);
+    }
     // #44: post-swap repair, then the v0.6.7 vrag → session-memory migration.
     for (const ws of this.workspaces?.() ?? []) {
       try {
@@ -764,4 +839,37 @@ module.exports = {
   failingTestName,
   RETRY_STATUS,
   defaultHome: () => path.join(os.homedir(), ".agent-bridge"),
+  // v0.6.8 (#53): per-workspace runtime paths.
+  runtimeRoot,
+  runtimeHome,
+  runtimeStaging,
+  runtimePrevious,
+  runtimeLockFile,
+  runtimeStateFile,
+  runtimeRootFor,
+  /** Install the runtime into a workspace: clone the release tag, build, test. Used by setup, the updater and doctor --fix. */
+  installRuntime: async (ws, tag, { origin, run: runFn = run, build } = {}) => {
+    const home = runtimeHome(ws, tag.replace(/^v/, ""));
+    if (fs.existsSync(home)) return { home, status: "already-installed" };
+    fs.mkdirSync(runtimeRoot(ws), { recursive: true });
+    const staging = runtimeStaging(ws);
+    if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    await runFn("git", ["clone", "--quiet", "--branch", "main", origin, staging], { timeout: 300000 });
+    await runFn("git", ["-C", staging, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    await runFn("git", ["-C", staging, "fetch", "--quiet", "--tags", "--force", "origin"], { timeout: 120000 });
+    await runFn("git", ["-C", staging, "reset", "--hard", tag]);
+    await runFn("git", ["-C", staging, "branch", "--set-upstream-to=origin/main", "main"]);
+    const staged = installedVersion(staging);
+    if (`v${staged}` !== tag) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
+    }
+    for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
+      const realCmd = cmd === "node" ? systemNode() : cmd;
+      await runFn(realCmd, args, { cwd: staging, env: cleanEnv() });
+    }
+    fs.mkdirSync(path.dirname(home), { recursive: true });
+    fs.renameSync(staging, home);
+    return { home, status: "installed" };
+  },
 };

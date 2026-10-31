@@ -34,6 +34,15 @@ describe("J: fresh install is accepted for every registry host", () => {
       }
       const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
       delete env.VSCODE_EXTENSIONS_DIR;
+      // v0.6.8 (#53): init writes workspace-runtime paths, so the workspace
+      // needs the runtime the release installs (server entry + CLI), as setup
+      // puts there. Seeded from this tree's own build.
+      const runtime = path.join(ws, ".agent-bridge", "runtime", ownVersion);
+      fs.mkdirSync(path.join(runtime, "server", "build"), { recursive: true });
+      fs.mkdirSync(path.join(runtime, "cli"), { recursive: true });
+      fs.writeFileSync(path.join(runtime, "package.json"), JSON.stringify({ name: "agent-bridge", version: ownVersion }));
+      fs.writeFileSync(path.join(runtime, "server", "build", "index.js"), "");
+      fs.copyFileSync(path.join(root, "cli", "agent-bridge.mjs"), path.join(runtime, "cli", "agent-bridge.mjs"));
       // The real CLI, exactly as the owner runs it.
       execFileSync(process.execPath, [cli, "init", ws, "--hosts", host.id], { encoding: "utf8", env });
       const out = execFileSync(process.execPath, [cli, "--workspace", ws, "doctor", "--json"], { encoding: "utf8", env });

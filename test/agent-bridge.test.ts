@@ -119,6 +119,7 @@ describe("agent-bridge mailbox (direct import)", () => {
 
 // --- End-to-end: two real MCP server processes over stdio ---
 const SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../server/build/index.js");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function startServer(agent: string | null, ws: string, extraEnv: Record<string, string> = {}) {
   const args = agent === null ? [SERVER, "--workspace", ws] : [SERVER, "--agent", agent, "--workspace", ws];
@@ -503,19 +504,23 @@ describe("agent-bridge init", () => {
     assert.strictEqual(gi.match(/\.agent-bridge\//g)?.length, 1);
   });
 
-  it("writes $HOME-relative paths with '/' on every platform, so committed config works on macOS and Windows", () => {
+  it("v0.6.8 (#53): writes workspace-runtime paths with '/', so config works on macOS and Windows with no home or absolute path", () => {
     const ws = tmpWs();
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
-    // Count the install as under the home folder: os.homedir() reads USERPROFILE on Windows and HOME elsewhere.
-    const home = path.resolve(path.dirname(cli), "..", "..");
-    execFileSync(process.execPath, [cli, "init", ws], { env: { ...process.env, HOME: home, USERPROFILE: home } });
+    const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+    execFileSync(process.execPath, [cli, "init", ws]);
     const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(ws, ...p), "utf8"));
     const claudeArg: string = read(".mcp.json").mcpServers["agent-bridge"].args[0];
     const zooArg: string = read(".roo", "mcp.json").mcpServers["agent-bridge"].args[0];
     const hook: string = read(".claude", "settings.json").hooks.SessionStart[0].hooks[0].command;
-    assert.match(claudeArg, /^\$\{HOME\}\//, claudeArg);
-    assert.match(zooArg, /^\$\{env:HOME\}\//, zooArg);
-    assert.match(hook, /"\$HOME\//, hook);
-    for (const p of [claudeArg, zooArg, hook]) assert.ok(!p.includes("\\"), "a backslash in committed config: " + p);
+    // Workspace variables only, into .agent-bridge/runtime/<version>/.
+    assert.match(claudeArg, /^\$\{CLAUDE_PROJECT_DIR:-\.\}\/\.agent-bridge\/runtime\//, claudeArg);
+    assert.match(zooArg, /^\$\{workspaceFolder\}\/\.agent-bridge\/runtime\//, zooArg);
+    assert.ok(zooArg.includes(`runtime/${version}/`), zooArg);
+    assert.match(hook, /\$\{CLAUDE_PROJECT_DIR\}\/\.agent-bridge\/runtime\//, hook);
+    for (const p of [claudeArg, zooArg, hook]) {
+      assert.ok(!p.includes("\\"), "a backslash in committed config: " + p);
+      assert.ok(!/\$\{HOME\}|\/Users\/|~\//.test(p), "a home or absolute path in committed config: " + p);
+    }
   });
 });

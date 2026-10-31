@@ -162,9 +162,14 @@ export function expandConfigPathForHost(
   } else if (format === "claude") {
     // ${VAR} and ${VAR:-default} (mcp.md:658-659). HOME resolves with
     // USERPROFILE on Windows, so it is handled by homeFor, not env.HOME.
-    out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, v: string, d?: string) =>
-      v === "HOME" ? home : env[v] ?? d ?? ""
-    );
+    // CLAUDE_PROJECT_DIR (mcp.md:119) is set in the server's own env by the
+    // host; doctor expands it against the workspace it is checking, whatever
+    // the `:-` default says, because that is the project root it names.
+    out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_, v: string, d?: string) => {
+      if (v === "HOME") return home;
+      if (v === "CLAUDE_PROJECT_DIR") return env[v] ?? ws;
+      return env[v] ?? d ?? "";
+    });
   }
   return out.replace(/\$\{HOME\}/g, home).replace(/\$HOME/g, home);
 }
@@ -252,7 +257,16 @@ export function checkMcpConfigs(
       problems.push(`${e.file}: ${literal} not expanded by ${e.host.displayName} (${e.host.mcpConfig.format} format); set the variable or rewrite the entry`);
       continue;
     }
-    if (!fs.existsSync(expanded)) {
+    // v0.6.8 (#53, spec §11): every bridge path must resolve inside the
+    // workspace. A home or absolute path outside it FAILs (one copy per
+    // workspace; the config must point at the workspace runtime).
+    const resolved = path.resolve(expanded);
+    const inside = resolved === ws || resolved.startsWith(ws + path.sep);
+    if (!inside) {
+      problems.push(`${e.file}: ${script} resolves to ${expanded}, outside the workspace; agent-bridge runs from <workspace>/.agent-bridge/runtime/`);
+      continue;
+    }
+    if (!fs.existsSync(resolved)) {
       problems.push(`${e.file}: ${script} resolves to ${expanded}, which does not exist`);
     }
   }

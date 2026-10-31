@@ -17,7 +17,8 @@ const ALLOW: Array<[string, string]> = [
   ["cli/agent-bridge.mjs", 'const DEFAULT_INIT_HOSTS = ["claude-code", "zoo"];'],
   ["cli/agent-bridge.mjs", "CLAUDE_PROJECT_DIR"], // documented Claude Code env var (corpora/vendor/claude-code/mcp.md), not a seat
   ["cli/agent-bridge.mjs", 'x.api === "claude-code-hooks"'], // v0.7.0: registry api schema value, not a seat (journal-hook's seat lookup)
-  ["cli/agent-bridge.mjs", "serverFor(host.mcpConfig.homeVar ?? \"${HOME}\")"],
+  ["cli/agent-bridge.mjs", 'h.api === "claude-code-hooks"'], // v0.6.8: same schema value (the hook writer's per-host CLI path)
+  ["cli/agent-bridge.mjs", "serverFor(host.mcpConfig.homeVar ?? \"${HOME}\", entryVar)"],
   ["cli/agent-bridge.mjs", "const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);"],
   ["cli/agent-bridge.mjs", "const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;"],
   ["cli/agent-bridge.mjs", "const roo = reg.hosts.find((h) => h.api === \"roo-family\");"],
@@ -35,6 +36,8 @@ const ALLOW: Array<[string, string]> = [
   ["server/src/mailbox.ts", "roo-code/zoo-code→zoo"],
   ["server/src/mailbox.ts", "ibm-bob→bob"],
   // server/src/doctor.ts default preamble seat
+  ["extension/extension.js", 'const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";'], // v0.6.8: documented Claude Code variable (mcp.md:119,123), not a seat
+  ["server/src/doctor.ts", 'if (v === "CLAUDE_PROJECT_DIR") return env[v] ?? ws;'], // v0.6.8: documented Claude Code variable (mcp.md:119), not a seat
   ["server/src/doctor.ts", 'workerInstructions(p, p.lead ?? "zoo")'],
   ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
   ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat

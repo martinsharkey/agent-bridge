@@ -56,20 +56,24 @@ const requireMe = () => {
 const out = (x) => console.log(JSON.stringify(x, null, 2));
 const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
 
-// Paths written into workspace config. Prefer a $HOME-relative form so configs travel between machines
-// that install the bridge at ~/.agent-bridge.
-// Always '/', whatever the platform: the config is committed and read on macOS and Windows alike,
-// and Node accepts '/' on Windows (a '\' written on Windows cannot be resolved on a Mac).
-const homeRel = HOME_DIR.startsWith(os.homedir() + path.sep) ? HOME_DIR.slice(os.homedir().length).split(path.sep).join("/") : null;
-// The server path written for a host, using that host's own home variable
-// (${env:HOME} for roo-family, ${HOME} for claude-code, per hosts/registry.json).
-const serverFor = (homeVar) => {
-  const abs = path.join(HOME_DIR, "server/build/index.js").split(path.sep).join("/");
-  if (!homeRel) return abs;
-  const rel = `${homeVar}${homeRel}/server/build/index.js`;
-  return rel;
-};
-const cliFor = () => (homeRel ? `"$HOME${homeRel}/cli/agent-bridge.mjs"` : JSON.stringify(path.join(HOME_DIR, "cli/agent-bridge.mjs")));
+// v0.6.8 (#53, spec 2026-10-25 §11; layout spec 2026-10-29 §3 rule 3): one
+// bridge copy per workspace. The runtime install lives at
+// <workspace>/.agent-bridge/runtime/<version>/, and every path written into a
+// host config or hook is workspace-relative through that host's OWN variable:
+// ${workspaceFolder} for roo/vscode/bob formats (corpora/vendor/zoo-code
+// observed; docs/vendor/vscode/mcp-configuration.md:104; agenticsquadtemplate
+// .bob/mcp.json), ${CLAUDE_PROJECT_DIR} for claude-code (corpora/vendor/
+// claude-code/hooks.md:593, mcp.md:119 — set on stdio MCP servers and hooks
+// alike; a `:-` default is required in .mcp.json command/args per mcp.md:123).
+// No absolute or home paths anywhere in the generated config.
+// Always '/', whatever the platform: the config is read on macOS and Windows
+// alike, and Node accepts '/' on Windows (a '\' written on Windows cannot be
+// resolved on a Mac).
+const RUNTIME_VERSION = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "package.json"), "utf8")).version;
+// The server path written for a host, using that host's own workspace variable.
+const serverFor = (homeVar, wsVar) => `${wsVar ?? "${workspaceFolder}"}/.agent-bridge/runtime/${RUNTIME_VERSION}/server/build/index.js`;
+// The CLI path written into hooks, workspace-relative.
+const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${RUNTIME_VERSION}/cli/agent-bridge.mjs`;
 
 function mergeJson(file, mutate) {
   let data = {};
@@ -96,7 +100,10 @@ const hostsTools = (await import(pathToFileURL(path.join(HOME_DIR, "server/build
 function configFor(host) {
   const tools = hostsTools();
   const wsVar = host.mcpConfig.workspaceVar ?? null;
-  const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}")] };
+  // v0.6.8: claude-code has no workspaceVar in the registry but understands
+  // ${CLAUDE_PROJECT_DIR:-.} in .mcp.json (mcp.md:119,123).
+  const entryVar = wsVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+  const entry = { command: "node", args: [serverFor(host.mcpConfig.homeVar ?? "${HOME}", entryVar)] };
   if (wsVar) entry.args.push("--workspace", wsVar);
   if (host.mcpConfig.format === "roo") entry.timeout = 3600;
   if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = tools;
@@ -141,12 +148,18 @@ function init(ws, opts = {}) {
   for (const host of hookHosts) mergeJson(path.join(ws, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
     d.hooks.SessionStart ??= [];
-    const command = `node ${cliFor()} session-start`;
+    // v0.6.8 (#53): the hook command is workspace-relative. claude-code-hooks
+    // substitute ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593);
+    // bob hooks run from the task working directory with no path variable
+    // (corpora/vendor/ibm-bob lifecycle-hooks.md "Command details"), so they get
+    // a plain relative path, like the observed `node .bob/hooks/...` commands.
+    const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
+    const command = `node ${hookCliFor(host)} session-start`;
     const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
     if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
     // The journal hooks (v0.7.0): PostToolUse/UserPromptSubmit/Stop, the same
     // stdin-JSON payload shape the SessionStart hook receives.
-    const jcommand = `node ${cliFor()} journal-hook`;
+    const jcommand = `node ${hookCliFor(host)} journal-hook`;
     for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {
       d.hooks[ev] ??= [];
       const seen = d.hooks[ev].some((g) => (g.hooks ?? []).some((h) => h.command === jcommand));
@@ -284,10 +297,13 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     },
     ensureHooks: (host) => {
       // The exact hook write init uses; only reachable with --hooks (owner).
+      // v0.6.8: workspace-relative, per host (claude-code-hooks substitute
+      // ${CLAUDE_PROJECT_DIR}; bob runs from the task working directory).
+      const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
       mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
         d.hooks ??= {};
         d.hooks.SessionStart ??= [];
-        const command = `node ${cliFor()} session-start`;
+        const command = `node ${hookCliFor(host)} session-start`;
         const exists = d.hooks.SessionStart.some((g) => (g.hooks ?? []).some((h) => h.command === command));
         if (!exists) d.hooks.SessionStart.push({ hooks: [{ type: "command", command, timeout: 10 }] });
       });

@@ -133,11 +133,17 @@ async function activate(context) {
   // same merge the CLI's init uses; BRIDGE HEALED names what was restored.
   let healRoot = ws;
   const serverEntryFor = (host) => {
-    // Same shape the CLI writes: node <home>/server/build/index.js --workspace <var>.
-    const homeVar = host.mcpConfig.homeVar ?? "${HOME}";
-    const home = process.env.AGENT_BRIDGE_HOME || path.join(__dirname, "..");
-    const server = `${homeVar}${path.relative(require("node:os").homedir(), home).split(path.sep).join("/")}/server/build/index.js`;
-    const entry = { command: "node", args: [server] };
+    // Same shape the CLI writes. v0.6.8 (#53): one copy per workspace — the
+    // entry points into <ws>/.agent-bridge/runtime/<version>/ through the
+    // host's own workspace variable (${workspaceFolder} for roo/vscode/bob;
+    // ${CLAUDE_PROJECT_DIR:-.} for claude-code, mcp.md:119,123). The runtime
+    // version is the extension's own (this code ships inside it).
+    let version = null;
+    try { version = require("./package.json").version; } catch { /* dev tree */ }
+    const runtimeDir = version ? `.agent-bridge/runtime/${version}` : null;
+    const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+    const server = runtimeDir ? `${wsVar}/${runtimeDir}/server/build/index.js` : null;
+    const entry = { command: "node", args: server ? [server] : [] };
     if (host.mcpConfig.workspaceVar) entry.args.push("--workspace", host.mcpConfig.workspaceVar);
     if (host.mcpConfig.format === "roo") entry.timeout = 3600;
     if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = hostsMod.toolsList();
@@ -1205,8 +1211,28 @@ async function activate(context) {
 // mailbox it broadcasts nothing and records why in its state file.
 function startUpdater(context, { ws, doorbells, mb, attachNote }) {
   const attached = Boolean(ws) && doorbells.length > 0;
-  const { Updater, defaultHome } = require("./updater.js");
-  const home = process.env.AGENT_BRIDGE_HOME || defaultHome();
+  const { Updater, defaultHome, runtimeHome } = require("./updater.js");
+  // v0.6.8 (#53, spec 2026-10-25 §11): the updater runs per workspace. When a
+  // workspace is attached, the runtime is <ws>/.agent-bridge/runtime/<version>;
+  // the extension itself (this file) is the one thing still loaded from the
+  // editor's own extension dir, which the host requires per user. A window
+  // attached to no workspace keeps the legacy home updater (nothing to update
+  // in place until a workspace adopts the runtime; Part 2 migrates it).
+  let home;
+  if (ws) {
+    const installed = (() => {
+      try { return JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version; } catch { return null; }
+    })();
+    home = process.env.AGENT_BRIDGE_HOME || (installed ? runtimeHome(ws, installed) : defaultHome());
+    if (!fs.existsSync(path.join(home, ".git"))) {
+      // No runtime yet: fall back to the legacy home clone (pre-migration), so
+      // the first update after upgrading still works and the migration can run.
+      const legacy = defaultHome();
+      if (fs.existsSync(path.join(legacy, ".git"))) home = legacy;
+    }
+  } else {
+    home = process.env.AGENT_BRIDGE_HOME || defaultHome();
+  }
   const updater = new Updater({
     home,
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),

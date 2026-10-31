@@ -54,16 +54,25 @@ describe("#50: the MCP home variable resolves on Windows (USERPROFILE)", () => {
     assert.match(r.fix, /\$\{AGENT_BRIDGE_MISSING_HOME\}/);
   });
 
-  it("checkMcpConfigs resolves a ${HOME} script through USERPROFILE rules when only that is set", () => {
+  it("v0.6.8 (#53): checkMcpConfigs resolves the workspace runtime script; a ${HOME} path FAILs (outside the workspace)", () => {
     const w = ws("ab-50-home-");
-    const home = tmp("ab-50-homedir-");
-    const script = path.join(home, "server", "build", "index.js");
+    // The workspace runtime, as init writes it for claude-code.
+    const script = path.join(w, ".agent-bridge", "runtime", "0.6.8", "server", "build", "index.js");
     fs.mkdirSync(path.dirname(script), { recursive: true });
     fs.writeFileSync(script, "");
-    fs.writeFileSync(path.join(w, ".mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: ["${HOME}/server/build/index.js".replace("${HOME}", "${HOME}")] } } }));
-    // Windows-style env: only USERPROFILE. checkMcpConfigs must still resolve.
-    const r = checkMcpConfigs(w, undefined, { USERPROFILE: home } as any, "win32");
+    fs.writeFileSync(path.join(w, ".mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: ["${CLAUDE_PROJECT_DIR:-" + w + "}/.agent-bridge/runtime/0.6.8/server/build/index.js"] } } }));
+    // Windows-style env: only USERPROFILE. The workspace variable resolves.
+    const r = checkMcpConfigs(w, undefined, { USERPROFILE: "C:\\Users\\opstrading" } as any, "win32");
     assert.strictEqual(r.status, "OK", r.detail);
+    // A home path is outside the workspace: FAIL under the v0.6.8 rule.
+    const home = tmp("ab-50-homedir-");
+    const homeScript = path.join(home, "server", "build", "index.js");
+    fs.mkdirSync(path.dirname(homeScript), { recursive: true });
+    fs.writeFileSync(homeScript, "");
+    fs.writeFileSync(path.join(w, ".mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: ["${HOME}/server/build/index.js"] } } }));
+    const r2 = checkMcpConfigs(w, undefined, { HOME: home } as any, "darwin");
+    assert.strictEqual(r2.status, "FAIL", r2.detail);
+    assert.match(r2.fix, /outside the workspace/);
   });
 
   it("marked: Windows behaviour to be verified on Windows by opstrading", () => {
