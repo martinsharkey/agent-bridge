@@ -1023,7 +1023,12 @@ async function start(ctx) {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
       },
-      isIdle: () => !current && stackEmpty(),
+      // #54 (the v0.6.2 liveness rule, now in the doorbell's own signal): a
+      // task restored into the panel that is not running (no host event since
+      // activation, restored-idle by the host's history) does not make this
+      // seat busy. waitIdle — and the v0.7.0 doorbell-only hot swap — must not
+      // be blocked by the very bug an update fixes.
+      isIdle: () => !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
     };
   }
 
