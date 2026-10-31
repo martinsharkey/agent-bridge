@@ -59,6 +59,8 @@ import {
   decideApproval,
   approvalHash,
   interruptSeat,
+  reloadSeat,
+  requestUpdateCheck,
   listQueue,
   dropQueued,
   reorderQueue,
@@ -506,6 +508,52 @@ server.registerTool(
     try {
       const identity = requireSeat();
       return ok(interruptSeat(workspace, identity, seat, reason ?? "interrupted", instruction ?? ""));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.1 #88 (a): a lead-only reload of a seat's window over the bridge. The
+// worker's task is resumed from its journal; this breaks the deadlock where a
+// worker is stuck on an approval only the new release's decide can answer.
+server.registerTool(
+  "reload",
+  {
+    description:
+      "Reload a worker seat's window (lead or human seat only, audited). Use it when the seat is stuck on an approval only a newer bridge release can answer: " +
+      "the reload runs the new release and the seat's task resumes from its journal. The seat is told and the owner notified; every attempt is audited.",
+    inputSchema: {
+      seat: z.string().describe("The worker seat whose window to reload"),
+      reason: z.string().optional().describe("Why (goes to the seat, the audit and the owner notice; default 'reload requested over the bridge')"),
+    },
+  },
+  async ({ seat, reason }) => {
+    try {
+      const identity = requireSeat();
+      return ok(reloadSeat(workspace, identity, seat, reason ?? "reload requested over the bridge"));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// v0.7.1 #86: an agent-triggered update check over the bridge (lead or human
+// seat only, audited). Runs the same updater — staged tests and rollback —
+// once; a check already in progress is not run twice.
+server.registerTool(
+  "update_check",
+  {
+    description:
+      "Request an agent-bridge update check now (lead or human seat only, audited), instead of waiting for the 6-hour timer or a command-palette click. " +
+      "The doorbell runs one forced check on its next tick and the result (staged, applied, deferred or failed) is broadcast as usual. " +
+      "A check already waiting or running is not started twice.",
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      const identity = requireSeat();
+      return ok(requestUpdateCheck(workspace, identity));
     } catch (e) {
       return fail(e);
     }

@@ -96,9 +96,15 @@ test("the runner writes its own log and still prints the summary (real entry poi
   const pass = path.join(tmp, "passing.test.ts");
   fs.writeFileSync(pass, 'import { test } from "node:test";\ntest("passes", () => {});\n');
   const logArg = path.relative(root, path.join(tmp, "nested", "gate.txt"));
-  const rr = spawnSync("npm", ["--prefix", root, "test", "--", "--log", logArg], {
+  // #100: on Windows npm is npm.cmd and only runs through a shell — the same
+  // rule scripts/setup.mjs applies. Without it spawnSync finds no executable,
+  // and rr.status is undefined with empty stdout. The command and arguments
+  // are fixed strings; no interpolation reaches the shell.
+  const win = process.platform === "win32";
+  const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", root, "test", "--", "--log", logArg], {
     cwd: tmp,
     encoding: "utf8",
+    shell: win,
     env: { ...process.env, AB_TEST_FILES: pass },
   });
   assert.equal(rr.status, 0, `runner exit 0, stdout: ${rr.stdout?.slice(-500)} stderr: ${rr.stderr?.slice(-500)}`);

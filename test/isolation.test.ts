@@ -2,7 +2,7 @@
 // workspace, from a release tag, and nothing is written under the home folder
 // except the editor extension. The updater's home, staging, previous, lock and
 // state locations all live under <workspace>/.agent-bridge/runtime/.
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -118,7 +118,9 @@ describe("v0.6.8 Part 1: the runtime lives in the workspace (Task 12b, spec §11
   });
 
   it("doctor FAILs on an agent-bridge path outside the workspace (other than the extension)", async () => {
-    const doctor = await import(path.join(root, "server", "src", "doctor.ts"));
+    // #100: dynamic import() needs a file:// URL, not a bare path — on Windows
+    // a path like C:\... parses as URL protocol 'c:' (ERR_UNSUPPORTED_ESM_URL_SCHEME).
+    const doctor = await import(pathToFileURL(path.join(root, "server", "src", "doctor.ts")).href);
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-doc-"));
     fs.mkdirSync(path.join(ws, ".mcp.json") && path.dirname(path.join(ws, ".mcp.json")), { recursive: true });
     // A config pointing outside the workspace (an absolute path under a temp home).

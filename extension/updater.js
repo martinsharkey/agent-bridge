@@ -354,6 +354,8 @@ class Updater {
    * @param {number} [o.pollMs]       idle-wait poll interval (default 1 s)
    * @param {number} [o.deferLimit]   idle-wait iteration cap before deferring (default 3600)
    * @param {string} [o.attachNote]   why this window attached to no workspace (#57); recorded in the state file
+   * @param {number} [o.reloadBlockedAfterMs]  #88: how long an approval-blocked seat may block the reload before it is treated as reloadable (default 10 min)
+   * @param {() => string[]} [o.approvalBlockedSeats]  #88: seats whose ONLY open task is blocked on an approval prompt (with how long it has been unchanged, when known)
    */
   constructor(o) {
     Object.assign(this, o);
@@ -390,6 +392,18 @@ class Updater {
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.pollMs = o.pollMs ?? 1000;
     this.deferLimit = o.deferLimit ?? 3600;
+    // v0.7.1 #88: the deadlock breaker. A worker blocked on an approval only
+    // the NEW release's decide could answer never goes idle, so the reload
+    // would wait forever. After this long with an unchanged approval-blocked
+    // seat, waitIdle treats it as reloadable (the journal and auto-resume
+    // bring the task back) and tells the lead before reloading. From
+    // configuration: the reloadBlockedAfterMs option, or the
+    // AGENT_BRIDGE_RELOAD_BLOCKED_AFTER_MS env var; default 10 minutes.
+    this.reloadBlockedAfterMs = o.reloadBlockedAfterMs ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_RELOAD_BLOCKED_AFTER_MS ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 10 * 60 * 1000;
+    })();
+    this.approvalBlockedSeats = o.approvalBlockedSeats ?? (() => []);
     this.reload = o.reload ?? o.promptReload;
     this.confirmReload = !!o.confirmReload;
     // v0.7.0 Task 14 (#31): the doorbell hot-swap and the shim fingerprint.
@@ -412,6 +426,7 @@ class Updater {
     this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
     this.timer = null;
     this.stopped = false;
+    this._reloadTold = false; // #88: the lead-notice flag for the current waitIdle
   }
 
   // --- scheduling (#30 recovery): backoff after failure, normal interval otherwise ---
@@ -658,13 +673,68 @@ class Updater {
    * the host's history is NOT busy, even though its stack is non-empty. While
    * waiting, the state file records `waiting-idle` with the busy seats' names
    * (shown by doctor and the status command).
+   *
+   * v0.7.1 #88 (b): a host whose only open task is blocked on an approval
+   * prompt, unchanged for longer than reloadBlockedAfterMs, no longer blocks
+   * the reload forever. Once every busy seat is either gone or
+   * approval-blocked past the grace period, the lead is told (a broadcast,
+   * once per wait) and waitIdle resolves true so the reload proceeds — the
+   * journal and auto-resume bring the worker's task back, and the new
+   * release's decide can answer its prompt.
    */
   waitIdle(limit = this.deferLimit) {
+    // #88: `limit` is a wait budget in SECONDS (the documented "up to 3600 × 1 s"),
+    // not an iteration count, so a shorter pollMs never shortens the wait. The
+    // budget covers the grace wait too: an approval-blocked seat that never
+    // passes its grace period eventually gives up the lock (the caller alerts
+    // the owner) rather than waiting forever.
+    const deadline = Date.now() + limit * 1000;
+    const blockedFor = () => {
+      const m = new Map();
+      for (const s of this.approvalBlockedSeats()) {
+        // The seat may report its blocked-for duration in ms; a bare name
+        // means "blocked since the first poll of this wait".
+        m.set(typeof s === "string" ? s : s.seat, typeof s === "string" ? null : s.blockedForMs);
+      }
+      return m;
+    };
+    const firstSeen = new Map();
+    this._reloadTold = false; // one lead notice per wait, not per process
     return new Promise((resolve) => {
       const step = () => {
+        if (Date.now() >= deadline) return resolve(false);
         const busy = [...this.busySeats(), ...this.hookSeatsBusy()];
         if (busy.length === 0) return resolve(true);
-        if (limit-- <= 0) return resolve(false);
+        const blocked = blockedFor();
+        const reloadable = busy.filter((seat) => blocked.has(seat));
+        if (reloadable.length > 0 && reloadable.length === busy.length) {
+          const now = Date.now();
+          const everySeatPastGrace = reloadable.every((seat) => {
+            const reported = blocked.get(seat);
+            if (typeof reported === "number") return reported >= this.reloadBlockedAfterMs;
+            if (!firstSeen.has(seat)) firstSeen.set(seat, now);
+            return now - firstSeen.get(seat) >= this.reloadBlockedAfterMs;
+          });
+          if (everySeatPastGrace) {
+            // Tell the lead before the reload (once per wait).
+            if (!this._reloadTold) {
+              this._reloadTold = true;
+              const text = `UPDATE RELOAD: every busy seat (${busy.join(", ")}) has been blocked on an approval prompt for over ${Math.round(this.reloadBlockedAfterMs / 1000)}s; reloading this window now so the new release can answer it. The worker's task is resumed from its journal.`;
+              try { this.broadcast?.(text, "update"); } catch (e) { this.log(`reload notice failed: ${e.message}`); }
+              this.log(text);
+            }
+            return resolve(true);
+          }
+          // Still inside the grace period: keep waiting WITHOUT spending the
+          // defer budget. The reload-blocked grace (reloadBlockedAfterMs, a
+          // default 10 min) is shorter than the defer limit (3600 s) in any
+          // sane deployment, but a test or a tight configuration may set
+          // reloadBlockedAfterMs past the limit; the grace wait is its own
+          // budget, so it is not cut short by the defer count (#88).
+          this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for approval-blocked seat(s) inside the ${Math.round(this.reloadBlockedAfterMs / 1000)}s reload grace: ${busy.join(", ")}` });
+          this.sleep(this.pollMs).then(step);
+          return;
+        }
         this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for busy seat(s): ${busy.join(", ")}` });
         this.sleep(this.pollMs).then(step);
       };

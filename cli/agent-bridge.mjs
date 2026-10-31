@@ -334,6 +334,7 @@ async function init(ws, opts = {}) {
  ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
  ${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
+#84: editor windows already open in this folder attach automatically (no window reload needed).
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
   code --install-extension ${path.join(ws, ".agent-bridge", "runtime", activeRuntimeVersion, "extension", "agent-bridge.vsix")}`);
 }
@@ -641,6 +642,23 @@ else if (cmd === "decide") {
   out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
   process.exit(0);
 }
+// v0.7.1 #88: reload a worker seat's window over the bridge (lead or human
+// seat only, audited). With AGENT_BRIDGE_NAME set, the CLI acts as that seat
+// (the mailbox enforces lead/human); with nothing set it acts as the human
+// seat. agent-bridge reload <seat> [reason...]
+else if (cmd === "reload") {
+  const seat = me || mb.HUMAN_SEAT;
+  const reason = argv.slice(3).join(" ") || "reload requested over the bridge";
+  out(mb.reloadSeat(ws, seat, a1, reason));
+  process.exit(0);
+}
+// v0.7.1 #86: request an update check over the bridge (lead or human seat
+// only, audited). agent-bridge update-check
+else if (cmd === "update-check") {
+  const seat = me || mb.HUMAN_SEAT;
+  out(mb.requestUpdateCheck(ws, seat));
+  process.exit(0);
+}
 // #59: interrupt a worker seat and control its queue. With AGENT_BRIDGE_NAME
 // set, the CLI acts as that seat (the mailbox enforces lead /
 // interruptibleBy); with nothing set it acts as the human seat.
@@ -818,7 +836,20 @@ else if (cmd === "watch") {
   } catch { /* no journal yet: nothing to resume */ }
   const unread = me ? mb.readInbox(ws, me).length : 0;
   const model = (a) => (a.llm ? `${a.llm}${a.llmSource && a.llmSource !== "detected" ? ` [${a.llmSource}]` : ""}` : "model not disclosed");
-  const agents = mb.listAgents(ws).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})]` : ""}`).join("; ") || "none yet";
+  // #84: the seats this workspace's recorded roo-family hosts give — only
+  // those are supposed to have a doorbell.
+  const doorbellSeats = (() => {
+    try {
+      const reg = registryForSync(ws);
+      const recorded = mb.recordedHosts(ws) ?? [];
+      return reg.hosts.filter((h) => h.api === "roo-family" && recorded.includes(h.id)).map((h) => h.defaultSeat);
+    } catch {
+      return [];
+    }
+  })();
+  // #84: a seat kept alive only by its MCP server shows "doorbell idle" — it
+  // cannot be woken, which the old "live" hid.
+  const agents = mb.listAgents(ws, { doorbellSeats }).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.doorbell === "idle" ? " [doorbell idle]" : ""}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})]` : ""}`).join("; ") || "none yet";
   // #51: the Claude seat comes from policy or the registry, never a guess.
   // With no AGENT_BRIDGE_NAME: policy lead, else the claude-code-hooks host's
   // defaultSeat, else the first roo-family defaultSeat, else "<seat>".
@@ -886,6 +917,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

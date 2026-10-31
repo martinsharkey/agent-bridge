@@ -25,6 +25,26 @@ const vscode = require("vscode");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { createHash } = require("node:crypto");
+
+// v0.7.1 #98: does a request body name `folder` as a path? A path separator,
+// colon, quote or the text's edge must sit at each end of the match, so
+// naming a WORKTREE inside the main folder (dev/ab-wt-*) is a worktree name,
+// not the main checkout's. Case-insensitive (macOS and Windows paths).
+function containsPath98(body, folder) {
+  if (!body || !folder) return false;
+  const hay = body.toLowerCase();
+  const needle = folder.toLowerCase();
+  let at = hay.indexOf(needle);
+  while (at !== -1) {
+    const before = at === 0 ? " " : hay[at - 1];
+    const end = at + needle.length;
+    const after = end >= hay.length ? " " : hay[end];
+    if ("\\/: \t\n\"'`".includes(before) || "\\/: \t\n\"'`".includes(after)) return true;
+    at = hay.indexOf(needle, at + 1);
+  }
+  return false;
+}
 
 // #55: owner-level events already raised as editor notifications this life.
 // Keyed by event kind + identity so each event notifies once, never per tick.
@@ -109,6 +129,9 @@ async function start(ctx) {
 
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
   const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
+  // #84: this editor window's id — the heartbeat records which window holds
+  // each seat's doorbell (vscode.env.sessionId, vendored vscode-api.d.ts.md:10795-10799).
+  const windowId = (() => { try { return vscode.env.sessionId; } catch { return "unknown-window"; } })();
 
   // A window that attached to no workspace (or an ambiguous one) still runs
   // the updater: that window is the one most in need of a fix (#57).
@@ -467,6 +490,33 @@ async function start(ctx) {
     const seatInfo = () => mb.listAgents(ws).find((a) => a.name === SEAT) || { name: SEAT, ...identity };
     const youAre = () => `${mb.describeSeat(seatInfo())} ${mb.seatRule(SEAT)}`;
 
+    // #62 (v070 brief, rulebook §1): the command lists are applied only in a
+    // workspace whose bridge provides the lead's decide — without it every
+    // lead-decidable command would become an owner click. The decide tool
+    // reaching this seat is proven by the host's own MCP config for the
+    // bridge (alwaysAllow holds every shipped tool, #42), so its presence
+    // there means this workspace's bridge was initialised with decide.
+    // Captured once, before the doorbell's own alwaysAllow repair (#42)
+    // re-adds every shipped tool: the repair would otherwise make the gate
+    // always true.
+    let decideProvided = null;
+    function workspaceHasDecide() {
+      if (decideProvided !== null) return decideProvided;
+      decideProvided = false;
+      try {
+        const cfgPath = host.mcpConfig && host.mcpConfig.path
+          ? path.join(ws, ...String(host.mcpConfig.path).split("/"))
+          : null;
+        if (!cfgPath || !fs.existsSync(cfgPath)) return decideProvided;
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        const entry = (cfg.mcpServers ?? cfg.servers ?? {})["agent-bridge"];
+        decideProvided = Boolean(entry && (entry.alwaysAllow ?? []).includes("decide"));
+      } catch {
+        /* unreadable: no decide proven */
+      }
+      return decideProvided;
+    }
+
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
     function saveInflight() {
@@ -583,6 +633,30 @@ async function start(ctx) {
     }
     const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
     const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
+    // v0.7.1 #88 (a): the lead's reload instruction. Authority was checked on
+    // the mailbox side (policy lead / human seat, audited); here the doorbell
+    // owns the editor: reload its own window. v0.7.0's journal and auto-resume
+    // bring this seat's task back, and the new release's decide can answer a
+    // prompt this release cannot.
+    const reloadFile = path.join(ws, ".agent-bridge", `reload-${SEAT}.json`);
+    function applyReload() {
+      let rl;
+      try { rl = JSON.parse(fs.readFileSync(reloadFile, "utf8")); } catch { return; }
+      try { fs.unlinkSync(reloadFile); } catch {}
+      if (!rl || !rl.by) return;
+      try {
+        mb.appendAudit(ws, { event: "seat-reload-applied", seat: SEAT, pid: process.pid, by: rl.by, reason: String(rl.reason ?? "").slice(0, 500) });
+      } catch {}
+      log(`reloading this window on ${rl.by}'s request: ${rl.reason ?? "reload requested over the bridge"}`);
+      try {
+        mb.sendMessage(ws, SEAT, rl.by, `RELOADING: ${SEAT}'s window is reloading now on your request${rl.reason ? ` (${rl.reason})` : ""}; the task resumes from its journal.`, { subject: "reloading" });
+      } catch {}
+      try {
+        vscode.commands.executeCommand("workbench.action.reloadWindow");
+      } catch (e) {
+        log(`reloadWindow failed: ${e && e.message ? e.message : e}`);
+      }
+    }
     // #59: the lead's interrupt instruction. Authority was checked on the
     // mailbox side (policy lead / interruptibleBy / human seat, audited);
     // here the doorbell owns the host API: cancel the running task —
@@ -605,7 +679,10 @@ async function start(ctx) {
       if (done) {
         jr("abandoned", { task: done.msg.id, text: `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500) });
         try {
-          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}`);
+          // #98: say plainly that an interrupt instruction runs as a NEW task
+          // with no memory of the interrupted one, so the lead never reads the
+          // new task's account as the earlier task's.
+          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}. Any instruction you sent with the interrupt runs as a new task with no memory of the interrupted one; do not read its account as the earlier task's.`);
         } catch (e) {
           log(`interrupt reply failed: ${e && e.message ? e.message : e}`);
         }
@@ -836,6 +913,7 @@ async function start(ctx) {
           }
         }
         applyInterrupt();
+        applyReload();
         if (current) {
           try {
             const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
@@ -938,29 +1016,89 @@ async function start(ctx) {
         const next = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal })[0];
         if (!next) return;
         mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.id === next.id });
+        // v0.7.1 #98 (P0, data loss): refuse a worker task whose request
+        // names the MAIN checkout of a git repo as its working folder, when
+        // the policy lets workers touch git at all. The incidents of
+        // 2026-10-31: a worker in the same window ran `git reset` in the main
+        // checkout and discarded the owner's uncommitted work. The main
+        // checkout is `git worktree list`'s first entry — git's own
+        // definition, never a guess. A request that names a WORKTREE instead
+        // (even one inside the main folder, like dev/ab-wt-*) is pinned to
+        // it below, never refused. Refusals are audited and the requester is
+        // told to name the worktree instead.
+        const layout98 = mb.gitLayout ? mb.gitLayout(ws) : null;
+        let pin98 = null; // the worktree the request names, when it names one
+        if (layout98) {
+          // The policy read here is the same file the worker instructions
+          // come from below; unset git means "not none", so the guard holds.
+          let pol98WorkerGit;
+          try {
+            const pr98 = mb.loadPolicy(ws);
+            pol98WorkerGit = pr98.error ? undefined : (pr98.policy?.workers?.git ?? undefined);
+          } catch { pol98WorkerGit = undefined; }
+          const namesMain = containsPath98(next.body, layout98.main);
+          const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && containsPath98(next.body, w));
+          if (namedWorktree) {
+            pin98 = namedWorktree;
+          } else if (namesMain && pol98WorkerGit !== "none") {
+            try {
+              mb.replyTo(ws, SEAT, next.id,
+                `REFUSED (#98): your request to ${SEAT} names the main checkout (${layout98.main}) as its working folder; a worker task never runs there, because the owner's uncommitted work lives in it. ` +
+                `Name the worker's own worktree instead (git worktree list shows them). The request was not started.`);
+            } catch {}
+            try {
+              mb.appendAudit(ws, { event: "task-refused-main-checkout", seat: SEAT, pid: process.pid, messageId: next.id, main: layout98.main, from: next.from });
+            } catch {}
+            log(`refused request ${next.id}: it names the main checkout ${layout98.main} as its working folder (#98)`);
+            return;
+          }
+        }
         const policyResult = mb.loadPolicy(ws);
         const pol = policyResult.error ? undefined : policyResult.policy;
         if (policyResult.error) log(`policy.json invalid, using default instructions: ${policyResult.error}`);
         const instructions = mb.workerInstructions(pol, SEAT);
         const where = pol && pol.workspace ? `${ws} (workspace "${pol.workspace}")` : ws;
+        // v0.7.1 #98: the request named a worktree — pin the task to it. The
+        // host's terminal default folder is the main checkout when the worker
+        // shares its window, which is how the 2026-10-31 data loss happened;
+        // the pin states the worktree AND the main checkout it must never run
+        // in, so the model cannot read "work in the workspace" as permission
+        // to run git in the main folder.
+        const pin98Text = pin98
+          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, the main checkout (${layout98.main}); the owner's uncommitted work lives there. `
+          : "";
         const text =
           `${youAre()}\n\n` +
           `This request was sent to you, ${SEAT}, by the seat ${next.from}${next.fromHandle ? ` (handle ${next.fromHandle})` : ""} via agent-bridge (message id ${next.id}). ` +
           `${next.from} is another agent, not you. ` +
-          `Work in ${where}. ${instructions} ` +
+          `Work in ${where}. ${instructions} ${pin98Text}` +
           `Finish with attempt_completion containing the full result — it is delivered back automatically, ` +
           `so do NOT call the agent-bridge reply tool for this request.\n\n${next.body}`;
         const repaired = ensureAlwaysAllow(host);
         if (repaired.length) log(`restored alwaysAllow for agent-bridge tools: ${repaired.join(", ")}`);
         current = { msg: next, taskId: null, question: null, lastAt: Date.now(), pendingApproval: null, approvalNotified: false, waitingSince: null };
         state = "busy";
-        const cmdHash = mb.commandsHash(pol);
+        // #62 (v070 brief): apply the effective command list — the owner's
+        // approved shared list (extension/worker-commands.json) merged with
+        // this workspace's own policy additions — through startNewTask's
+        // configuration, never setConfiguration (which re-saves the provider
+        // profile; corpora/vendor/zoo-code/observed/command-policy-3.91.md).
+        // Only in a workspace whose bridge provides decide (rulebook §1), and
+        // only when the policy's hash changed since the last application.
         const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
         let appliedHash;
         try { appliedHash = JSON.parse(fs.readFileSync(appliedFile, "utf8")).hash; } catch {}
-        const configuration = cmdHash && cmdHash !== appliedHash
-          ? { allowedCommands: pol.workers.commands.allow, deniedCommands: pol.workers.commands.deny }
-          : {};
+        let cmdHash;
+        let configuration = {};
+        const policyHash = mb.commandsHash(pol);
+        if (policyHash && workspaceHasDecide() && policyHash !== appliedHash) {
+          try {
+            const shared = mb.loadApprovedCommands(__dirname);
+            const eff = mb.effectiveCommands(shared, pol.workers.commands);
+            cmdHash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
+            if (cmdHash !== appliedHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
+          } catch (e) { log(`approved worker commands not applied: ${e && e.message ? e.message : e}`); }
+        }
         current.taskId = await api.startNewTask({ configuration, text });
         saveInflight();
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
@@ -969,8 +1107,8 @@ async function start(ctx) {
           try {
             fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
             mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
-            mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (policy ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
-            log(`applied the owner's command policy ${cmdHash.slice(0, 8)} to ${product}`);
+            mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (effective list ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
+            log(`applied the effective command list ${cmdHash.slice(0, 8)} to ${product}`);
           } catch (e) { log(`command policy record failed: ${e && e.message ? e.message : e}`); }
         }
         if (setAside) {
@@ -1145,6 +1283,13 @@ async function start(ctx) {
       beat: () => {
         try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); }
         catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
+        // #84 part 2: the doorbell's OWN heartbeat, separate from the MCP seat
+        // record — the extension host's pid, this window (vscode.env.sessionId,
+        // vendored vscode-api.d.ts.md:10795-10799) and a timestamp. Only this
+        // record proves the seat has a live doorbell; an MCP-only seat must
+        // show "doorbell idle" in agents and doctor.
+        try { mb.beatDoorbell(ws, SEAT, windowId); }
+        catch (e) { log(`doorbell heartbeat failed: ${e && e.message ? e.message : e}`); }
       },
       inboxState,
       announce: () => {
@@ -1159,6 +1304,17 @@ async function start(ctx) {
       // seat busy. waitIdle — and the v0.7.0 doorbell-only hot swap — must not
       // be blocked by the very bug an update fixes.
       isIdle: () => !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
+      // v0.7.1 #88 (b): this seat's approval-blocked state for waitIdle —
+      // { seat, blockedForMs } while its ONLY open task waits on an unchanged
+      // approval prompt, else null.
+      approvalBlock: () => {
+        if (!current || !current.pendingApproval) return null;
+        const since = current.approvalSince ?? current.waitingSince ?? null;
+        if (!since) return null;
+        return { seat: SEAT, blockedForMs: Date.now() - since };
+      },
+      // #62 (v070 brief): snapshot the decide state before the alwaysAllow repair.
+      snapshotDecide: () => { workspaceHasDecide(); },
     };
   }
 
@@ -1172,6 +1328,10 @@ async function start(ctx) {
     }),
   );
 
+  // #62 (v070 brief): snapshot each workspace's decide state BEFORE the
+  // alwaysAllow repair re-adds every shipped tool — the gate must read what
+  // the workspace's bridge actually provides, not what we repair it to.
+  for (const d of doorbells) d.snapshotDecide();
   for (const host of new Set(matched.map((m) => m.host))) {
     const repairedAtStart = ensureAlwaysAllow(host);
     if (repairedAtStart.length) out.appendLine(`restored alwaysAllow for agent-bridge tools in ${host.mcpConfig.path}: ${repairedAtStart.join(", ")}`);
@@ -1268,6 +1428,17 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   // A window reload must wait for them too — the v0.6.0 gap where a reload
   // could interrupt a Claude turn. The seats come from the registry's
   // hook-capable hosts, never a literal.
+  // v0.7.1 #88 (b): the seats whose only open task is blocked on an approval
+  // prompt, with how long that prompt has been unchanged. Feeds waitIdle's
+  // deadlock breaker: after reloadBlockedAfterMs such a seat is reloadable.
+  const approvalBlockedSeats = () => {
+    const out2 = [];
+    for (const d of doorbells) {
+      const info = d.approvalBlock?.();
+      if (info) out2.push(info);
+    }
+    return out2;
+  };
   const hookSeatsBusy = () => {
     try {
       if (!ws || !journalMod?.seatBusy) return [];
@@ -1289,6 +1460,8 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => (ws ? [ws] : []),
     hookSeatsBusy,
+    // v0.7.1 #88 (b): approval-blocked seats feed waitIdle's deadlock breaker.
+    approvalBlockedSeats,
     // v0.7.0 Task 14: a release whose shim is unchanged swaps the doorbell in
     // place (the shim's _swapDoorbell, with the Task 13 handover) instead of
     // reinstalling the VSIX and reloading the window. The command is
@@ -1347,6 +1520,37 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   A.updater = updater;
   if (attachNote) updater.writeState({ result: "WARN", status: "not-attached", version: "unknown", reason: attachNote });
   updater.start({ firstDelayMs: 60 * 1000 });
+
+  // v0.7.1 #86: an update check requested over the bridge (lead or human seat
+  // only, audited on the mailbox side). The doorbell picks the request up on
+  // its next tick and runs one forced check — the same updater, staged tests
+  // and rollback, no new path. A check already running is not started twice
+  // (the updater's own `busy` flag covers that); the requester is told the
+  // result through the standard update broadcasts.
+  if (ws) {
+    const updateCheckFile = path.join(ws, ".agent-bridge", "update-check.json");
+    let checking = false;
+    const updateCheckTimer = setInterval(async () => {
+      let req = null;
+      try { req = JSON.parse(fs.readFileSync(updateCheckFile, "utf8")); } catch { return; /* no request */ }
+      try { fs.unlinkSync(updateCheckFile); } catch {}
+      if (!req || !req.by || checking) return;
+      checking = true;
+      try {
+        out.appendLine(`[${new Date().toISOString()}] update check requested over the bridge by ${req.by}`);
+        const r = await updater.check({ force: true });
+        out.appendLine(`[${new Date().toISOString()}] requested update check: ${JSON.stringify(r)}`);
+        try {
+          const mb2 = mb;
+          mb2.sendMessage(ws, doorbells[0]?.seat ?? "agent-bridge", req.by, `UPDATE CHECK (requested by you): ${JSON.stringify(r)}`, { subject: "update-check" });
+        } catch (e) { out.appendLine(`update check reply failed: ${e.message}`); }
+      } finally {
+        checking = false;
+      }
+    }, 2000);
+    if (updateCheckTimer.unref) updateCheckTimer.unref();
+    A.timers.push(updateCheckTimer);
+  }
 
   A.subs.push(
     vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),

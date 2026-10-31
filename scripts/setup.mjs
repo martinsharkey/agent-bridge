@@ -26,6 +26,10 @@ copyFileSync("server/build/journal.js", "extension/journal.mjs");
 copyFileSync("server/build/chain.js", "extension/chain.mjs");
 copyFileSync("server/build/resume.js", "extension/resume.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
+// #62 (v070 brief): the owner-approved worker-command list ships with the
+// extension — the doorbell reads it to apply the effective list per workspace.
+mkdirSync("extension/rules", { recursive: true });
+copyFileSync("rules/worker-commands.json", "extension/rules/worker-commands.json");
 // v0.7.0 (brief v070-board-autostart, defect 5): the tools registry ships
 // with the extension too — the board tool's id and version come from it.
 mkdirSync("extension/registry", { recursive: true });

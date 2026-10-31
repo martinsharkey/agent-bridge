@@ -5,6 +5,8 @@
  * every agent signs with. One file, `<workspace>/.agent-bridge/policy.json`,
  * read by the server, the extension and the CLI — this module is the single
  * loader, copied into the extension as policy.mjs by `npm run setup`.
+ * The approved worker-command list (see loadApprovedCommands) ships with the
+ * extension as worker-commands.json.
  *
  * JSON, not YAML: the extension ships without node_modules, so the format is
  * parsed by JSON.parse and validated by hand-written checks with clear errors
@@ -351,4 +353,95 @@ export function commandsHash(policy: Policy | undefined): string | undefined {
   const c = policy?.workers?.commands;
   if (!c) return undefined;
   return createHash("sha256").update(JSON.stringify({ allow: c.allow, deny: c.deny })).digest("hex");
+}
+
+// --- #62 (v070 brief): the owner-approved worker-command list ---------------
+
+/** The rulebook revision this build implements: rules/worker-commands.md, approved by the owner 2026-10-31. */
+export const RULEBOOK_SHA256 = "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada";
+
+/** The bare-command §2 entries that forbid only the command with no arguments (rulebook §8). */
+const BARE_DENY = new Set(["git", "python", "powershell", "node"]);
+
+export interface ApprovedCommands {
+  allow: string[];
+  deny: string[];
+}
+
+/** The approved rulebook text (rules/worker-commands.md beside this module, or the copy shipped with the extension). */
+export function rulebookText(installRoot: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(installRoot, "rules", "worker-commands.md"), "utf8");
+  } catch {
+    return undefined; // the shipped extension carries only the JSON
+  }
+}
+
+/**
+ * The owner's approved shared lists (#62), from `rules/worker-commands.json`
+ * beside this module in the bridge install. Throws when the file is missing or
+ * its recorded rulebook sha is not the approved one — the bridge never widens
+ * silently, so an unreadable list is never a guess.
+ */
+export function loadApprovedCommands(installRoot: string): ApprovedCommands {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(fs.readFileSync(path.join(installRoot, "rules", "worker-commands.json"), "utf8"));
+  } catch (e) {
+    throw new Error(`approved worker commands unreadable in ${installRoot}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (parsed.rulebookSha256 !== RULEBOOK_SHA256) {
+    throw new Error("approved worker commands were built against a different rulebook revision; refusing to apply them");
+  }
+  const list = (v: unknown): string[] => {
+    if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !x.trim())) throw new Error("approved worker commands must hold non-empty string lists");
+    return v as string[];
+  };
+  return { allow: list(parsed.allow), deny: list(parsed.deny) };
+}
+
+/**
+ * The effective list for a workspace (rulebook §8): the shared approved list
+ * plus the workspace's own `workers.commands {allow, deny}` additions. Deny
+ * entries are added together; allow entries are appended. The result never
+ * contains a command that is in neither list (the bridge never widens
+ * silently).
+ */
+export function effectiveCommands(shared: ApprovedCommands, workspace: { allow?: string[]; deny?: string[] } | undefined): ApprovedCommands {
+  const wsDeny = (workspace?.deny ?? []).filter((d) => !shared.deny.includes(d));
+  const wsAllow = (workspace?.allow ?? []).filter((a) => !shared.allow.includes(a));
+  return {
+    allow: [...shared.allow, ...wsAllow],
+    deny: [...shared.deny, ...wsDeny],
+  };
+}
+
+/**
+ * Rulebook §8: a workspace allow entry no §2 deny entry may sit under.
+ * Compared word by word (doctor's own view) AND by characters (Zoo's real
+ * matcher, a case-insensitive startsWith — matcher record
+ * corpora/vendor/zoo-code/observed/command-matcher-3.93.md), except the bare
+ * `git`, `python`, `powershell` and `node` entries, which forbid only the
+ * command with no arguments. Returns the refusing deny entry, or null.
+ */
+export function refusedAllowEntry(shared: ApprovedCommands, allowEntry: string): string | null {
+  const entry = allowEntry.trim().toLowerCase();
+  if (!entry) return null;
+  const words = entry.split(/\s+/);
+  for (const deny of shared.deny) {
+    const d = deny.trim().toLowerCase();
+    if (!d) continue;
+    if (BARE_DENY.has(d)) {
+      // Bare: only the exact command with no arguments is refused.
+      if (entry === d) return deny;
+      continue;
+    }
+    // Word-by-word: "git push origin x" begins with the deny "git push".
+    const dw = d.split(/\s+/);
+    if (dw.length <= words.length && dw.every((w, i) => w === words[i])) return deny;
+    // Character prefix: Zoo matches startsWith, so allow "rmx" would sit
+    // under the deny "rm" in the worker's real matcher.
+    if (entry.startsWith(d)) return deny;
+  }
+  return null;
 }

@@ -316,9 +316,16 @@ describe("D: the two #32 doctor WARNs", () => {
     assert.strictEqual(r.status, "WARN");
     assert.match(r.detail, /testfork/);
     assert.match(r.fix, /doctor --fix/);
-    // A live seat for the host turns it OK.
+    // #84 part 2: a seat record alone — even a live one — is NOT a live
+    // doorbell. The MCP heartbeat keeps the seat looking live (the incident's
+    // false "live"), so doctor must still WARN with "doorbell idle".
     const mb = await import(pathToFileURL(mailboxPath).href);
     mb.heartbeat(ws, "testfork", { product: "Test Fork" });
+    const idleRun = doctor.checkDoorbellLive(ws);
+    assert.strictEqual(idleRun.status, "WARN", idleRun.detail);
+    assert.match(idleRun.detail, /doorbell idle/, `an MCP-only seat is reported idle, got: ${idleRun.detail}`);
+    // A fresh doorbell heartbeat (the record only the doorbell writes) turns it OK.
+    mb.beatDoorbell(ws, "testfork", "window-heal-1");
     const okRun = doctor.checkDoorbellLive(ws);
     assert.strictEqual(okRun.status, "OK", okRun.detail);
   });

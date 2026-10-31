@@ -25,10 +25,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-import { isPidAlive, listAgents } from "./mailbox.js";
+// #84 part 2: doorbell liveness is the doorbell's own heartbeat record, never
+// the MCP seat record (an MCP-only seat is a dead doorbell that looks live).
+import { isPidAlive, listAgents, doorbellState } from "./mailbox.js";
 // SDK-free (front-state, not front: doctor must load in a tree without
 // server/node_modules — a temp repo, a stripped install).
 import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
@@ -43,7 +46,7 @@ function serverVersion(): string {
     return "0.0.0";
   }
 }
-import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
+import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, loadApprovedCommands, effectiveCommands, refusedAllowEntry, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
@@ -514,14 +517,31 @@ export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   const pr = loadPolicy(ws);
   const hash = pr.error ? undefined : commandsHash(pr.policy);
   if (!hash) return ok("command-policy", "no approved command lists in policy.json");
+  const root = repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  // v070: the workspace's own allow entries may not sit under a §2 deny entry
+  // (word by word, or as a character prefix in Zoo's real matcher). doctor
+  // FAILs a policy with a refused entry (rulebook §8).
+  let shared;
+  try { shared = loadApprovedCommands(root); } catch { return warn("command-policy", "approved list unreadable", "run agent-bridge doctor from the bridge install"); }
+  const wsAllow = pr.policy?.workers?.commands?.allow ?? [];
+  const refused = wsAllow.map((a) => ({ a, d: refusedAllowEntry(shared, a) })).filter((x) => x.d);
+  if (refused.length) {
+    return fail(
+      "command-policy",
+      `refused workspace allow entr${refused.length === 1 ? "y" : "ies"}: ${refused.map((x) => `"${x.a}" sits under the deny "${x.d}"`).join("; ")}`,
+      `a workspace may forbid more than the shared rules, never less (rulebook §8): remove or narrow the entr${refused.length === 1 ? "y" : "ies"} in ${policyFile(ws)}`
+    );
+  }
+  const eff = effectiveCommands(shared, pr.policy?.workers?.commands);
+  const effHash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
   let reg: Registry;
   try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
   const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
   const pending = seats.filter((seat) => {
-    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== hash; } catch { return true; }
+    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== effHash; } catch { return true; }
   });
-  if (pending.length === 0) return ok("command-policy", `policy ${hash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
-  return warn("command-policy", `policy ${hash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
+  if (pending.length === 0) return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
+  return warn("command-policy", `effective list ${effHash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
 }
 
 /** The seat the doorbell preamble is built for: the policy lead if set, else the default worker seat from the registry. */
@@ -573,10 +593,14 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
 // --- #32: doorbell liveness and session-wide IPC variables -----------------
 
 /**
- * WARN when a workspace has .agent-bridge/ but no live doorbell seat for an
- * installed roo-family host (#32): nothing can wake that agent, so requests
- * to its seat queue forever. `rooSeats` maps roo-family host ids to the seats
- * the registry gives them.
+ * WARN when a workspace has .agent-bridge/ but no live doorbell for an
+ * installed roo-family host (#32, #84 part 2): nothing can wake that agent,
+ * so requests to its seat queue forever. #84: the MCP seat record does NOT
+ * count as a live doorbell — the incident's worker seat was kept alive by its
+ * MCP server while the doorbell sat idle all day. Only the heartbeat record
+ * the doorbell itself writes (.agent-bridge/doorbell/<seat>.json: extension
+ * pid, window, timestamp) proves a live doorbell; an MCP-only seat gives a
+ * WARN saying "doorbell idle".
  */
 export function checkDoorbellLive(ws: string, root?: string): CheckResult {
   if (!fs.existsSync(path.join(ws, ".agent-bridge"))) return ok("doorbell", "no mailbox in this workspace; nothing to wake");
@@ -588,11 +612,18 @@ export function checkDoorbellLive(ws: string, root?: string): CheckResult {
   const roo = reg.hosts.filter((h) => h.api === "roo-family" && recorded.includes(h.id));
   if (roo.length === 0) return ok("doorbell", "no recorded roo-family host in this workspace; no doorbell needed");
   const agents = listAgents(ws);
-  const missing = roo.filter((h) => !agents.some((a) => a.name === h.defaultSeat && a.alive));
+  const missing = roo.filter((h) => {
+    const state = doorbellState(ws, h.defaultSeat, { seatAlive: agents.some((a) => a.name === h.defaultSeat && a.alive) });
+    return state !== "live";
+  });
   if (missing.length > 0) {
+    const idleSeats = missing.filter((h) => doorbellState(ws, h.defaultSeat) !== undefined || agents.some((a) => a.name === h.defaultSeat && a.alive));
+    const why = idleSeats.length > 0
+      ? `doorbell idle for recorded roo-family host(s) — seat record alive but no doorbell heartbeat (an MCP-only seat cannot be woken): ${idleSeats.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`
+      : `no live doorbell for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`;
     return warn(
       "doorbell",
-      `no live doorbell seat for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
+      why,
       `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
     );
   }

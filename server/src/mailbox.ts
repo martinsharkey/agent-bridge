@@ -17,9 +17,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { loadPolicy, handleFor, refusedNeed } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
-export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, type Policy } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
 // Task 6: the doorbell also resumes through these copies.
 import { appendJournal } from "./journal.js";
@@ -149,6 +150,13 @@ export interface AgentInfo {
   stale?: boolean;
   /** Computed by listAgents from `pid`; never persisted. */
   alive?: boolean;
+  /**
+   * #84: the seat's DOORBELL liveness, computed by listAgents — "live" (a
+   * fresh heartbeat record the doorbell itself wrote) or "idle" (the seat is
+   * kept alive by something else, e.g. its MCP server, and cannot be woken).
+   * Never persisted.
+   */
+  doorbell?: "live" | "idle";
 }
 
 export interface SeatEvidence {
@@ -525,8 +533,12 @@ export function retireSeat(ws: string, name: string, pid: number = process.pid):
  * A seat whose pid has gone is reported `alive: false` rather than hidden, so a
  * caller can tell "never joined" from "joined and left".
  */
-export function listAgents(ws: string): AgentInfo[] {
+export function listAgents(ws: string, opts: { doorbellSeats?: string[] } = {}): AgentInfo[] {
   ensureDirs(ws);
+  // #84: the seats that are supposed to have a doorbell — the recorded
+  // roo-family defaultSeats (same source doctor uses) — so a hook-woken seat
+  // with no doorbell (claude, the bridge itself) is never falsely tagged.
+  const doorbellSeatsSet = new Set(opts.doorbellSeats ?? []);
   // F20: the handle and declared workspace come from policy.json, not from a
   // heartbeat, so they cannot drift from the file the owner maintains.
   const pr = loadPolicy(ws);
@@ -551,11 +563,100 @@ export function listAgents(ws: string): AgentInfo[] {
         typeof a.beatEveryMs === "number" && a.beatEveryMs > 0
           ? Date.now() - Date.parse(a.lastSeen) > STALE_AFTER_MISSED_BEATS * a.beatEveryMs
           : false,
+      // #84: doorbell liveness comes from the doorbell's own heartbeat record,
+      // never this seat record (an MCP-only seat is a dead doorbell). The
+      // seatAlive fallback applies only to the seats that are supposed to have
+      // a doorbell (the recorded roo-family defaultSeats) — a hook-woken seat
+      // (claude, the bridge itself) is not supposed to have one.
+      ...(doorbellSeatsSet.has(a.name) || readDoorbell(ws, a.name)
+        ? { doorbell: doorbellState(ws, a.name, { seatAlive: doorbellSeatsSet.has(a.name) && isPidAlive(a.pid) }) ?? "idle" }
+        : {}),
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
       ...(readWake(ws, a.name) ? { wake: readWake(ws, a.name) } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// --- #84 part 2: the doorbell's own heartbeat --------------------------------
+//
+// The MCP seat record does NOT prove a live doorbell: the incident's worker
+// seat was written by its MCP server (productVia "client-name") while the
+// doorbell sat idle all day. Liveness is proven only by the record the
+// doorbell itself writes — <ws>/.agent-bridge/doorbell/<seat>.json, holding
+// the extension host's pid, the editor window and a timestamp, refreshed on
+// every doorbell beat.
+
+/** How long a doorbell heartbeat stays fresh: 3 missed beats at the default 5 s (#45 parity). */
+export const DOORBELL_STALE_MS = 3 * 5000;
+
+/** The doorbell heartbeat record: written only by the doorbell, never the MCP server. */
+export interface DoorbellHeartbeat {
+  seat: string;
+  /** The extension host process that runs this seat's doorbell. */
+  pid: number;
+  /** The editor window the doorbell lives in (vscode.env.sessionId). */
+  window: string;
+  /** When the doorbell last beat, ISO. */
+  at: string;
+}
+
+function doorbellDir(ws: string): string {
+  return path.join(bridgeRoot(ws), "doorbell");
+}
+
+/**
+ * Write (or refresh) this seat's doorbell heartbeat. Only the doorbell calls
+ * this — never the MCP server — which is what makes the record trustworthy
+ * evidence that a doorbell exists (#84).
+ */
+export function beatDoorbell(ws: string, seat: string, window: string, pid: number = process.pid, now: Date = new Date()): DoorbellHeartbeat {
+  assertName(seat);
+  fs.mkdirSync(doorbellDir(ws), { recursive: true });
+  const hb: DoorbellHeartbeat = { seat, pid, window, at: now.toISOString() };
+  writeAtomic(path.join(doorbellDir(ws), `${seat}.json`), JSON.stringify(hb));
+  return hb;
+}
+
+/** Read this seat's doorbell heartbeat, if the doorbell ever wrote one. */
+export function readDoorbell(ws: string, seat: string): DoorbellHeartbeat | undefined {
+  try {
+    const hb = JSON.parse(fs.readFileSync(path.join(doorbellDir(ws), `${seat}.json`), "utf8")) as DoorbellHeartbeat;
+    if (!hb || typeof hb !== "object" || typeof hb.seat !== "string") return undefined;
+    return hb;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the heartbeat is fresh enough to count as a live doorbell: the
+ * extension host is running AND the last beat is within DOORBELL_STALE_MS.
+ * A dead window leaves a stale record behind; a reused pid is covered by the
+ * age check, which caps how long any single record can vouch.
+ */
+export function doorbellFresh(hb: DoorbellHeartbeat, now: number = Date.now()): boolean {
+  if (!isPidAlive(hb.pid)) return false;
+  const at = Date.parse(hb.at);
+  return Number.isFinite(at) && now - at <= DOORBELL_STALE_MS;
+}
+
+/**
+ * This seat's doorbell liveness for `agents` and doctor (#84): "live" only
+ * when a fresh doorbell heartbeat exists; "idle" when the seat record is
+ * being kept alive by something else (its MCP server) with no doorbell
+ * heartbeat; undefined when there is nothing to say.
+ */
+export function doorbellState(
+  ws: string,
+  seat: string,
+  opts: { seatAlive?: boolean; now?: number } = {},
+): "live" | "idle" | undefined {
+  const hb = readDoorbell(ws, seat);
+  if (hb) return doorbellFresh(hb, opts.now) ? "live" : "idle";
+  // No heartbeat the doorbell wrote: the seat is only as alive as whatever
+  // else holds it (its MCP server) — never a doorbell (#84).
+  return opts.seatAlive === true ? "idle" : undefined;
 }
 
 let lastStamp = 0;
@@ -838,6 +939,119 @@ export function cancelRequest(ws: string, by: string, messageId: string, reason 
   return { cancelled: true, message: cancelled, reply };
 }
 
+// --- v0.7.1 #98: the repo layout — the main checkout and its worktrees -------
+//
+// Two data-loss incidents on 2026-10-31: a worker in the same window as the
+// main checkout ran `git reset` there after removing its own worktree, and
+// discarded the owner's uncommitted work. A reference-transaction guard cannot
+// catch a reset that keeps HEAD in place, so the bridge itself must know which
+// folder is the main checkout and refuse worker git there.
+
+export interface GitLayout {
+  /** The main checkout's absolute path (git worktree list's first entry). */
+  main: string;
+  /** Every worktree's absolute path, including the main checkout. */
+  worktrees: string[];
+}
+
+/**
+ * The git layout around `ws` (#98): the main checkout (the first entry of
+ * `git worktree list`, git's own definition) and every worktree. Null when the
+ * folder is not a git repo or git is unavailable — the guard then does
+ * nothing, exactly as before.
+ */
+export function gitLayout(ws: string): GitLayout | null {
+  try {
+    // realpath first: on macOS a /var/folders path reaches git as
+    // /private/var/folders, and a guard that compares the two spellings
+    // never matches. Git reports realpaths, so the caller's folder must be
+    // one too.
+    let real = ws;
+    try { real = fs.realpathSync(ws); } catch { /* keep the caller's spelling */ }
+    const out = execFileSync(
+      "git",
+      ["-C", real, "worktree", "list", "--porcelain"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 },
+    );
+    const worktrees: string[] = [];
+    for (const line of out.split("\n")) {
+      if (line.startsWith("worktree ")) worktrees.push(line.slice("worktree ".length).trim());
+    }
+    if (worktrees.length === 0) return null;
+    return { main: worktrees[0], worktrees };
+  } catch {
+    return null; // not a repo, or git unavailable: no guard, no change
+  }
+}
+
+/** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
+export function isMainCheckout(ws: string, folder: string): boolean {
+  const layout = gitLayout(ws);
+  return layout !== null && samePath(layout.main, folder);
+}
+
+/**
+ * The rulebook §2 write commands (rules/worker-commands.md rev 7): the git
+ * sub-commands that change refs, the index, the working tree or the config.
+ * Listed from the rulebook's own deny set plus commit/add (a commit in the
+ * main checkout stages the owner's uncommitted work into the worker's branch —
+ * the second 2026-10-31 incident).
+ */
+const GIT_WRITE_SUBCOMMANDS = new Set([
+  "push", "merge", "rebase", "reset", "tag", "checkout", "switch", "stash",
+  "clean", "config", "mv", "rm", "add", "commit", "restore", "worktree",
+  "apply", "am", "cherry-pick", "revert", "fetch", "pull", "clone", "init",
+  "submodule", "filter-branch", "reflog",
+]);
+
+/**
+ * #98: does a pending approval's text describe a git WRITE command whose
+ * working folder is the main checkout? The prompt text is Zoo's
+ * execute_command detail (its tool description: "The working directory to
+ * execute the command in" — corpora/vendor/zoo-code/observed/command-matcher-3.93.md),
+ * so it names the folder. Reads are never matched.
+ */
+export function isGitWriteInMainCheckout(ws: string, pendingText: string): boolean {
+  const layout = gitLayout(ws);
+  if (!layout) return false;
+  // The pending text must name the main checkout (the working folder).
+  if (!containsPath(pendingText, layout.main)) return false;
+  // ...and hold a git write sub-command after ANY occurrence of the word
+  // "git" (the prompt may read "Run git command in <dir>: git add -A", where
+  // the first "git" is prose and the command follows).
+  const lowered = pendingText.toLowerCase();
+  let at = lowered.indexOf("git");
+  while (at !== -1) {
+    const m = /([a-z-]+)/.exec(lowered.slice(at + 3));
+    if (m && GIT_WRITE_SUBCOMMANDS.has(m[1])) return true;
+    at = lowered.indexOf("git", at + 1);
+  }
+  return false;
+}
+
+/** Does `text` contain `folder` as a path (a path separator or edge at each end)? */
+function containsPath(text: string, folder: string): boolean {
+  let at = text.toLowerCase().indexOf(folder.toLowerCase());
+  while (at !== -1) {
+    const before = at === 0 ? "/" : text[at - 1];
+    const end = at + folder.length;
+    const after = end >= text.length ? "/" : text[end];
+    if ("\\/: \t\n\"'`".includes(before) || "\\/: \t\n\"'`".includes(after)) return true;
+    at = text.toLowerCase().indexOf(folder.toLowerCase(), at + 1);
+  }
+  return false;
+}
+
+/** Path equality that tolerates a trailing separator and case on macOS/Windows. */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    let s = p;
+    if (s.length > 1 && s.endsWith(path.sep)) s = s.slice(0, -1);
+    return s.toLowerCase();
+  };
+  return norm(a) === norm(b);
+}
+
 // --- v0.6.6: the lead decides a worker's waiting approval -------------------
 //
 // The doorbell alerts the requester (and the lead) with the sha256 of the
@@ -906,6 +1120,31 @@ export function decideApproval(
     appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, approvalHash: hash, reason: "owner-only command" });
     return { applied: false, result: `REFUSED: owner-only: ${pending}`, requestId };
   }
+  // #98: approving a git WRITE command whose working folder is the main
+  // checkout is refused, whoever asks. The incidents of 2026-10-31: `git
+  // reset` in the main checkout kept HEAD in place and discarded the owner's
+  // uncommitted work — a reference-transaction guard cannot catch it, so the
+  // decision itself is refused. Reads (status, log, diff…) are untouched, and
+  // workers whose policy forbids git entirely (workers.git none) are already
+  // covered by the rulebook.
+  if (decision === "approve" && isGitWriteInMainCheckout(ws, pending)) {
+    const layout = gitLayout(ws);
+    appendAudit(ws, {
+      event: "approval-decide-refused-main-checkout",
+      seat: by,
+      pid: process.pid,
+      messageId: requestId,
+      approvalHash: hash,
+      ...(layout ? { main: layout.main } : {}),
+    });
+    return {
+      applied: false,
+      result:
+        `REFUSED: the pending command would write git in the main checkout${layout ? ` (${layout.main})` : ""}, where the owner's uncommitted work lives (#98); nothing was pressed. ` +
+          `Run it in the worker's own worktree instead.`,
+      requestId,
+    };
+  }
   // The doorbell's instruction, consumed on its next tick.
   const decisionFile = path.join(bridgeRoot(ws), `decision-${msg.to}.json`);
   writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: reason.slice(0, 500), by, at: new Date().toISOString() }));
@@ -940,6 +1179,103 @@ export function ownerOnly(commandText: string, list: readonly string[] = []): bo
   const colon = commandText.indexOf(":");
   const cmd = (colon >= 0 ? commandText.slice(colon + 1) : commandText).trim();
   return list.some((entry) => entry.startsWith("-") ? cmd.includes(entry) : cmd === entry || cmd.startsWith(`${entry} `));
+}
+
+// --- v0.7.1 #86 + #88: reload and update_check over the bridge -------------
+//
+// The same authority as decide and interrupt (#86's wording): the policy lead
+// or the human seat, never a peer, every attempt audited. Both write an
+// instruction file the doorbell consumes on its next tick — the doorbell owns
+// the editor, this side owns the mailbox and the audit.
+
+/** Who may act at lead level here: the policy lead or the human seat. */
+function leadAuthority(ws: string, by: string): { ok: boolean; lead?: string } {
+  const pr = loadPolicy(ws);
+  const policy = pr.error ? undefined : pr.policy;
+  const lead = policy?.lead;
+  return { ok: isHumanSeat(by) || (lead !== undefined && by === lead), lead };
+}
+
+function leadRefusal(action: string, by: string, lead?: string): Error {
+  return new Error(`only the policy lead${lead ? ` (${lead})` : ""} or the human seat can ${action} (asked by ${by})`);
+}
+
+export interface ReloadResult {
+  applied: boolean;
+  by: string;
+  target: string;
+  reason: string;
+}
+
+/** The doorbell's reload instruction for a seat, consumed on its next tick (#88a). */
+function reloadFile(ws: string, seat: string): string {
+  return path.join(bridgeRoot(ws), `reload-${seat}.json`);
+}
+
+/**
+ * #88 (a): a lead-only reload request over the bridge. Writes the doorbell's
+ * instruction to reload its own window; v0.7.0's journal and auto-resume bring
+ * the worker's task back. Breaks the deadlock where the no-prompt update
+ * reload waits for an idle worker whose approval only the new release's
+ * `decide` could answer.
+ */
+export function reloadSeat(ws: string, by: string, seat: string, reason = "reload requested over the bridge"): ReloadResult {
+  assertName(by, "reloader");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = leadAuthority(ws, by);
+  if (!ok) {
+    appendAudit(ws, { event: "seat-reload-refused", seat: by, pid: process.pid, target: seat, ...(lead ? { lead } : {}) });
+    throw leadRefusal("reload a seat's window", by, lead);
+  }
+  writeAtomic(
+    reloadFile(ws, seat),
+    JSON.stringify({ by, reason: reason.slice(0, 500), at: new Date().toISOString() }),
+  );
+  appendAudit(ws, {
+    event: "seat-reload",
+    seat: by,
+    pid: process.pid,
+    target: seat,
+    reason: reason.slice(0, 500),
+  });
+  return { applied: true, by, target: seat, reason };
+}
+
+export interface UpdateCheckResult {
+  requested: boolean;
+  by: string;
+  /** Why a request already in progress was not requested again. */
+  note?: string;
+}
+
+/** The doorbell's update-check request, consumed on its next tick (#86). */
+function updateCheckFile(ws: string): string {
+  return path.join(bridgeRoot(ws), "update-check.json");
+}
+
+/**
+ * #86: a lead-only update check over the bridge. Writes the request the
+ * doorbell's updater picks up on its next tick and runs once (checkForUpdates
+ * with force=true); a request already pending is not run twice. No new update
+ * path is added — the same updater, staged tests and rollback run.
+ */
+export function requestUpdateCheck(ws: string, by: string): UpdateCheckResult {
+  assertName(by, "requester");
+  ensureDirs(ws);
+  const { ok, lead } = leadAuthority(ws, by);
+  if (!ok) {
+    appendAudit(ws, { event: "update-check-refused", seat: by, pid: process.pid, ...(lead ? { lead } : {}) });
+    throw leadRefusal("request an update check", by, lead);
+  }
+  const file = updateCheckFile(ws);
+  if (fs.existsSync(file)) {
+    // A check already in progress is not run twice (#86 test list).
+    return { requested: false, by, note: "an update check is already waiting for the doorbell's next tick" };
+  }
+  writeAtomic(file, JSON.stringify({ by, at: new Date().toISOString() }));
+  appendAudit(ws, { event: "update-check-requested", seat: by, pid: process.pid });
+  return { requested: true, by };
 }
 
 // --- #59: interrupt and queue control ---------------------------------------
