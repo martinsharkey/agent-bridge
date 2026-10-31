@@ -229,6 +229,43 @@ describe("11 stale update lock", () => {
     assert.ok(!broadcasts.some((b) => /UPDATE FAILED/.test(b)), JSON.stringify(broadcasts));
   });
 
+  // --- #80: a lock-held check is a skip (skipped-locked), and real failures name the tag ---
+
+  it("#80 a lock held by another live pid logs a line, records 'skipped-locked' with no broadcast", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    const lockFile = path.join(f.base, ".home-update.lock");
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, acquiredAt: new Date().toISOString(), phase: "check" }));
+    const stateFile = path.join(f.base, ".upd80-state.json");
+    const broadcasts: string[] = [];
+    const logs: string[] = [];
+    const u = f.mk({ stateFile, broadcast: (t: string) => broadcasts.push(t), log: (m: string) => logs.push(m) });
+    const r = await u.check();
+    assert.strictEqual(r.status, "another-window-updating", JSON.stringify(r));
+    assert.ok(!broadcasts.some((b) => /UPDATE/.test(b)), JSON.stringify(broadcasts));
+    assert.ok(logs.some((m) => /held by another live process/.test(m)), JSON.stringify(logs));
+    const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.strictEqual(st.status, "skipped-locked");
+    assert.strictEqual(st.result, "OK");
+  });
+
+  it("#80 a real failure's broadcast contains the tag, never 'unknown'", async () => {
+    const f = fixture();
+    release(f.work, "0.2.0");
+    const broadcasts: string[] = [];
+    // A build step that fails with no recognizable failing test and no tag in
+    // the error text: the broadcast must still name v0.2.0.
+    const u = f.mk({
+      build: [[process.execPath, ["-e", "process.stderr.write('boom\\n'); process.exit(1)"]]],
+      broadcast: (t: string) => broadcasts.push(t),
+    });
+    const r = await u.check();
+    assert.strictEqual(r.status, "staging-failed", JSON.stringify(r));
+    assert.strictEqual(broadcasts.length, 1, JSON.stringify(broadcasts));
+    assert.match(broadcasts[0], /UPDATE FAILED v0\.2\.0/);
+    assert.ok(!broadcasts[0].includes("unknown"), broadcasts[0]);
+  });
+
   it("the lock is written with pid, acquiredAt and phase, and old plain-pid locks still work", async () => {
     const f = fixture();
     release(f.work, "0.2.0");

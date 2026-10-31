@@ -1132,6 +1132,12 @@ export function checkUpdaterState(file: string): CheckResult {
     return warn("updater", `unreadable update state in ${path.basename(file)}`, `delete ${file}; the next update check rewrites it`);
   }
   const when = st.at ? ` at ${st.at}` : "";
+  // #80: a check skipped because another live process held the update lock is a
+  // normal state, not a failure — OK, never WARN. Checked before the generic
+  // OK path so its clearer wording wins.
+  if (st.status === "skipped-locked") {
+    return ok("updater", `last check: skipped, another live process held the update lock${st.version ? ` while on ${st.version}` : ""}${when}; the next check runs after the other window finishes`);
+  }
   if (st.result === "OK") {
     // #69: an update that archived a diverged live install still WARNs, naming
     // the archive branch the local changes are kept on (never deleted).

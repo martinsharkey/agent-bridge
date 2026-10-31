@@ -244,6 +244,7 @@ function runtimeRootFor(home) {
 const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed", "doorbell-swap-failed"]);
 
 const STATUS_REASON = {
+  "skipped-locked": "another live process holds the update lock (a normal state, not a failure)",
   "staging-failed": "the staged build or its tests failed",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
@@ -465,12 +466,16 @@ class Updater {
     }
     if (RETRY_STATUS.has(r.status)) {
       this.failCount++;
-      const version = r.latest ?? r.current ?? "unknown";
+      // #80: a real failure always names the tag it was updating to, never
+      // "unknown" — fall back to the installed version before giving up.
+      const version = r.latest ?? r.current ?? installedVersion(this.home) ?? "unknown";
       const reason = r.error ?? STATUS_REASON[r.status] ?? r.status;
-      // Item 11: "another-window-updating" is a normal state — recorded for the
-      // doctor, never broadcast as UPDATE FAILED.
+      // #80 (v0.6.4 live defect: "UPDATE FAILED unknown: another window is
+      // updating"): a check that finds the lock held by another live process is
+      // a SKIP, not a failure — logged, recorded as "skipped-locked" (doctor
+      // shows it as OK), and never broadcast.
       if (r.status === "another-window-updating") {
-        this.writeState({ result: "INFO", status: r.status, version, reason });
+        this.writeState({ result: "OK", status: "skipped-locked", version, reason: STATUS_REASON["skipped-locked"] });
         return;
       }
       const kind = r.status === "deferred-busy" ? "deferred" : "failed";
@@ -509,7 +514,12 @@ class Updater {
         } catch {}
       },
     });
-    if (!release) return { status: "another-window-updating" };
+    if (!release) {
+      // #80: the lock is held by another live process. Log it, let recordResult
+      // write the skipped-locked state, and broadcast nothing.
+      this.log(`update lock ${this.lockFile} is held by another live process; this check is skipped`);
+      return { status: "another-window-updating" };
+    }
     this.busy = true;
     try {
       // #44: a previous swap whose VSIX never installed is retried here, before

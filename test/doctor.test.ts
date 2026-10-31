@@ -167,6 +167,13 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     assert.match(warnRun.detail, /staging-failed/);
     assert.match(warnRun.detail, /npm test failed in staging/);
     assert.match(warnRun.fix, /retries by itself/);
+    // #80: a check skipped because another live process held the update lock is
+    // a normal state — OK, never WARN.
+    fs.writeFileSync(state, JSON.stringify({ at: "2026-10-25T10:06:00Z", result: "OK", status: "skipped-locked", version: "v0.6.0", reason: "another live process holds the update lock" }));
+    const skipped = checkUpdaterState(state);
+    assert.strictEqual(skipped.status, "OK", skipped.detail);
+    assert.match(skipped.detail, /skipped/);
+    assert.match(skipped.detail, /update lock/);
     // An unreadable state file.
     fs.writeFileSync(state, "{ nope");
     const bad = checkUpdaterState(state);
