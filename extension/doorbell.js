@@ -696,6 +696,28 @@ async function start(ctx) {
       out.appendLine(`[${new Date().toISOString()}] [${SEAT}] ${s}`);
     }
 
+    // #45: requests held by a live host task. First tick that sees a held
+    // request records when; after HELD_NOTICE_MS the requester is told ONCE
+    // (heldNotified per message id) that their request is queued.
+    const HELD_NOTICE_MS = Number(process.env.AGENT_BRIDGE_HELD_NOTICE_MS || 10 * 60_000);
+    const heldSince = new Map(); // msg id -> first-seen ms
+    const heldNotified = new Set(); // msg ids already told
+    function notifyHeld(openTaskId) {
+      let held = [];
+      try { held = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal }); } catch { return; }
+      const now = Date.now();
+      for (const m of held) {
+        if (!heldSince.has(m.id)) heldSince.set(m.id, now);
+        if (!heldNotified.has(m.id) && now - heldSince.get(m.id) > HELD_NOTICE_MS) {
+          heldNotified.add(m.id);
+          try {
+            mb.sendMessage(ws, SEAT, m.from, `${SEAT} is busy with an open task (${openTaskId ?? "unknown"}) in its panel; your request ${m.id} is queued and will be delivered when the task ends.`, { subject: "queued" });
+            log(`request ${m.id} from ${m.from} held by open task ${openTaskId ?? "unknown"}; requester notified`);
+          } catch (e) { log(`held notice for ${m.id} failed: ${e.message}`); }
+        }
+      }
+    }
+
     async function tick() {
       try {
         if (current && current.restored) {
@@ -800,7 +822,13 @@ async function start(ctx) {
         let setAside = null;
         if (!(stackEmpty() || state === "idle")) {
           const top = topTask();
-          if (restoredIdle(top) !== true) return;
+          if (restoredIdle(top) !== true) {
+            // #45: a live host task holds delivery. Tell each waiting
+            // requester ONCE, after a grace period, that their request is
+            // queued behind the open task — never silently.
+            notifyHeld(top);
+            return;
+          }
           setAside = top;
         }
         const broadcasts = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.to !== SEAT });

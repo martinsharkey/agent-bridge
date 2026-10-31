@@ -613,6 +613,22 @@ else if (cmd === "watch") {
   // For a Claude Code hook with "asyncRewake": block until a message this seat
   // has not yet been woken for arrives, print it, exit 2 — which wakes an idle
   // session. Exit 0 means nothing to wake for (another waker holds the seat).
+  // #45: `wake <seat>` (one argument) is the owner/lead form: it reports the
+  // seat's inbox state (doorbell seats are woken by polling) and exits
+  // non-zero when the seat has no waker — a live doorbell, or this CLI's own
+  // watch loop. A silent no-op must never look like success.
+  if (a1 && !/^\d+$/.test(a1)) {
+    const seat = a1;
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+    const info = mb.listAgents(ws).find((x) => x.name === seat);
+    if (!info || !alive(info.pid)) {
+      console.error(`agent-bridge: seat ${seat} has no waker ${info ? "(its process is gone)" : "(no seat record)"}; nothing can wake it. Start its host (or re-arm its watcher) in the workspace.`);
+      process.exit(3);
+    }
+    const inbox = info.inbox && info.inbox !== "attached" ? ` [inbox ${info.inbox}]` : "";
+    console.log(`agent-bridge: seat ${seat} is live (pid ${info.pid})${inbox} — doorbell seats are woken by polling; its next tick (≤1 s) picks up unread messages.`);
+    process.exit(0);
+  }
   const seat = requireMe();
   const dir = path.join(ws, ".agent-bridge", "agents");
   fs.mkdirSync(dir, { recursive: true });
