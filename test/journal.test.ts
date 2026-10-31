@@ -15,6 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { tsxLoaderArgs } from "./fixtures/tsx-loader.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const journalMod = await import(pathToFileURL(path.join(root, "server", "src", "journal.ts")).href);
@@ -64,7 +65,7 @@ describe("journal: per-seat hash-chained journal (Task 1)", () => {
       });
     `;
     const procs = [1, 2].map(() => new Promise<void>((resolve, reject) => {
-      const p = spawn(process.execPath, ["--import", "tsx", "-e", child], { cwd: root, stdio: "ignore" });
+      const p = spawn(process.execPath, [...tsxLoaderArgs(), "-e", child], { cwd: root, stdio: "ignore" });
       p.on("exit", (c) => (c === 0 ? resolve() : reject(new Error(`child exited ${c}`))));
     }));
     await Promise.all(procs);

@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
+import { tsxLoaderArgs } from "./fixtures/tsx-loader.ts";
 
 const require = createRequire(import.meta.url);
 const Module = require("node:module");
@@ -156,7 +157,7 @@ describe("auto-resume: an interrupted request restarts from its summary (Task 6)
     fs.mkdirSync(path.join(w, ".agent-bridge", "journal"), { recursive: true });
     const { execFileSync: _unused } = { execFileSync };
     // Build the entry through the journal module for a valid chain.
-    const out = execFileSync(process.execPath, ["--import", "tsx", "-e", `
+    const out = execFileSync(process.execPath, [...tsxLoaderArgs(), "-e", `
       const { pathToFileURL } = require("node:url");
       import(pathToFileURL(${JSON.stringify(path.join(root, "server", "src", "journal.ts"))}).href).then((m) => {
         m.appendJournal(${JSON.stringify(w)}, "zoo", { kind: "goal", task: "t-open", text: "finish the proposal", source: "bridge" });
