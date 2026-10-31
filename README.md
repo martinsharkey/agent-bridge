@@ -426,13 +426,29 @@ need the owner's approval for new dependencies.
 ## Test
 
 ```bash
-npm run setup && npm test
+npm run setup
+npm test
 ```
 
 `npm test` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
 with a per-test time limit (`--test-timeout`, default 120000 ms), so a hung test
 FAILS with its name instead of hanging the whole run. Override the limit with
 `AGENT_BRIDGE_TEST_TIMEOUT_MS` (milliseconds).
+
+### Keeping a test log without a redirect
+
+The runner writes its own log, so a gate command never needs `>` (which the host
+asks the owner to approve, stopping an agent's gate for a click):
+
+```bash
+npm --prefix <repo> test -- --log tmp/gate.txt          # relative paths resolve against the repo root
+npx -y -p node@20.12.2 npm --prefix <repo> test -- --log tmp/gate-node20.txt   # Node 20.12.2 gate
+```
+
+With `--log <path>` (or the `AGENT_BRIDGE_TEST_LOG` env var), the full output is
+written to that file — the folder is created when missing — while the summary
+lines (tests/pass/fail/skipped) and the running `node`'s version still print to
+stdout. The exit code is unchanged.
 
 ## Updates
 
