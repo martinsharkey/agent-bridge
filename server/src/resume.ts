@@ -17,6 +17,15 @@ import { entryHash } from "./chain.js";
 /** The resume budget: ~2,000 tokens ≈ 8,000 characters (chars ÷ 4). */
 export const RESUME_BUDGET_CHARS = 8000;
 
+/**
+ * v0.6.9 Part 5 (brief v069-stage1-gaps): the bridge's own seat identity,
+ * exported from this one constant. The takeover authority check below used
+ * to hard-code the literal caller "agent-bridge"; nothing may depend on a
+ * fixed name, so the check compares against this constant instead (and the
+ * MCP tool passes it through; a renamed bridge identity works unchanged).
+ */
+export const BRIDGE_SEAT = "agent-bridge";
+
 export interface ResumeOpts {
   /** Only this task (message id); another seat's task needs lead/human. */
   task?: string;
@@ -28,6 +37,13 @@ export interface ResumeOpts {
   lead?: string;
   /** Character budget; defaults to RESUME_BUDGET_CHARS. */
   budgetChars?: number;
+  /**
+   * v0.6.9 Part 5: the bridge's own seat identity, for the takeover
+   * authority check (defaults to BRIDGE_SEAT). Callers that know the
+   * bridge runs under a different seat name pass it here; nothing depends
+   * on a fixed literal.
+   */
+  bridgeSeat?: string;
 }
 
 // --- the offset index --------------------------------------------------------
@@ -125,7 +141,9 @@ export function buildResume(entries: JournalEntry[], opts: ResumeOpts = {}): str
   // (passed as caller), nor the human seat cannot resume a task this journal
   // does not show as theirs.
   if (opts.task && opts.seat && opts.caller) {
-    const privileged = opts.caller === opts.seat || opts.caller === "human" || opts.caller === "agent-bridge" || opts.caller === opts.lead;
+    // v0.6.9 Part 5: the bridge's own identity comes from the constant (or
+    // an explicit bridgeSeat), never a fixed literal in the comparison.
+    const privileged = opts.caller === opts.seat || opts.caller === "human" || opts.caller === (opts.bridgeSeat ?? BRIDGE_SEAT) || opts.caller === opts.lead;
     const mine = entries.some((e) => e.task === opts.task && (e.seat === opts.caller || e.source === "agent" || e.kind === "goal"));
     if (!privileged && !mine) {
       throw new Error(`task ${opts.task} is not in this journal; only the lead or the human seat can resume another seat's task`);

@@ -73,7 +73,7 @@ import {
 import * as os from "node:os";
 // v0.7.0 stage 1 (issue #31): the journal and its note tool, and resume.
 import { toolNote, readJournal } from "./journal.js";
-import { buildResume, readForResume } from "./resume.js";
+import { buildResume, readForResume, BRIDGE_SEAT } from "./resume.js";
 import * as fs from "node:fs";
 import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
 import { lookupIntegration } from "./lookup-integration.js";
@@ -274,7 +274,9 @@ server.registerTool(
         return fail(new Error(`only the workspace lead${lead ? ` (${lead})` : ""} or the human seat can resume another seat's journal`));
       }
       const read = readForResume(workspace, target);
-      const summary = buildResume(read.entries, { ...(task ? { task } : {}), seat: target, caller: me, ...(lead ? { lead } : {}) });
+      // v0.6.9 Part 5: the bridge's own identity (BRIDGE_SEAT, or a renamed
+      // one the deployment passes), never a fixed literal in the check.
+      const summary = buildResume(read.entries, { ...(task ? { task } : {}), seat: target, caller: me, ...(lead ? { lead } : {}), bridgeSeat: BRIDGE_SEAT });
       return ok({ seat: target, summary });
     } catch (e) {
       return fail(e);
