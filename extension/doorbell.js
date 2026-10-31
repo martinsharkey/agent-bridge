@@ -599,6 +599,9 @@ async function start(ctx) {
       }
       current.lastAt = Date.now();
       current.stallNotified = false;
+      // #48: the last non-partial message text seen for the task — the
+      // fallback alert names it when no ask was captured.
+      if (message.text) current.lastSeenText = String(message.text);
       if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
@@ -751,7 +754,11 @@ async function start(ctx) {
             }
             const what = current.pendingApproval
               ? `a human approval click (${current.pendingApproval.kind})${current.pendingApproval.detail ? `:\n\n${current.pendingApproval.detail}` : ""}`
-              : `a human action in the ${product} panel (approval or input)`;
+              : // #48: never a bare "a human action in the panel". Say the
+                // prompt was not captured, name the task and the last message.
+                `a human action in the ${product} panel, but the exact prompt was not captured (task ${current.taskId ?? "unknown"}${
+                  current.lastSeenText ? `; last message seen: ${String(current.lastSeenText).slice(0, 600)}` : "; no message seen for this task"
+                })`;
             const decideHow = hash ? `\n\nTo decide it through the bridge (issuer or lead only): the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject ${hash} [reason]\`.` : "";
             mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
