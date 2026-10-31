@@ -53,6 +53,7 @@ New `install.json` kind, the JSON twin of `configKeys`:
   - `workers.commands.deny`, `approvals.ownerOnly`: adding is tightening; removing is loosening.
   - `workers.commands.allow`: adding is **loosening**; removing is tightening.
   - `workers.git` (`none` < `commit-only` < `full`) and `workers.shell` (`plain-only` < `any`): moving right is loosening.
+- **Held-for-owner notification: existing channels only.** The doorbell's `notifyOwner` (`extension/doorbell.js:46`, #55) tells the owner, and a bridge message tells the policy lead. No new channel.
 - **Validated before write.** The merged result passes `validatePolicy`; if it fails, nothing is written and the item is `skipped` with the error. State lives in `.agent-bridge/integrations/creative-writing.json` as for other bundles.
 - Workspace only: no `~` or absolute paths (existing rule in `integrations.js`).
 
@@ -65,12 +66,17 @@ Generic prefixes only; a workspace adds its own script commands in its own `poli
 | `workers.git` | `commit-only` | Worker commits its own edits on its own branch; push and merge stay lead-only (owner rules §7). |
 | `workers.shell` | `plain-only` | Owner rules §7. |
 | `workers.commands.allow` | `pandoc`, `git status`, `git diff`, `git log`, `git show`, `git grep`, `grep`, `ls`, `cat`, `wc`, `diff` | A manuscript build plus read-only sweeps. |
-| `workers.commands.deny` | `git push`, `git merge`, `git rebase`, `git reset`, `git tag`, `git checkout`, `rm`, `rmdir`, `mv`, `curl`, `wget` | Destructive or outward-facing. Fetching sources is the lead's job (owner rules §5). |
+| `workers.commands.deny` | `git push`, `git merge`, `git rebase`, `git reset`, `git tag`, `git checkout`, `rm`, `rmdir`, `curl`, `wget` | Destructive or outward-facing. Fetching sources is the lead's job (owner rules §5). |
+| `mv` / `git mv` | **NEEDS OWNER:** if the worker's renames include renaming files, `git mv` goes in `allow` and plain `mv` in `deny`; if renames are text-only, both go in `deny`. | The worker's job includes renames; the owner says which kind. |
 | `approvals.ownerOnly` | empty | The owner delegated approval to the lead, 2026-10-30 (`policy.ts:70`). |
 
 ### 3.4 Registry tool entries: `install: "system"`
 
-New install kind in `registry/tools.json`: the bridge **never installs** a system tool (owner rules §3: no new dependency without approval). `doctor` runs `<command> --version`, compares with the pin's `minVersion`, and reports OK or WARN with the pin's `source` URL.
+New install kind in `registry/tools.json`: the bridge **never installs, bundles or redistributes** a system tool (owner rules §3: no new dependency without approval). `doctor` runs `<command> --version`, compares with the pin's `minVersion`, and reports OK or WARN with the pin's `source` URL.
+
+- **Version extraction is parsing that drives a decision (owner rules §3): NEEDS OWNER.** It is one small function, `systemToolVersion(stdout)`, that takes the first `major.minor[.patch]` on the first line, with its own tests over invented outputs. It is the only new parsing.
+- **No new comparator.** The comparison reuses the existing `compareVersions` (`extension/updater.js:83`) on the extension side, or `cmpVersions` (`server/src/front-state.ts:33`) on the server side, whichever side `doctor` calls from. The implementer names which in the PR.
+- **Licence:** the owner ruled that GPL-3.0 code stays out of the product. pandoc is GPL-2.0-or-later, and python3 is PSF-licensed. Neither is installed, bundled, linked or redistributed: the bridge only runs `--version` on a copy the user already has. No pandoc or python3 code enters agent-bridge, so neither licence reaches the product. This reasoning is recorded for the owner to confirm.
 
 | id | minVersion | Licence | Source | Evidence |
 |---|---|---|---|---|
@@ -98,11 +104,12 @@ A new registry server `registry/source-library/` for corpus retrieval, distinct 
 3. `policyKeys` into an existing `policy.json` written by `init` (handles, workspace) keeps every non-owned key byte-for-byte in value.
 4. An owner-edited owned key is reported `owner-edited` and left alone.
 5. An owned key the owner deleted is reported `deleted` and not rewritten.
-6. Update adding a `deny` entry applies (`updated`); adding an `allow` entry is `held-for-owner` with a notification.
+6. Update adding a `deny` entry applies (`updated`); adding an `allow` entry is `held-for-owner`, calls the injected `notifyOwner` once, and sends one bridge message to the lead.
 7. Update moving `workers.git` from `commit-only` to `full` is `held-for-owner`; to `none` applies.
 8. A template that would make `policy.json` invalid writes nothing and reports `skipped` with the validator's error.
 9. `doctor` lists the workspace bundle's items and WARNs on a `deleted` item.
 10. `install: "system"` is never installed; `doctor` reports OK at or above `minVersion`, WARN below it or when absent (injected `--version` runner, no real binaries).
+10a. `systemToolVersion` returns the version from invented first lines (with and without a patch number, and with a leading program name), and `null` for output with no version.
 11. The bundle folder contains no seat literal and passes `noliterals`, `v069-no-seat-literal`, `client-terms` and `scripts/sweep-hardcoding.mjs`.
 
 **Stage 2 (later PR)**
@@ -117,7 +124,9 @@ A new registry server `registry/source-library/` for corpus retrieval, distinct 
 
 | # | Item | Who |
 |---|---|---|
-| 1 | Approve or change each entry in §3.3. | Owner |
+| 1 | Approve or change each entry in §3.3, including `mv` / `git mv`. | Owner |
+| 1a | Approve `systemToolVersion`, the one new parsing function (§3.4). | Owner |
+| 1b | Confirm the licence reasoning for pandoc and python3 (§3.4). | Owner |
 | 2 | Confirm the `minVersion` floors in §3.4. | Owner |
 | 3 | Approve stage 2 and its tie to the pending embedding decision (§3.5). | Owner |
 | 4 | Which existing corpus server stage 2 generalises (`innovox-devref` or `innovox-evidence`), and read access to its repo (§3.5). | Owner |
