@@ -525,6 +525,49 @@ async function start(ctx) {
     }
     const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
     const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
+    // #59: the lead's interrupt instruction. Authority was checked on the
+    // mailbox side (policy lead / interruptibleBy / human seat, audited);
+    // here the doorbell owns the host API: cancel the running task —
+    // whichever request started it, including a delegated subtask
+    // (cancelCurrentTask acts on the current task, and the delegated child
+    // IS the current task during a delegation; Tier B
+    // delegation-events-3.91) — tell the interrupted requester once, and
+    // notify the owner (#55). The optional instruction message is already
+    // queued with a front priority by the mailbox side.
+    const interruptFile = path.join(ws, ".agent-bridge", `interrupt-${SEAT}.json`);
+    function applyInterrupt() {
+      let it;
+      try { it = JSON.parse(fs.readFileSync(interruptFile, "utf8")); } catch { return; }
+      try { fs.unlinkSync(interruptFile); } catch {}
+      if (!it || !it.by) return;
+      const done = current;
+      current = null;
+      clearInflight();
+      clearAbortHold();
+      if (done) {
+        jr("abandoned", { task: done.msg.id, text: `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500) });
+        try {
+          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}`);
+        } catch (e) {
+          log(`interrupt reply failed: ${e && e.message ? e.message : e}`);
+        }
+      }
+      let stackNow = [];
+      try { stackNow = api.getCurrentTaskStack() ?? []; } catch {}
+      if (stackNow.length > 0) {
+        try {
+          api.cancelCurrentTask();
+          log(`interrupt by ${it.by}: cancelled ${product} current task ${stackNow[0]} (request ${done ? done.msg.id : "none"} released)`);
+        } catch (e) {
+          log(`interrupt cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
+        }
+      }
+      try {
+        mb.appendAudit(ws, { event: "interrupt-applied", seat: SEAT, pid: process.pid, by: it.by, reason: String(it.reason ?? "").slice(0, 500), ...(done ? { requestId: done.msg.id } : {}) });
+      } catch {}
+      notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted by ${it.by}: ${it.reason ?? "interrupted"}`, "Show seat", "agentBridge.status");
+      state = "idle";
+    }
     function recordPendingApproval() {
       if (!current || !current.pendingApproval) { try { fs.unlinkSync(approvalFile); } catch {} return; }
       try {
@@ -734,6 +777,7 @@ async function start(ctx) {
             return;
           }
         }
+        applyInterrupt();
         if (current) {
           try {
             const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);

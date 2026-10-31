@@ -175,7 +175,7 @@ describe("agent-bridge MCP servers (end-to-end over stdio)", () => {
         tools.result.tools.map((t: any) => t.name).sort(),
         // v0.7.0 Tasks 2+5: note and resume are registered with the journal.
         // v0.6.6: decide is registered with the approval decision.
-        ["ask", "cancel", "decide", "discover", "list_agents", "lookup_integration", "note", "read_inbox", "reply", "resume", "send", "transcript", "wait_for_messages", "whoami"]
+        ["ask", "cancel", "decide", "discover", "interrupt", "list_agents", "lookup_integration", "note", "queue", "queue_drop", "queue_reorder", "read_inbox", "reply", "resume", "send", "transcript", "wait_for_messages", "whoami"]
       );
       const asking = claude.call("ask", { to: "zoo", body: "status?", timeoutSeconds: 10 });
       const inbox = await zoo.call("wait_for_messages", { timeoutSeconds: 10 });

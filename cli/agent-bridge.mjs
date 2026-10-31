@@ -586,6 +586,39 @@ else if (cmd === "decide") {
   out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
   process.exit(0);
 }
+// #59: interrupt a worker seat and control its queue. With AGENT_BRIDGE_NAME
+// set, the CLI acts as that seat (the mailbox enforces lead /
+// interruptibleBy); with nothing set it acts as the human seat.
+// agent-bridge interrupt <seat> [reason] [-- instruction]
+// agent-bridge queue <seat>
+// agent-bridge queue-drop <seat> <messageId> [reason]
+// agent-bridge queue-reorder <seat> <messageId> [beforeMessageId]
+else if (cmd === "interrupt") {
+  const seat = me || mb.HUMAN_SEAT;
+  const rest = argv.slice(3);
+  const sep = rest.indexOf("--");
+  const reasonPart = sep >= 0 ? rest.slice(0, sep) : rest;
+  const instruction = sep >= 0 ? rest.slice(sep + 1).join(" ") : "";
+  const reason = reasonPart.slice(1).join(" ") || "interrupted";
+  out(mb.interruptSeat(ws, seat, a1, reason, instruction));
+  process.exit(0);
+}
+else if (cmd === "queue") {
+  const seat = me || mb.HUMAN_SEAT;
+  out(mb.listQueue(ws, seat, a1));
+  process.exit(0);
+}
+else if (cmd === "queue-drop") {
+  const seat = me || mb.HUMAN_SEAT;
+  const reason = argv.slice(5).join(" ") || "dropped from the queue";
+  out(mb.dropQueued(ws, seat, a1, a2, reason));
+  process.exit(0);
+}
+else if (cmd === "queue-reorder") {
+  const seat = me || mb.HUMAN_SEAT;
+  out(mb.reorderQueue(ws, seat, a1, a2, a3));
+  process.exit(0);
+}
 else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
@@ -798,6 +831,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

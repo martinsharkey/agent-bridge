@@ -58,6 +58,11 @@ import {
   cancelRequest,
   decideApproval,
   approvalHash,
+  interruptSeat,
+  listQueue,
+  dropQueued,
+  reorderQueue,
+  queuedFor,
   discoverWorkspace,
   readAgentName,
   writeAgentName,
@@ -474,6 +479,98 @@ server.registerTool(
     try {
       const identity = requireSeat();
       return ok(decideApproval(workspace, identity, requestId, decision, approvalHash, reason));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+// #59 (interrupt): a seat with the policy right (lead, interruptibleBy) or the
+// human seat stops a worker's running task and controls its queue. Every
+// attempt — applied or refused — is audited.
+server.registerTool(
+  "interrupt",
+  {
+    description:
+      "Interrupt a worker seat: stop its running task now (whichever request started it, including a delegated subtask or a task the owner started) " +
+      "and optionally hand it one instruction that runs next, ahead of anything queued. " +
+      "Only the policy lead, a seat in the target's interruptibleBy list, or the human seat may interrupt; a peer can never grant itself the right. " +
+      "The interrupted requester receives one INTERRUPTED reply; the owner is notified; every attempt is audited.",
+    inputSchema: {
+      seat: z.string().describe("The worker seat to interrupt"),
+      reason: z.string().optional().describe("Why (goes into the INTERRUPTED reply and the audit; default 'interrupted')"),
+      instruction: z.string().optional().describe("The one next instruction the worker gets, ahead of anything queued"),
+    },
+  },
+  async ({ seat, reason, instruction }) => {
+    try {
+      const identity = requireSeat();
+      return ok(interruptSeat(workspace, identity, seat, reason ?? "interrupted", instruction ?? ""));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue",
+  {
+    description:
+      "List a worker seat's queue of waiting requests (id, from, preview, order). " +
+      "You may list a seat's queue when you may interrupt it, or when it is your own queue.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue to list"),
+    },
+  },
+  async ({ seat }) => {
+    try {
+      const identity = requireSeat();
+      return ok(listQueue(workspace, identity, seat));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue_drop",
+  {
+    description:
+      "Drop a queued request from a worker seat's queue (including one another seat sent). " +
+      "The requester receives exactly one QUEUED REQUEST DROPPED reply naming who dropped it and why. " +
+      "Needs the same interrupt authority; every attempt is audited.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue holds the request"),
+      messageId: z.string().describe("The request message id to drop"),
+      reason: z.string().optional().describe("Why (goes into the requester's note; default 'dropped from the queue')"),
+    },
+  },
+  async ({ seat, messageId, reason }) => {
+    try {
+      const identity = requireSeat();
+      return ok(dropQueued(workspace, identity, seat, messageId, reason ?? "dropped from the queue"));
+    } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "queue_reorder",
+  {
+    description:
+      "Move a queued request ahead of another in a worker seat's queue, or to the front when 'before' is omitted. " +
+      "Needs the same interrupt authority; every reorder is audited.",
+    inputSchema: {
+      seat: z.string().describe("The seat whose queue is being reordered"),
+      messageId: z.string().describe("The request message id to move"),
+      before: z.string().optional().describe("The message id it should run before; omit for the front of the queue"),
+    },
+  },
+  async ({ seat, messageId, before }) => {
+    try {
+      const identity = requireSeat();
+      return ok(reorderQueue(workspace, identity, seat, messageId, before));
     } catch (e) {
       return fail(e);
     }

@@ -57,6 +57,13 @@ export interface Policy {
    */
   lease?: { stepMinutes?: number; approvalMinutes?: number };
   /**
+   * #59: who may interrupt a worker seat (stop its task, control its queue).
+   * The key is the seat that may be interrupted; the list holds the seats (and
+   * roles) that may interrupt it. The policy `lead` may interrupt every seat;
+   * a seat may never list itself — interrupt rights are never self-granted.
+   */
+  interruptibleBy?: Record<string, string[]>;
+  /**
    * v0.6.6: commands the bridge never presses approve on, whoever decides.
    * Each entry is a command prefix (or a flag such as "--no-verify", matched
    * anywhere). Empty by default: the owner delegated approval to the lead
@@ -89,7 +96,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -198,6 +205,17 @@ export function validatePolicy(raw: unknown): Policy {
       throw new Error("approvals.ownerOnly must be an array of non-empty command prefixes");
     }
     out.approvals = a.ownerOnly === undefined ? {} : { ownerOnly: a.ownerOnly as string[] };
+  }
+  if (p.interruptibleBy !== undefined) {
+    if (typeof p.interruptibleBy !== "object" || p.interruptibleBy === null || Array.isArray(p.interruptibleBy)) throw new Error("interruptibleBy must be an object of seat -> seats (and roles) that may interrupt it");
+    const map: Record<string, string[]> = {};
+    for (const [seat, list] of Object.entries(p.interruptibleBy as Record<string, unknown>)) {
+      if (!SEAT_RE.test(seat)) throw new Error(`interruptibleBy seat "${seat}" is not a valid seat name (lowercase letters, digits, dashes; max 32)`);
+      if (!Array.isArray(list) || list.some((s) => typeof s !== "string" || s.trim() === "")) throw new Error(`interruptibleBy["${seat}"] must be a list of seat names or roles`);
+      if (list.includes(seat)) throw new Error(`interruptibleBy["${seat}"] must not include ${seat} itself: interrupt rights are never self-granted`);
+      map[seat] = list as string[];
+    }
+    out.interruptibleBy = map;
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {

@@ -602,6 +602,17 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
   const unread = allMessages(ws).filter(
     (m) => !m.cancelled && (m.to === agent || m.to === "*") && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
   );
+  // #59: queue priorities (drop/reorder/interrupt instruction) reorder delivery
+  // within the direct requests; broadcasts keep their age order around them.
+  const prio = loadQueuePriorities(ws, agent);
+  if (Object.keys(prio).length > 0) {
+    unread.sort((a, b) => {
+      const pa = prio[a.id] ?? Number.MAX_SAFE_INTEGER;
+      const pb = prio[b.id] ?? Number.MAX_SAFE_INTEGER;
+      if (pa !== pb) return pa - pb;
+      return 0; // stable: same priority keeps the age order above
+    });
+  }
   if (opts.ack && unread.length > 0) {
     for (const m of unread) acked.add(m.id);
     saveAcked(ws, agent, acked);
@@ -855,6 +866,244 @@ export function ownerOnly(commandText: string, list: readonly string[] = []): bo
   const colon = commandText.indexOf(":");
   const cmd = (colon >= 0 ? commandText.slice(colon + 1) : commandText).trim();
   return list.some((entry) => entry.startsWith("-") ? cmd.includes(entry) : cmd === entry || cmd.startsWith(`${entry} `));
+}
+
+// --- #59: interrupt and queue control ---------------------------------------
+//
+// A seat with the right (the policy `lead`, a seat in the target's
+// `interruptibleBy` list, or the human seat) can interrupt a worker: stop its
+// running host task, hand it one "next" instruction ahead of anything queued,
+// and list, drop or reorder its queue — including requests other seats sent.
+// Authority is never self-granted (a seat cannot list itself, and the policy
+// validator rejects a self-entry), every attempt is audited in the hash chain,
+// and each dropped request tells its requester exactly once.
+
+/** Who may interrupt `seat` here: lead, interruptibleBy or the human seat — never the seat itself. */
+function mayInterrupt(ws: string, by: string, seat: string): { ok: boolean; lead?: string } {
+  const pr = loadPolicy(ws);
+  const policy = pr.error ? undefined : pr.policy;
+  const lead = policy?.lead;
+  const ok =
+    by !== seat &&
+    (isHumanSeat(by) || (lead !== undefined && by === lead) || (policy?.interruptibleBy?.[seat] ?? []).includes(by));
+  return { ok, lead };
+}
+
+function interruptRefusal(by: string, seat: string, lead?: string): Error {
+  return new Error(
+    `only the policy lead${lead ? ` (${lead})` : ""}, a seat in ${seat}'s interruptibleBy list, or the human seat can interrupt ${seat}`,
+  );
+}
+
+/** The doorbell's stop instruction for a seat, consumed on its next tick. */
+function interruptFile(ws: string, seat: string): string {
+  return path.join(bridgeRoot(ws), `interrupt-${seat}.json`);
+}
+
+// Queue priorities: <bridgeRoot>/queue-<seat>.json maps message id -> priority
+// (lower runs sooner). Unprioritised messages keep their file (timestamp)
+// order after every prioritised one; the sort in readInbox/queuedFor is stable.
+function queueFile(ws: string, seat: string): string {
+  return path.join(bridgeRoot(ws), `queue-${seat}.json`);
+}
+function loadQueuePriorities(ws: string, seat: string): Record<string, number> {
+  try {
+    return JSON.parse(fs.readFileSync(queueFile(ws, seat), "utf8")) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function saveQueuePriorities(ws: string, seat: string, map: Record<string, number>): void {
+  writeAtomic(queueFile(ws, seat), JSON.stringify(map));
+}
+
+/** A queued request with its queue position, when it has one. */
+export type QueuedMessage = Message & { queuePriority?: number };
+
+/** The requests waiting for `seat`, in delivery order (priority, then age). */
+export function queuedFor(ws: string, seat: string): QueuedMessage[] {
+  assertName(seat);
+  const prio = loadQueuePriorities(ws, seat);
+  const acked = loadAcked(ws, seat);
+  return allMessages(ws)
+    .filter((m) => !m.cancelled && m.to === seat && !m.replyTo && !m.refusal && !acked.has(m.id))
+    .map((m): QueuedMessage => (prio[m.id] !== undefined ? { ...m, queuePriority: prio[m.id] } : m))
+    .sort((a, b) => (a.queuePriority ?? Number.MAX_SAFE_INTEGER) - (b.queuePriority ?? Number.MAX_SAFE_INTEGER));
+}
+
+export interface QueueEntry {
+  id: string;
+  from: string;
+  to: string;
+  ts: string;
+  preview: string;
+  subject?: string;
+  queuePriority?: number;
+}
+
+/** List a seat's queue. The interrupters, and the seat itself, may see it. */
+export function listQueue(ws: string, by: string, seat: string): QueueEntry[] {
+  assertName(by, "lister");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  if (!mayInterrupt(ws, by, seat).ok && by !== seat) {
+    throw new Error(`only the policy lead, a seat in ${seat}'s interruptibleBy list, or ${seat} itself can list ${seat}'s queue`);
+  }
+  return queuedFor(ws, seat).map((m) => ({
+    id: m.id,
+    from: m.from,
+    to: m.to,
+    ts: m.ts,
+    preview: m.body.slice(0, 200),
+    ...(m.subject ? { subject: m.subject } : {}),
+    ...(m.queuePriority !== undefined ? { queuePriority: m.queuePriority } : {}),
+  }));
+}
+
+export interface InterruptResult {
+  applied: boolean;
+  by: string;
+  target: string;
+  reason: string;
+  /** The instruction message queued ahead of everything, when one was given. */
+  instructionId?: string;
+  /** How many requests (including the instruction) now wait for the seat. */
+  queued: number;
+}
+
+/**
+ * Interrupt a worker seat: write the doorbell's stop instruction, and queue
+ * the one "next" instruction ahead of anything the seat already has. The
+ * doorbell stops the running host task on its next tick — whichever request
+ * started it, including a delegated subtask or a task the owner started.
+ */
+export function interruptSeat(ws: string, by: string, seat: string, reason = "interrupted", instruction = ""): InterruptResult {
+  assertName(by, "interrupter");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  let instructionId: string | undefined;
+  if (typeof instruction === "string" && instruction.trim().length > 0) {
+    const sent = sendMessage(ws, by, seat, instruction, { subject: "interrupt" });
+    const map = loadQueuePriorities(ws, seat);
+    // The instruction runs before everything: a priority below every existing one.
+    const values = Object.values(map);
+    map[sent.id] = (values.length ? Math.min(0, ...values) : 0) - 1;
+    saveQueuePriorities(ws, seat, map);
+    instructionId = sent.id;
+  }
+  writeAtomic(
+    interruptFile(ws, seat),
+    JSON.stringify({ by, reason: reason.slice(0, 500), at: new Date().toISOString(), ...(instructionId ? { instructionId } : {}) }),
+  );
+  appendAudit(ws, {
+    event: "seat-interrupted",
+    seat: by,
+    pid: process.pid,
+    target: seat,
+    reason: reason.slice(0, 500),
+    ...(instructionId ? { instructionId } : {}),
+  });
+  return { applied: true, by, target: seat, reason, ...(instructionId ? { instructionId } : {}), queued: queuedFor(ws, seat).length };
+}
+
+export interface DropResult {
+  dropped: boolean;
+  message: Message;
+  /** The one QUEUED REQUEST DROPPED reply sent to the requester, when dropped. */
+  reply?: Message;
+  /** True when the request was already dropped (no second reply). */
+  already?: boolean;
+}
+
+/** Drop one request from a seat's queue; its requester is told exactly once. */
+export function dropQueued(ws: string, by: string, seat: string, messageId: string, reason = "dropped from the queue"): DropResult {
+  assertName(by, "dropper");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, action: "queue-drop", messageId, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  const msg = allMessages(ws).find((m) => m.id === messageId);
+  if (!msg) throw new Error(`no message with id ${messageId}`);
+  if (msg.cancelled) {
+    appendAudit(ws, { event: "queue-drop-duplicate", seat: by, pid: process.pid, target: seat, messageId });
+    return { dropped: false, already: true, message: msg };
+  }
+  if (msg.to !== seat || msg.replyTo || msg.refusal) {
+    throw new Error(`message ${messageId} is not waiting in ${seat}'s queue`);
+  }
+  if (loadAcked(ws, seat).has(messageId)) {
+    throw new Error(`message ${messageId} is not waiting in ${seat}'s queue (already picked up)`);
+  }
+  const file = messageFile(ws, messageId);
+  if (!file) throw new Error(`no message with id ${messageId}`);
+  const now = new Date().toISOString();
+  const dropped: Message = { ...msg, cancelled: true, cancelledBy: by, cancelledAt: now, cancelReason: `dropped from ${seat}'s queue by ${by}: ${reason}` };
+  writeAtomic(path.join(messagesDir(ws), file), JSON.stringify(dropped));
+  // Exactly one reply to the requester, linked so a waiting ask() resolves.
+  const reply = publish(ws, {
+    id: crypto.randomUUID(),
+    ts: now,
+    from: BRIDGE_SEAT,
+    to: msg.from,
+    subject: "dropped",
+    replyTo: msg.id,
+    generatedBy: BRIDGE_SEAT,
+    body: `QUEUED REQUEST DROPPED by ${by}: ${reason}`,
+  });
+  appendAudit(ws, { event: "queue-drop", seat: by, pid: process.pid, target: seat, messageId, issuer: msg.from, reason: reason.slice(0, 500), replyId: reply.id });
+  appendJournal(ws, seat, { kind: "abandoned", task: msg.id, text: `dropped from queue by ${by}: ${reason}`.slice(0, 500), source: "bridge", refs: [msg.id] });
+  return { dropped: true, message: dropped, reply };
+}
+
+export interface ReorderResult {
+  reordered: boolean;
+  /** The queue's message ids, in the new delivery order. */
+  queue: string[];
+}
+
+/**
+ * Move a queued request ahead of another (`before`), or to the front of the
+ * queue when `before` is omitted. The whole order is recorded as priorities,
+ * so it survives restarts.
+ */
+export function reorderQueue(ws: string, by: string, seat: string, messageId: string, before?: string): ReorderResult {
+  assertName(by, "reorderer");
+  assertName(seat, "target");
+  ensureDirs(ws);
+  const { ok, lead } = mayInterrupt(ws, by, seat);
+  if (!ok) {
+    appendAudit(ws, { event: "interrupt-refused", seat: by, pid: process.pid, target: seat, action: "queue-reorder", messageId, ...(lead ? { lead } : {}) });
+    throw interruptRefusal(by, seat, lead);
+  }
+  const ids = queuedFor(ws, seat).map((m) => m.id);
+  if (!ids.includes(messageId)) throw new Error(`message ${messageId} is not waiting in ${seat}'s queue`);
+  let pos = 0;
+  if (before !== undefined) {
+    if (before === messageId || !ids.includes(before)) throw new Error(`message ${before} is not waiting in ${seat}'s queue`);
+    pos = ids.indexOf(before);
+  }
+  const rest = ids.filter((id) => id !== messageId);
+  rest.splice(pos, 0, messageId);
+  const map: Record<string, number> = {};
+  rest.forEach((id, i) => { map[id] = i; });
+  saveQueuePriorities(ws, seat, map);
+  appendAudit(ws, {
+    event: "queue-reorder",
+    seat: by,
+    pid: process.pid,
+    target: seat,
+    messageId,
+    ...(before !== undefined ? { before } : { position: "front" }),
+  });
+  return { reordered: true, queue: rest };
 }
 
 /** The owner-only list from a workspace's policy (empty when none). */

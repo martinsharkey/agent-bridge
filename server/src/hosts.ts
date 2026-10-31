@@ -50,6 +50,11 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "resume",
   // v0.6.6: the lead decides a worker's pending approval (hash-guarded).
   "decide",
+  // #59: interrupt a worker and control its queue.
+  "interrupt",
+  "queue",
+  "queue_drop",
+  "queue_reorder",
   "lookup_integration",
 ];
 
