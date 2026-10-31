@@ -245,28 +245,48 @@ async function init(ws, opts = {}) {
       }
     });
   }
-  // v0.6.8 Part 4 (layout spec §3 rules 2-3): the profile drives the rest of
-  // setup. Each registry tool listed in .workspace-profile.json is installed
-  // pinned (registry/tools.json), its bundle rides along, and its MCP entry
-  // is written into every configured host's config with host variables only.
+  // v0.6.8 Part 4 (layout spec §3 rules 2-3), widened by #95 (owner,
+  // 2026-10-31: "The bridge is not enabling the environment tools on first
+  // deployment"): the toolset installs on first deployment — the registry's
+  // DEFAULT tools (registry/tools.json `default: true`) plus whatever the
+  // profile ADDS; the profile can also opt a default tool out explicitly
+  // ({ "id": ..., "optOut": true }). A workspace with no profile gets the
+  // defaults; a profile never has to name them.
+  // The toolset and library are installed by the same writer the doctor's
+  // fix uses (installDefaultToolset below), so init and repair can never
+  // drift.
   let profileTools = { tools: [], bundles: [] };
-  const profile = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8")); } catch { return null; } })();
-  if (profile) {
+  const guide = requireCjs(path.join(HOME_DIR, "extension", "guide.js"));
+  const installDefaultToolset = async (wsDir) => {
     // integrations.js is CommonJS; load it through createRequire (the CLI is ESM).
     const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
     const catalog = JSON.parse(fs.readFileSync(path.join(HOME_DIR, "registry", "tools.json"), "utf8"));
-    const wanted = (profile.workspace_tools ?? [])
-      .map((t) => (typeof t === "string" ? t : t?.id))
-      .map((id) => (catalog.tools ?? []).find((x) => x.id === id))
-      .filter(Boolean);
+    let tools = { tools: [], bundles: [] };
     // Install the pinned tools and their bundles. An install failure is
     // reported but never blocks the config write: the entry's shape comes
     // from the catalog pin, not from what landed on disk.
     try {
-      profileTools = await integ.installWorkspaceTools(ws, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+      tools = await integ.installWorkspaceTools(wsDir, { bundlesRoot: path.join(HOME_DIR, "integrations") });
     } catch (e) {
       console.error(`agent-bridge: workspace tool install failed: ${e && e.message ? e.message : e}`);
     }
+    // #85: the shared library lands in the workspace's runtime folder.
+    try {
+      guide.ensureLibrary(wsDir, { home: HOME_DIR });
+    } catch (e) {
+      console.error(`agent-bridge: library install failed: ${e && e.message ? e.message : e}`);
+    }
+    return { tools, catalog };
+  };
+  {
+    const { tools, catalog } = await installDefaultToolset(ws);
+    profileTools = tools;
+    const wanted = (tools.tools ?? [])
+      .map((t) => t.id)
+      .map((id) => (catalog.tools ?? []).find((x) => x.id === id))
+      .filter(Boolean);
+    const profile = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8")); } catch { return null; } })();
+    const optedOut = new Set((profile?.workspace_tools ?? []).map((t) => (typeof t === "object" && t?.optOut ? String(t.id) : null)).filter(Boolean));
     for (const host of hosts) {
       const { file } = configFor(host);
       mergeJson(path.join(ws, ...file.split("/")), (d) => {
@@ -280,7 +300,7 @@ async function init(ws, opts = {}) {
         }
         // The profile's registry servers (registry/<id>/manifest.json): source
         // travels with the bridge release; data stays under the workspace.
-        for (const r of profile.registry ?? []) {
+        for (const r of profile?.registry ?? []) {
           const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
           try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
@@ -296,6 +316,14 @@ async function init(ws, opts = {}) {
         }
       });
     }
+  }
+  // #95: the generated guide, written after the toolset install so it is
+  // generated from what actually landed. Bridge-owned: regenerated, never
+  // merged with hand edits.
+  try {
+    guide.writeGuide(ws, { installed: profileTools, home: HOME_DIR });
+  } catch (e) {
+    console.error(`agent-bridge: guide generation failed: ${e && e.message ? e.message : e}`);
   }
   // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
   // the watcher after any restart. Written for each selected host that has one.
@@ -577,7 +605,23 @@ const ensureRuntime = async (wsDir) => {
 // The repair `doctor --fix` applies, through init's own functions. Shared by
 // the doctor command and session-start (C, #32). Never writes hooks unless
 // the owner passes --hooks (rules §9).
+// #95: the fix also installs the DEFAULT TOOLSET (the registry's default
+// tools plus the profile's additions — the board and the shared library),
+// because doctor --fix is how an existing workspace is brought up to the
+// first-deployment standard, and regenerates .agent-bridge/GUIDE.md so it is
+// always current.
 const runFix = async (wsDir, { withHooks = false } = {}) => {
+  const guide = requireCjs(path.join(HOME_DIR, "extension", "guide.js"));
+  const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
+  let toolsetNote = "";
+  try {
+    const tools = await integ.installWorkspaceTools(wsDir, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+    guide.ensureLibrary(wsDir, { home: HOME_DIR });
+    guide.writeGuide(wsDir, { installed: tools, home: HOME_DIR });
+    toolsetNote = tools.tools.length > 0 ? ` Default toolset ensured: ${tools.tools.map((t) => `${t.id}@${t.version}`).join(", ")}.` : "";
+  } catch (e) {
+    toolsetNote = ` Default toolset check failed: ${e && e.message ? e.message : e}`;
+  }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
   // The workspace's registry hosts (for the gitignore of bridge-owned configs).
   let regHostsForFix = [];
@@ -650,6 +694,7 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     broadcast,
   });
   if (vendoredNote) result.warns.push(`${vendoredNote}/ is a vendored bridge copy: the configs now point at the workspace runtime; the vendored folder is left in place for the workspace's lead to remove through its own review gate`);
+  if (toolsetNote) result.repairs.push(`default toolset: ${toolsetNote.trim()}`);
   return result;
 };
 
@@ -966,8 +1011,15 @@ else if (cmd === "watch") {
   // the seat this workspace's policy or registry gives Claude Code, so the
   // hook output is actionable instead of "(seat unset)".
   const fallbackSeat = me || exampleSeat;
+  // #95: the session-start output points every seat at the generated GUIDE —
+  // the workspace's tools (the board), the rules, the ADLC process, and where
+  // the plan and backlog live — so an agent that knows nothing else knows
+  // where to start.
+  const guideNote = fs.existsSync(path.join(ws, ".agent-bridge", "GUIDE.md"))
+    ? ` Read .agent-bridge/GUIDE.md first: this workspace's tools (the backlog board), the rules and the ADLC process.`
+    : "";
   console.log(
-    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${fallbackSeat}: ${unread}. Agents: ${agents}.${heal}${resumeNote} ` +
+    `[agent-bridge] ${me ? `${youAre(me)} ` : ""}Workspace mailbox ${path.join(ws, ".agent-bridge")}. Unread for ${fallbackSeat}: ${unread}. Agents: ${agents}.${heal}${resumeNote}${guideNote} ` +
       `Re-arm the inbox watcher now: run \`${me ? `AGENT_BRIDGE_NAME=${me} ` : `AGENT_BRIDGE_NAME=${fallbackSeat} `}node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} watch\` in the background, and re-arm it after every wake. ` +
       `Prompt another seat with: node ${path.join(HOME_DIR, "cli/agent-bridge.mjs")} --workspace ${ws} ask ${exampleSeat} "<request>" [seconds].`
   );

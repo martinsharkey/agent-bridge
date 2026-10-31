@@ -307,8 +307,11 @@ export function handleSlug(handle: string): string {
  * the owner's standing rules, not a blanket git ban: the owner, 26 Oct 2026,
  * "This needs to be changed centrally and updated ... These restrictions are
  * not ones I added." A workspace narrows or widens this with policy.json.
+ * #95 (owner, 2026-10-31: agents "don't know what they are supposed to do"):
+ * it also points at the generated .agent-bridge/GUIDE.md — the workspace's
+ * tools (the board), the rules and the ADLC process.
  */
-export const DEFAULT_INSTRUCTIONS = "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead.";
+export const DEFAULT_INSTRUCTIONS = "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead. Read .agent-bridge/GUIDE.md first: this workspace's tools (the backlog board), the rules and the ADLC process.";
 
 /**
  * The worker instruction the doorbell prepends to every request (F7a). With no

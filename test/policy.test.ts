@@ -28,7 +28,9 @@ const writePolicy = (ws: string, p: unknown) => {
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
 
 it("the default instruction follows the owner's rules: no blanket git ban (owner, 26 Oct 2026)", () => {
-  assert.strictEqual(DEFAULT_INSTRUCTIONS, "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead.");
+  // #95: it also points at the generated GUIDE (the workspace's tools, the
+  // rules, the ADLC process).
+  assert.strictEqual(DEFAULT_INSTRUCTIONS, "Plain commands only where your host asks for approval on compound commands. Work on your own branch or worktree, never main: you may commit as yourself; push, merge, tag and history rewrites are for the lead. Read .agent-bridge/GUIDE.md first: this workspace's tools (the backlog board), the rules and the ADLC process.");
   assert.doesNotMatch(DEFAULT_INSTRUCTIONS, /Do not run git/);
 });
 
