@@ -118,15 +118,29 @@ function run(cmd, args, opts = {}) {
  * EPERM on Windows. Node offers no child.pid -> descendant pids API
  * (node:child_process docs: the ChildProcess class exposes only pid, kill,
  * killed, exitCode, signalCode), and Windows has no signallable process
- * groups (node:process docs: Windows does not support sending signals;
- * taskkill /T is the vendor's own tree-kill but needs a shell). What the
- * code owns and fixes: POSIX group kill of the staged run's tree. The
- * Windows equivalent is reported as NEEDS WINDOWS. Best-effort: never throws.
+ * groups (node:process docs: Windows does not support sending signals).
+ *
+ * v0.7.0 Part 2 (#54, brief v070-update-notices-windows-kill): on Windows,
+ * the vendor's own tree kill — `taskkill /PID <pid> /T /F` — runs through
+ * child_process.execFile with NO shell, so nothing is installed and nothing
+ * is parsed from a shell string. /T terminates the whole tree rooted at the
+ * pid, /F forces termination. Source: Microsoft, "taskkill", Windows Server
+ * documentation, https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill
+ * (accessed 2026-10-31): "/T Terminates the specified process and any child
+ * processes which were started by it." and "/F Specifies that process(es) be
+ * forcefully terminated." Only the staged run's own child pid is ever
+ * passed — never a pid read from elsewhere. `platform` and `exec` are
+ * injectable so the tests can simulate win32 without a Windows host.
+ * Best-effort: never throws.
  */
-function killTree(child) {
+function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
   if (!child || typeof child.pid !== "number") return false;
   try {
-    if (process.platform === "win32") return false; // NEEDS WINDOWS: taskkill /PID <pid> /T /F
+    if (platform === "win32") {
+      // The vendor's own tree kill; a non-zero exit (already-gone pid) is a
+      // best-effort miss, not a throw.
+      try { exec("taskkill", ["/PID", String(child.pid), "/T", "/F"]); return true; } catch { return false; }
+    }
     try { process.kill(-child.pid, "SIGTERM"); return true; } catch {}
     try { child.kill("SIGTERM"); return true; } catch {}
   } catch {}
