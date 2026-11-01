@@ -1026,6 +1026,51 @@ export function gitLayout(ws: string): GitLayout | null {
   }
 }
 
+/** The absolute paths a text names, as written (trailing punctuation dropped). */
+function rawPaths(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:[A-Za-z]:[\\/]|\/)[^\s"'`]+/g)) out.push(m[0].replace(/[.,;:)\]]+$/, ""));
+  return out;
+}
+
+/**
+ * #135: the first worktree a text names that is not a main checkout, with its
+ * own repo's main checkout. A named path (a folder or a file in it) resolves
+ * to its own repo through git, so a worktree of a NESTED clone inside the
+ * workspace (dev/agent-bridge-116, a worktree of dev/agent-bridge) is found
+ * too — `gitLayout(ws)` only lists the workspace repo's worktrees. A main
+ * checkout, the workspace's or a nested clone's, is never returned.
+ */
+export function namedWorktree(text: string): { worktree: string; main: string } | null {
+  const seen = new Set<string>();
+  for (const p of rawPaths(text)) {
+    // The longest existing folder of the path: git -C needs a directory.
+    let dir = p;
+    for (;;) {
+      try { if (fs.statSync(dir).isDirectory()) break; } catch { /* not there */ }
+      const parent = path.dirname(dir);
+      if (parent === dir) { dir = ""; break; }
+      dir = parent;
+    }
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    let top: string;
+    try {
+      top = path.normalize(execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim());
+    } catch { continue; } // not in a repo
+    const layout = gitLayout(top);
+    if (!layout || samePath(top, layout.main)) continue;
+    if (layout.worktrees.some((w) => samePath(w, top))) return { worktree: top, main: layout.main };
+  }
+  return null;
+}
+
+/** Does `text` name exactly `folder` (not a path under it)? */
+function namesFolder(text: string, folder: string): boolean {
+  return rawPaths(text).some((p) => samePath(p, folder));
+}
+
 /** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
 export function isMainCheckout(ws: string, folder: string): boolean {
   const layout = gitLayout(ws);
@@ -1058,6 +1103,9 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   if (!layout) return false;
   // The pending text must name the main checkout (the working folder).
   if (!containsPath(pendingText, layout.main)) return false;
+  // #135: a worktree inside the main folder (the workspace's own, or a nested
+  // clone's) is not the main checkout, unless the text also names it exactly.
+  if (namedWorktree(pendingText) && !namesFolder(pendingText, layout.main)) return false;
   // ...and hold a git write sub-command after ANY occurrence of the word
   // "git" (the prompt may read "Run git command in <dir>: git add -A", where
   // the first "git" is prose and the command follows).
