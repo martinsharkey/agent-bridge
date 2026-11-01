@@ -1,20 +1,24 @@
-// #119 (lead's report, 2026-11-01): a SessionStart hook that runs a stale
-// home CLI (0.6.1) downgrades the workspace's MCP configs to an older runtime
-// through its self-heal, and doctor reports OK. Three fixes, each with a test
-// that was written first and seen failing:
+// #119 (lead's report, 2026-11-01, scope extended by the owner ruling the
+// same day: "The bridge changes hooks not me. I've never changed a hook
+// ever."): a SessionStart hook that runs a stale home CLI (0.6.1) downgrades
+// the workspace's MCP configs to an older runtime through its self-heal, and
+// doctor reports OK. Four fixes, each with a test that was written first and
+// seen failing:
 //
 //  1. doctor FAILs when a hook command runs an agent-bridge CLI that is not
-//     the workspace runtime's CLI (the path cliFor() builds); the fix line is
-//     `agent-bridge doctor --fix --hooks` (owner-only, rules §9).
+//     the workspace runtime's CLI (the path cliFor() builds); `doctor --fix`
+//     REPAIRS it — the bridge is the actor, no --hooks gate.
 //  2. doctor FAILs when an MCP config points at a runtime older than the
 //     newest installed under .agent-bridge/runtime/; doctor --fix repoints it.
 //  3. No-downgrade guard: the self-heal and init never write a config pointing
 //     at a runtime older than the one the config points at now. A runtime.pin
 //     in policy is the only way to hold an older version.
-//  4. The hook command written by `doctor --fix --hooks` and `init --hooks` is
-//     the workspace runtime CLI (never a home or older-runtime path).
+//  4. The hook command written by `doctor --fix` (always) and `init` (by
+//     default) is the workspace runtime CLI (never a home or older-runtime
+//     path).
 //
-// Temp workspaces only; the real CLI runs with an isolated HOME.
+// Temp workspaces only; the real CLI runs with an isolated HOME. Hooks are
+// written only into these temp workspaces, never a real one.
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
@@ -94,7 +98,7 @@ function hookCommands(file: string): string[] {
 }
 
 describe("#119 point 1: doctor FAILs a hook that runs a non-workspace CLI", () => {
-  it("a stale home-CLI hook FAILs, naming the hook file and the command, with the owner-only fix line", async () => {
+  it("a stale home-CLI hook FAILs, naming the hook file and the command, with the bridge-actor fix line", async () => {
     const doctor = await import(pathToFileURL(path.join(root, "server", "src", "doctor.js")).href);
     const { ws } = makeWs();
     const staleCommand = `node ${path.join(ws, "stale-home", "cli", "agent-bridge.mjs")} session-start`;
@@ -107,8 +111,8 @@ describe("#119 point 1: doctor FAILs a hook that runs a non-workspace CLI", () =
     assert.strictEqual(r.status, "FAIL", r.detail);
     assert.match(r.detail, /\.claude\/settings\.json/, "the hook file is named");
     assert.match(r.detail, /session-start/, "the offending command is named");
-    assert.match(r.fix ?? "", /agent-bridge doctor --fix --hooks/, "the fix line names the owner-only repair");
-    assert.match(r.fix ?? "", /owner/, "the fix line says it is owner-only");
+    assert.match(r.fix ?? "", /agent-bridge doctor --fix/, "the fix line names doctor --fix");
+    assert.match(r.fix ?? "", /the bridge repairs this itself/, "the fix line names the bridge as the actor");
   });
 
   it("a hook running the workspace runtime CLI (the path cliFor() builds) is OK", async () => {
@@ -232,8 +236,8 @@ describe("#119 point 3: the self-heal never downgrades a config", () => {
   });
 });
 
-describe("#119 point 4: --hooks writes the workspace runtime CLI", () => {
-  it("doctor --fix --hooks replaces a stale hook with the workspace runtime CLI command", () => {
+describe("#119 point 4: doctor --fix (no gate) and init write the workspace runtime CLI", () => {
+  it("doctor --fix replaces a stale hook with the workspace runtime CLI command, with no --hooks gate", () => {
     const { ws, env } = makeWs();
     const staleCommand = `node ${path.join(ws, "stale-home", "cli", "agent-bridge.mjs")} session-start`;
     fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });
@@ -241,13 +245,9 @@ describe("#119 point 4: --hooks writes the workspace runtime CLI", () => {
       path.join(ws, HOOK_FILE),
       JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: staleCommand, timeout: 10 }] }] } }),
     );
-    // doctor --fix WITHOUT --hooks must not rewrite hooks (rules §9).
-    const noHooks = fs.readFileSync(path.join(ws, HOOK_FILE), "utf8");
+    // #119 (owner ruling, 2026-11-01): the bridge repairs hooks itself —
+    // doctor --fix with NO --hooks flag rewrites them.
     runCli(ws, env, ["doctor", "--fix"]);
-    assert.strictEqual(fs.readFileSync(path.join(ws, HOOK_FILE), "utf8"), noHooks, "doctor --fix without --hooks leaves hooks byte-identical");
-    // The owner's --hooks rewrite: every agent-bridge hook command is the
-    // workspace runtime CLI (0.7.4), and the stale command is gone.
-    runCli(ws, env, ["doctor", "--fix", "--hooks"]);
     const commands = hookCommands(path.join(ws, HOOK_FILE));
     assert.ok(commands.length > 0, "hooks were written");
     const bridgeCommands = commands.filter((c) => c.includes("agent-bridge.mjs"));
@@ -264,14 +264,25 @@ describe("#119 point 4: --hooks writes the workspace runtime CLI", () => {
     assert.strictEqual(hooksCheck.status, "OK", hooksCheck.detail);
   });
 
-  it("init --hooks writes the workspace runtime CLI into the hook file", () => {
+  it("init writes the workspace runtime CLI into the hook file by default (#119 reverses #111)", () => {
     const { ws, env } = makeWs();
-    const r = runCli(ws, env, ["init", ws, "--hosts", "claude-code", "--hooks"]);
+    const r = runCli(ws, env, ["init", ws, "--hosts", "claude-code"]);
     assert.strictEqual(r.code, 0, `init exited ${r.code}: ${r.out}`);
     const commands = hookCommands(path.join(ws, HOOK_FILE));
     assert.ok(commands.length > 0, "hooks were written");
     for (const c of commands.filter((x) => x.includes("agent-bridge.mjs"))) {
-      assert.match(c, /\.agent-bridge\/runtime\/0\.7\.4\/cli\/agent-bridge\.mjs/, `init --hooks writes the workspace runtime CLI: ${c}`);
+      assert.match(c, /\.agent-bridge\/runtime\/0\.7\.4\/cli\/agent-bridge\.mjs/, `init writes the workspace runtime CLI by default: ${c}`);
     }
+  });
+
+  it("init --no-hooks leaves the hook file untouched", () => {
+    const { ws, env } = makeWs();
+    fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });
+    const before = JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo host-own", timeout: 5 }] }] } }, null, 2);
+    fs.writeFileSync(path.join(ws, HOOK_FILE), before);
+    const r = runCli(ws, env, ["init", ws, "--hosts", "claude-code", "--no-hooks"]);
+    assert.strictEqual(r.code, 0, `init exited ${r.code}: ${r.out}`);
+    assert.strictEqual(fs.readFileSync(path.join(ws, HOOK_FILE), "utf8"), before, "--no-hooks leaves the hook file byte-identical");
+    assert.match(r.out, /hooks: unchanged \(--no-hooks given/);
   });
 });

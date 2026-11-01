@@ -145,7 +145,7 @@ const entryRuntimeVersion = (entry) => {
 
 // v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
 // installs for a host with a hooksPath, and the one writer that installs
-// them — used by BOTH init --hooks (owner-run) and doctor --fix --hooks, so the two
+// them — used by BOTH init (by default) and doctor --fix, so the two
 // can never drift again (the Part-4 review found --hooks restoring only
 // SessionStart while init wrote all four). Claude Code's hooks substitute
 // ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593); bob hooks
@@ -410,15 +410,14 @@ async function init(ws, opts = {}) {
   }
   // Hooks (claude-code-hooks api): SessionStart reports bridge state and re-arms
   // the watcher after any restart, for each selected host that has a hooksPath.
-  // #111 (owner ruling, 2026-10-31): init NEVER writes hooks by default — the
-  // host (Claude Code's auto mode) refuses a lead's own session rewriting its
-  // hook file as self-modification, so an init that wrote hooks always ended
-  // with an owner step. Hooks are the owner's action: `--hooks` here, the same
-  // as doctor's "only the owner restores hooks" (rules §9). Without it, init
-  // writes the MCP configs and policy only, and prints one owner line per
-  // hooks host naming what to run.
+  // #119 (owner ruling, 2026-11-01: "The bridge changes hooks not me. I've
+  // never changed a hook ever."): init writes the hooks for a new workspace BY
+  // DEFAULT (reversing #111's --hooks default). `--no-hooks` is the opt-out.
+  // The writer replaces stale agent-bridge commands and keeps the host's own
+  // hooks byte-for-byte, so a fresh workspace is armed with the workspace
+  // runtime CLI from the first init.
   const hookHosts = hosts.filter((h) => h.hooksPath);
-  if (opts.hooks) {
+  if (!opts.noHooks) {
     for (const host of hookHosts) writeHostHooks(ws, host);
   } else {
     // The mailbox module is imported here (not at the top): the `mb` import
@@ -429,10 +428,8 @@ async function init(ws, opts = {}) {
       mbMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
     } catch { /* mailbox unreadable: the console line above still names it */ }
     for (const host of hookHosts) {
-      const line = `hooks: unchanged (owner runs agent-bridge doctor --fix --hooks to arm ${HOOK_EVENTS.length} hooks)`;
+      const line = `hooks: unchanged (--no-hooks given; the bridge arms ${HOOK_EVENTS.length} hooks on init by default, and repairs them itself with doctor --fix)`;
       console.log(`agent-bridge: ${host.displayName}: ${line}`);
-      // #111: the same line goes to the owner channel (#55): a broadcast the
-      // doorbell raises as an owner-level editor notification, once.
       try {
         mbMod?.sendMessage(ws, "agent-bridge", "*", `BRIDGE INIT ${line} for ${host.displayName} (${host.hooksPath})`, { subject: "bridge-init" });
       } catch { /* mailbox may not exist yet — the console line above still names it */ }
@@ -524,7 +521,7 @@ async function init(ws, opts = {}) {
   });
   console.log(`agent-bridge initialised in ${ws}
  ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
- ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.hooks ? "armed" : "UNCHANGED — owner runs agent-bridge doctor --fix --hooks"} (${h.displayName})`).join("\n")}
+ ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.noHooks ? "UNCHANGED (--no-hooks; the bridge arms them with init or doctor --fix)" : "armed"} (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 #84: editor windows already open in this folder attach automatically (no window reload needed).
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
@@ -591,7 +588,8 @@ if (cmd === "init") {
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
-    } else if (a === "--hooks") opts.hooks = true; // #111: owner-only; arms SessionStart + journal hooks (init never writes hooks without it)
+    } else if (a === "--hooks") { /* #119: hooks are on by default now; kept as a no-op for #111-era commands */ }
+    else if (a === "--no-hooks") opts.noHooks = true; // #119: the opt-out from the default hooks write
     // #89: set the policy lead and the worker modes, validated by validatePolicy.
     else if (a === "--lead") opts.lead = argv[++i];
     else if (a === "--workers-git") opts.workersGit = argv[++i];
@@ -707,14 +705,15 @@ const ensureRuntime = async (wsDir) => {
 };
 
 // The repair `doctor --fix` applies, through init's own functions. Shared by
-// the doctor command and session-start (C, #32). Never writes hooks unless
-// the owner passes --hooks (rules §9).
+// the doctor command and session-start (C, #32). Repairs hooks too: a stale
+// or missing hook is repaired by the bridge, not only reported (#119, the
+// owner ruling of 2026-11-01).
 // #95: the fix also installs the DEFAULT TOOLSET (the registry's default
 // tools plus the profile's additions — the board and the shared library),
 // because doctor --fix is how an existing workspace is brought up to the
 // first-deployment standard, and regenerates .agent-bridge/GUIDE.md so it is
 // always current.
-const runFix = async (wsDir, { withHooks = false } = {}) => {
+const runFix = async (wsDir, _opts = {}) => {
   const guide = requireCjs(path.join(HOME_DIR, "extension", "guide.js"));
   const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
   let toolsetNote = "";
@@ -755,9 +754,7 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
   }
   const result = await doctor.runDoctorFix(wsDir, {
     ...(runtimeHome ? { runtimeHome } : {}),
-    ...(runtimeHome ? { runtimeHome } : {}),
     root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
-    withHooks,
     entryFor: configFor,
     ensureGitignore: () => {
       // The exact write init uses: the mailbox plus every bridge-owned host
@@ -791,8 +788,8 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     },
     ensureHooks: (host) => {
       // v0.6.9 Part 4: the SAME writer init uses, for every hook event
-      // (SessionStart + the journal hooks), so --hooks restores them all.
-      // Only reachable with --hooks (owner; rules §9).
+      // (SessionStart + the journal hooks). #119: always repaired by the
+      // bridge, no --hooks gate.
       writeHostHooks(wsDir, host);
     },
     broadcast,
@@ -1055,10 +1052,11 @@ else if (cmd === "watch") {
   } catch { /* journaling must never fail the hook */ }
   process.exit(0);
 } else if (cmd === "session-start") {
-  // C (#32): the Claude Code SessionStart hook runs doctor --fix without
-  // --hooks. Whichever agent starts first heals the workspace. Must be fast,
-  // always exit 0, and print one summary line (Claude Code puts SessionStart
-  // output into context). A failed repair is reported, never fatal.
+  // C (#32): the Claude Code SessionStart hook runs doctor --fix. Whichever
+  // agent starts first heals the workspace — configs AND hooks (#119: the
+  // bridge repairs a stale or missing hook itself). Must be fast, always exit
+  // 0, and print one summary line (Claude Code puts SessionStart output into
+  // context). A failed repair is reported, never fatal.
   let heal = "";
   try {
     const fix = await runFix(ws, {});
@@ -1139,13 +1137,12 @@ else if (cmd === "watch") {
   // F3: one command that checks the whole install and says exactly what to fix.
   // The checks are pure functions in server/src/doctor.ts; this only formats.
   // v0.6.1 (#32): --fix repairs bridge-owned files through init's own
-  // functions (mergeJson, the .gitignore append); --hooks (owner only)
-  // additionally restores the SessionStart hooks.
+  // functions (mergeJson, the .gitignore append). #119: hooks are repaired
+  // too, with no --hooks gate (the owner ruling of 2026-11-01).
   const fixWanted = argv.includes("--fix");
-  const withHooks = argv.includes("--hooks");
   let fixSummary = null;
   if (fixWanted) {
-    fixSummary = await runFix(ws, { withHooks });
+    fixSummary = await runFix(ws, {});
     for (const r of fixSummary.repairs) console.log(`fixed: ${r}`);
     for (const w of fixSummary.warns) console.log(`WARN: ${w}`);
     console.log(`doctor --fix: ${fixSummary.repairs.length} repair(s), ${fixSummary.warns.length} warning(s)`);
@@ -1171,6 +1168,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix]");
   process.exit(64);
 }
