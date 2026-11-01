@@ -97,14 +97,29 @@ function setup() {
   return { ws, zoo, fakeVscode };
 }
 
+// #97 follow-up (seen live, 2026-11-01 20:26-20:38, running the candidate in
+// the lead workspace): after a decide press, the NEXT ask the host approved
+// itself stayed pendingApproval FOREVER — approvalPressedAt was never
+// cleared and no taskActive fires on an auto-approval — and because every
+// non-partial message reset stallNotified before the guard returned, the
+// "possibly stuck ... after N min" lease note re-sent on every message
+// (twelve in 90 s). Fixes under test:
+//   4. the press-race guard holds only within AGENT_BRIDGE_PRESS_RACE_MS
+//      (default 3000) of the press; after that, output clears a pending
+//      approval exactly as before #97, and approvalPressedAt is cleared;
+//   5. the lease note is sent at most ONCE per pending wait — stallNotified
+//      is reset only when the wait is cleared, replaced by a different ask,
+//      or the step really advances with no approval pending.
 describe("agent-bridge v0.7.7 #97: recapture a missed approval ask", () => {
   let origLoad: any;
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   const savedGrace = process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS;
+  const savedRace = process.env.AGENT_BRIDGE_PRESS_RACE_MS;
   before(() => {
     process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
     process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = "500"; // short grace for tests
+    process.env.AGENT_BRIDGE_PRESS_RACE_MS = "700"; // short press-race window for tests
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
@@ -116,6 +131,7 @@ describe("agent-bridge v0.7.7 #97: recapture a missed approval ask", () => {
     Module._load = origLoad;
     if (savedHome === undefined) delete process.env.AGENT_BRIDGE_HOME; else process.env.AGENT_BRIDGE_HOME = savedHome;
     if (savedGrace === undefined) delete process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS; else process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = savedGrace;
+    if (savedRace === undefined) delete process.env.AGENT_BRIDGE_PRESS_RACE_MS; else process.env.AGENT_BRIDGE_PRESS_RACE_MS = savedRace;
   });
 
   async function start(policy?: object) {
@@ -225,6 +241,92 @@ describe("agent-bridge v0.7.7 #97: recapture a missed approval ask", () => {
       assert.strictEqual(r.applied, false);
       assert.match(r.result, /NOT APPLIED/);
       assert.strictEqual(h.zoo.primaryPresses, 0, "nothing is pressed");
+    } finally { h.ext.deactivate(); }
+  });
+
+  // #97 follow-up: the recorded live failure. Press-race window is 700 ms
+  // (set in before()); lease approvalMinutes comes from the fixture policy.
+  const leaseNotes = (h: any) => h.mb.transcript(h.ws, 500).filter((m: any) => m.subject === "zoo-lease" && m.to === "claude");
+
+  it("after the press-race window, output of an ask the host approved itself clears the pending approval; no approval or lease alert follows (#97 follow-up)", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude", lease: { stepMinutes: 30, approvalMinutes: 0.05 } }); // 3 s approval lease
+    try {
+      const req = await arrive(h, "run the suite");
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => alerts(h).length === 1, 15000);
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", sha256("command:npm test"), "go ahead");
+      assert.strictEqual(r.applied, true, r.result);
+      await until(() => h.zoo.primaryPresses === 1);
+      // The pressed command runs; the task waits on the NEXT ask, which the
+      // host approves ITSELF (an auto-approval: no taskActive fires). The
+      // ask arrives as a message and is recorded.
+      h.zoo.emit("message", { taskId: "task-1", message: { type: "ask", ask: "command", text: "git commit -m x", partial: true } });
+      h.zoo.emit("taskInteractive", "task-1");
+      await until(() => {
+        try { return JSON.parse(fs.readFileSync(approvalFile(h), "utf8")).text === "command:git commit -m x"; } catch { return false; }
+      }, 5000);
+      // The host answers its own ask; its output then arrives non-partial —
+      // but only AFTER the press-race window has passed. On the old code the
+      // guard held the pendingApproval forever (approvalPressedAt was never
+      // cleared) and the lease note re-sent on every message.
+      await sleep(900); // past the 700 ms window
+      h.zoo.say("task-1", "command_output", "…output of git commit…");
+      await sleep(200);
+      assert.ok(!fs.existsSync(approvalFile(h)), "the pending approval is cleared after the window");
+      // Let several lease ticks pass (3 s approval lease, many messages):
+      // no approval alert for the cleared ask, and at most one lease note.
+      for (let i = 0; i < 5; i++) {
+        h.zoo.say("task-1", "text", `progress ${i}`);
+        await sleep(700);
+      }
+      const newHash = sha256("command:git commit -m x");
+      assert.ok(!alerts(h).some((m: any) => m.approvalHash === newHash), "no approval alert follows for the self-approved ask");
+      assert.ok(leaseNotes(h).length === 0, `no lease note follows either (got ${leaseNotes(h).length})`);
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("within the press-race window, late output of the pressed command still keeps the newer ask (the original #97 race)", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      const req = await arrive(h, "run the suite");
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => alerts(h).length === 1, 15000);
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", sha256("command:npm test"), "go ahead");
+      assert.strictEqual(r.applied, true, r.result);
+      await until(() => h.zoo.primaryPresses === 1);
+      // The new ask is recorded immediately after the press; late output of
+      // the PRESSED command arrives WITHIN the 700 ms window — the guard
+      // must still hold and keep the newer ask.
+      h.zoo.emit("message", { taskId: "task-1", message: { type: "ask", ask: "command", text: "git commit -m x", partial: true } });
+      h.zoo.say("task-1", "command_output", "…late output of npm test…"); // non-partial, within the window
+      const newHash = sha256("command:git commit -m x");
+      await until(() => alerts(h).some((m: any) => m.approvalHash === newHash), 15000);
+      const rec = JSON.parse(fs.readFileSync(approvalFile(h), "utf8"));
+      assert.strictEqual(rec.text, "command:git commit -m x", "the newer ask is still recorded after the in-window late output");
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("with a pending approval and many messages, at most ONE lease note is sent (#97 follow-up: twelve in 90 s, live)", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude", lease: { stepMinutes: 30, approvalMinutes: 0.05 } }); // 3 s approval lease
+    try {
+      await arrive(h, "run the suite");
+      h.zoo.emit("taskInteractive", "task-1");
+      // The ask reaches only the ui log — recaptured on the next tick — and
+      // no one ever answers it. The SAME ask is then re-delivered many times
+      // (the host re-emits its waiting prompt); each re-record keeps the
+      // wait pending. On the old code EVERY message reset stallNotified, so
+      // the next tick re-sent the lease note — twelve in 90 s, live.
+      h.zoo.uiAsk("task-1", "command", "npm test");
+      await until(() => fs.existsSync(approvalFile(h)), 15000);
+      await sleep(3500); // past the 3 s approval lease: the one note fires
+      for (let i = 0; i < 8; i++) {
+        h.zoo.ask("task-1", "command", "npm test"); // same ask, re-recorded
+        await sleep(700);
+      }
+      const notes = leaseNotes(h);
+      assert.ok(notes.length <= 1, `at most one lease note per pending wait (got ${notes.length})`);
+      if (notes.length === 1) assert.match(notes[0].body, /still waiting for a human approval/);
+      assert.ok(fs.existsSync(approvalFile(h)), "the wait is still pending throughout");
     } finally { h.ext.deactivate(); }
   });
 });

@@ -868,11 +868,22 @@ async function start(ctx) {
       // keep the v0.6.7 behaviour below.
       if (message.partial && !(message.type === "ask" && APPROVAL_ASKS.includes(message.ask))) {
         current.lastAt = Date.now();
+        // #97 follow-up (seen live, 2026-11-01): the press-race guard above
+        // held a pendingApproval FOREVER when the host auto-approved the ask
+        // itself — no taskActive fires on an auto-approval, so nothing ever
+        // cleared the record. The guard now holds only within a short window
+        // after our own press (AGENT_BRIDGE_PRESS_RACE_MS, default 3000);
+        // after that, output clears a pending approval exactly as before
+        // #97, and the stale approvalPressedAt is cleared too.
+        const PRESS_RACE_MS = Number(process.env.AGENT_BRIDGE_PRESS_RACE_MS || 3000);
+        if (current.approvalPressedAt && Date.now() - current.approvalPressedAt > PRESS_RACE_MS) {
+          current.approvalPressedAt = null;
+          recordPendingApproval();
+        }
         // #97 (the press race): partial output of the PRESSED command can
         // arrive after the NEXT ask was recorded; the v0.6.7 clearing wiped
-        // that new ask's record. An ask recorded AFTER our own press is kept
-        // — the task going active again (taskActive) clears it when the host
-        // really answered the ask itself.
+        // that new ask's record. An ask recorded AFTER our own press — and
+        // within the press-race window — is kept.
         if (current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
           log(`pending approval kept: task ${taskId} streaming output after a pressed approval (press race, #97)`);
           return;
@@ -888,19 +899,37 @@ async function start(ctx) {
         return;
       }
       current.lastAt = Date.now();
-      current.stallNotified = false;
+      // #97 follow-up (seen live, 2026-11-01): stallNotified is NOT reset on
+      // every message any more — that re-sent the "possibly stuck" lease
+      // note on every message while a pendingApproval was wrongly held. It
+      // is reset only when pendingApproval is cleared or replaced by a
+      // different ask, or when the step really advances with no approval
+      // pending (which the lease block below decides).
       // #48: the last non-partial message text seen for the task — the
       // fallback alert names it when no ask was captured.
       if (message.text) current.lastSeenText = String(message.text);
       if (message.type === "ask" && APPROVAL_ASKS.includes(message.ask)) {
+        const prev = current.pendingApproval;
         recordApprovalAsk97(message);
+        // A different ask replaces the wait: the lease note may fire once
+        // for the new wait too.
+        if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
+          current.stallNotified = false;
+        }
       } else {
-        // #97 (the press race, seen live): after a decide press, late partial
-        // output of the PRESSED command arrives while the next ask is already
-        // recorded; the v0.6.7 clearing below wiped that new ask's record.
-        // Output that is merely late does not clear an ask that was recorded
-        // AFTER the press — only output newer than the recorded ask does,
-        // and an ask recorded later always wins.
+        // #97 follow-up: the same expiry as the partial branch above — the
+        // guard holds only within the short window after our own press.
+        const PRESS_RACE_MS = Number(process.env.AGENT_BRIDGE_PRESS_RACE_MS || 3000);
+        if (current.approvalPressedAt && Date.now() - current.approvalPressedAt > PRESS_RACE_MS) {
+          current.approvalPressedAt = null;
+          recordPendingApproval();
+        }
+        // #97 (the press race, seen live): after a decide press, late
+        // output of the PRESSED command arrives while the next ask is
+        // already recorded; the v0.6.7 clearing below wiped that new ask's
+        // record. Output that is merely late does not clear an ask that was
+        // recorded AFTER the press — only output newer than the recorded
+        // ask does, and an ask recorded later always wins.
         const isSay = message.type === "say";
         if (isSay && current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
           // output right after our own press: the pressed command running —
@@ -911,6 +940,7 @@ async function start(ctx) {
         }
         current.pendingApproval = null;
         current.approvalSince = null;
+        current.stallNotified = false; // the wait ended: the lease may note a new one
         recordPendingApproval();
       }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
@@ -1167,7 +1197,11 @@ async function start(ctx) {
                   log(`lease: possibly stuck note sent for ${current.msg.id} (${why})`);
                 } catch {}
               }
-            } else if (!stalled) {
+            } else if (!stalled && !current.pendingApproval) {
+              // #97 follow-up: only a real step advance with NO approval
+              // pending re-arms the lease note. While a wait is pending,
+              // stallNotified is reset only by the message handler when the
+              // wait is cleared or replaced by a different ask.
               current.stallNotified = false;
             }
           }
