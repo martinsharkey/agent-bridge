@@ -110,6 +110,23 @@ const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).h
  * @param {string} [ctx.attachNote]  why the window attached to no workspace
  * @param {Handover} [ctx.handover]  in-flight state from a previous stop()
  */
+/**
+ * #130: register a palette command, skipping (not throwing on) an id that is
+ * already registered. VS Code's registerCommand throws on a duplicate id; a
+ * throw here used to abort start() and leave the window with no doorbell.
+ * The id's existing owner (the idle shim, or a doorbell that has not yet been
+ * disposed) keeps it; the skip is logged.
+ */
+function registerCommandOnce(A, id, fn) {
+  try {
+    return vscode.commands.registerCommand(id, fn);
+  } catch (e) {
+    if (!/already exists/.test(String(e && e.message ? e.message : e))) throw e;
+    try { A.ctx.out.appendLine(`command ${id} is already registered; keeping the existing one`); } catch { /* no output channel */ }
+    return { dispose() {} };
+  }
+}
+
 async function start(ctx) {
   if (active) await stop();
   const A = {
@@ -312,7 +329,7 @@ async function start(ctx) {
       },
       log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     });
-    A.subs.push(vscode.commands.registerCommand("agentBridge.openBoard", () => boardCtl.openNow()));
+    A.subs.push(registerCommandOnce(A, "agentBridge.openBoard", () => boardCtl.openNow()));
     // v0.7.0 defect 3: the watchdog re-checks every 15 s and restarts a dead
     // server with a 5/15/30/60 s back-off; a board another window already
     // serves (the port answers) is left alone. Its timers are stopped by
@@ -1390,7 +1407,7 @@ async function start(ctx) {
   startUpdater(A, context, { ws, doorbells, mb });
 
   A.subs.push(
-    vscode.commands.registerCommand("agentBridge.status", () => {
+    registerCommandOnce(A, "agentBridge.status", () => {
       const agents = mb.listAgents(ws).map((a) => `${a.name} (last seen ${a.lastSeen})`).join(", ");
       const busy = doorbells.filter((d) => !d.isIdle()).map((d) => d.seat);
       vscode.window.showInformationMessage(`Agent bridge: ${busy.length ? `working: ${busy.join(", ")}` : "all doorbells idle — ready"} · agents: ${agents}`);
@@ -1622,8 +1639,8 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   }
 
   A.subs.push(
-    vscode.commands.registerCommand("agentBridge.checkForUpdates", () => checkForUpdates(true)),
-    vscode.commands.registerCommand("agentBridge.rollback", async () => {
+    registerCommandOnce(A, "agentBridge.checkForUpdates", () => checkForUpdates(true)),
+    registerCommandOnce(A, "agentBridge.rollback", async () => {
       const r = await updater.rollback();
       out.appendLine(`[${new Date().toISOString()}] rollback: ${JSON.stringify(r)}`);
       if (r.status !== "rolled-back") vscode.window.showInformationMessage(`Agent Bridge rollback: ${r.status}`);
