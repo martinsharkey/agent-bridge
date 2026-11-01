@@ -43,6 +43,7 @@ const ALLOW: Array<[string, string]> = [
   ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
   ["server/src/doctor.ts", '} else if (format === "claude") {'], // #50: mcpConfig.format schema value, not a seat
   ["server/src/doctor.ts", "checkAlwaysAllowDefault"],
+  ["server/src/doctor.ts", 'const cliVar = host.api === "claude-code-hooks" ? "${CLAUDE_PROJECT_DIR}" : ".";'], // #119: registry api schema value + the documented Claude Code variable (mcp.md:119), not a seat (the hooks-runtime check)
   // server/src/doctor.ts documented IPC env vars (#32), not seats
   ["server/src/doctor.ts", 'for (const name of ["ZOO_CODE_IPC_SOCKET_PATH", "ROO_CODE_IPC_SOCKET_PATH"]) {'],
   ["server/src/doctor.ts", 'return ok("ipc-vars", "no session-wide ZOO_CODE/ROO_CODE IPC socket variables");'],
