@@ -219,15 +219,26 @@ describe("agent-bridge extension (fake Zoo)", () => {
   };
 
   it("#62: the owner's command lists are applied with the next task, once, without touching the provider profile", async () => {
-    const lists = { allow: ["npm test", "git status"], deny: ["git push", "rm"] };
+    // v070: what reaches the host is the EFFECTIVE list — the approved shared
+    // list merged with the workspace's own additions — and only in a
+    // workspace whose bridge provides decide (rulebook §1).
+    const lists = { allow: ["git status"], deny: [] };
+    // The real shared approved list, loaded the way the doorbell loads it.
+    const shared = JSON.parse(fs.readFileSync(path.join(root, "rules", "worker-commands.json"), "utf8"));
     const { ws, zoo, ext, mb } = await startPrepared((s) => {
       fs.mkdirSync(path.join(s.ws, ".agent-bridge"), { recursive: true });
+      // rulebook §1: the lists apply only where the bridge provides decide
+      const cfgPath = path.join(s.ws, ".roo", "mcp.json");
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      cfg.mcpServers["agent-bridge"].alwaysAllow = [...cfg.mcpServers["agent-bridge"].alwaysAllow, "decide"];
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg));
       writePolicy(s.ws, { workers: { commands: lists } });
     });
+    const expectedEff = { allowedCommands: [...shared.allow], deniedCommands: [...shared.deny] };
     try {
       mb.sendMessage(ws, "claude", "zoo", "first");
       await until(() => zoo.tasks.length === 1);
-      assert.deepStrictEqual(zoo.configs[0], { allowedCommands: lists.allow, deniedCommands: lists.deny });
+      assert.deepStrictEqual(zoo.configs[0], expectedEff);
       assert.strictEqual(zoo.setConfigurationCalls, 0, "setConfiguration (which re-saves the provider profile) is never used");
       await until(() => mb.transcript(ws, 200).some((m: any) => m.subject === "command-policy"));
       await finishTask(zoo, 1);
@@ -235,10 +246,14 @@ describe("agent-bridge extension (fake Zoo)", () => {
       await until(() => zoo.tasks.length === 2);
       assert.deepStrictEqual(zoo.configs[1], {}, "unchanged lists are not re-applied");
       await finishTask(zoo, 2);
-      writePolicy(ws, { workers: { commands: { allow: ["npm test"], deny: ["git push"] } } });
+      writePolicy(ws, { workers: { commands: { allow: ["node scripts/y.js"], deny: ["terraform apply"] } } });
       mb.sendMessage(ws, "claude", "zoo", "third");
       await until(() => zoo.tasks.length === 3);
-      assert.deepStrictEqual(zoo.configs[2], { allowedCommands: ["npm test"], deniedCommands: ["git push"] }, "changed lists are re-applied");
+      assert.deepStrictEqual(
+        zoo.configs[2],
+        { allowedCommands: [...shared.allow, "node scripts/y.js"], deniedCommands: [...shared.deny, "terraform apply"] },
+        "changed lists are re-applied as the merged effective list"
+      );
     } finally { ext.deactivate(); }
   });
 

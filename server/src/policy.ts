@@ -5,6 +5,8 @@
  * every agent signs with. One file, `<workspace>/.agent-bridge/policy.json`,
  * read by the server, the extension and the CLI — this module is the single
  * loader, copied into the extension as policy.mjs by `npm run setup`.
+ * The approved worker-command list (see loadApprovedCommands) ships with the
+ * extension as worker-commands.json.
  *
  * JSON, not YAML: the extension ships without node_modules, so the format is
  * parsed by JSON.parse and validated by hand-written checks with clear errors
@@ -28,6 +30,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 
@@ -42,6 +45,13 @@ export interface Policy {
   workers?: {
     git?: "none" | "commit-only" | "full";
     shell?: "plain-only" | "any";
+    /**
+     * #78: keep workers inside the workspace. "workspace-only" (the only mode
+     * today) refuses a worker brief that names an absolute path outside the
+     * workspace — the sender is told to raise the outside read with the lead
+     * instead of sending the worker there. Absent means unchecked.
+     */
+    files?: "workspace-only";
     /**
      * #62: the owner's approved command lists for roo-family hosts' auto-approval
      * (allowedCommands / deniedCommands). Applied by the doorbell; deny wins.
@@ -70,6 +80,13 @@ export interface Policy {
    * (2026-10-30, "I do not want to constrain Claude from working on my behalf").
    */
   approvals?: { ownerOnly?: string[] };
+  /**
+   * #102: hold this workspace's runtime at a pinned release version. Absent:
+   * the workspace installs and updates to the newest release tag on the
+   * origin. A pin is the ONLY way a workspace stays behind the newest
+   * release — never a copy of the retired shared home install.
+   */
+  runtime?: { pin?: string };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
   /**
@@ -96,7 +113,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -140,7 +157,7 @@ export function validatePolicy(raw: unknown): Policy {
     if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
     const w = p.workers as Record<string, unknown>;
     for (const key of Object.keys(w)) {
-      if (key !== "git" && key !== "shell" && key !== "commands") throw new Error(`workers.${key} is not a known policy key (expected git, shell or commands)`);
+      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands or files)`);
     }
     const workers: NonNullable<Policy["workers"]> = {};
     if (w.git !== undefined) {
@@ -150,6 +167,10 @@ export function validatePolicy(raw: unknown): Policy {
     if (w.shell !== undefined) {
       if (typeof w.shell !== "string" || !(SHELL_MODES as readonly string[]).includes(w.shell)) throw new Error(`workers.shell must be one of ${SHELL_MODES.join(" | ")}`);
       workers.shell = w.shell as Policy["workers"] extends { shell?: infer S } ? S : never;
+    }
+    if (w.files !== undefined) {
+      if (typeof w.files !== "string" || w.files !== "workspace-only") throw new Error('workers.files must be "workspace-only"');
+      workers.files = "workspace-only";
     }
     if (w.commands !== undefined) {
       const c = w.commands as Record<string, unknown>;
@@ -222,6 +243,16 @@ export function validatePolicy(raw: unknown): Policy {
       throw new Error("initHosts must be an array of host id strings (written by agent-bridge init)");
     }
     out.initHosts = p.initHosts as string[];
+  }
+  if (p.runtime !== undefined) {
+    if (typeof p.runtime !== "object" || p.runtime === null || Array.isArray(p.runtime)) throw new Error("runtime must be an object");
+    const r = p.runtime as Record<string, unknown>;
+    const out2: { pin?: string } = {};
+    if (r.pin !== undefined) {
+      if (typeof r.pin !== "string" || !/^\d+\.\d+\.\d+$/.test(r.pin)) throw new Error(`runtime.pin must be a release version like "0.7.2", got "${String(r.pin)}"`);
+      out2.pin = r.pin;
+    }
+    out.runtime = out2;
   }
   return out;
 }
@@ -306,6 +337,12 @@ export function workerInstructions(policy: Policy | undefined, seat: string): st
         `Commit identity: git -c user.name=${handle} -c user.email=${handleSlug(handle)}@users.noreply.github.com commit ...`
     );
   }
+  if (workers.files === "workspace-only") {
+    parts.push(
+      "Stay inside the workspace: read or run nothing outside it. If a task needs something outside the workspace, " +
+        `raise it as a bridge question to the lead${policy.lead ? ` (${policy.lead})` : ""}, not as an approval prompt to the owner.`,
+    );
+  }
   return parts.join(" ");
 }
 
@@ -344,6 +381,42 @@ export function refusedNeed(policy: Policy | undefined, seat: string, needs: str
 
 
 /**
+ * #78: workers.files = "workspace-only". Returns the first absolute path the
+ * brief names that lies outside the workspace, or null when the brief stays
+ * inside. Applied at send/ask to worker seats (not the lead), the same point
+ * refusedNeed gates capabilities.
+ *
+ * What is detected: absolute paths (POSIX /... and Windows drive-letter
+ * X:\... or X:/...) and a home-dir "~" prefix. Relative paths are left
+ * alone — a brief may legitimately name "src/foo.ts"; only a path that
+ * already escapes the workspace by itself is refused. Windows separators
+ * are accepted in the same token (/ and \).
+ */
+export function outsideWorkspacePath(ws: string, body: string): string | null {
+  const wsNorm = path.resolve(ws);
+  // The path must START a token: a "/" that follows a word character is a
+  // relative path's separator ("corpora/inbox/a.md"), not an absolute path.
+  const re = /(?<![\w.$~-])(?:~\/[^\s`"'(),;:]*|(?:[A-Za-z]:[\/\\][^\s`"'(),;:]*)|(?:[\/\\][^\s`"'(),;:]*))/g;
+  for (const m of body.matchAll(re)) {
+    const raw = m[0];
+    let abs: string;
+    if (raw.startsWith("~/")) abs = path.join(os.homedir(), raw.slice(2));
+    else abs = raw;
+    if (/^[A-Za-z]:[\/\\]/.test(abs)) {
+      // Drive-letter path: compare case-insensitively on the drive and
+      // separator-insensitively (path.resolve normalises separators on POSIX
+      // only, so do it by hand here).
+      const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+      if (!norm(path.resolve(abs)).startsWith(norm(wsNorm) + "/") && norm(path.resolve(abs)) !== norm(wsNorm)) return raw;
+    } else {
+      const resolved = path.resolve(abs);
+      if (resolved !== wsNorm && !resolved.startsWith(wsNorm + path.sep)) return raw;
+    }
+  }
+  return null;
+}
+
+/**
  * #62: a stable hash of the owner's approved command lists, so the doorbell
  * re-applies them only when they change. Undefined when the policy has none.
  */
@@ -351,4 +424,95 @@ export function commandsHash(policy: Policy | undefined): string | undefined {
   const c = policy?.workers?.commands;
   if (!c) return undefined;
   return createHash("sha256").update(JSON.stringify({ allow: c.allow, deny: c.deny })).digest("hex");
+}
+
+// --- #62 (v070 brief): the owner-approved worker-command list ---------------
+
+/** The rulebook revision this build implements: rules/worker-commands.md, approved by the owner 2026-10-31. */
+export const RULEBOOK_SHA256 = "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada";
+
+/** The bare-command §2 entries that forbid only the command with no arguments (rulebook §8). */
+const BARE_DENY = new Set(["git", "python", "powershell", "node"]);
+
+export interface ApprovedCommands {
+  allow: string[];
+  deny: string[];
+}
+
+/** The approved rulebook text (rules/worker-commands.md beside this module, or the copy shipped with the extension). */
+export function rulebookText(installRoot: string): string | undefined {
+  try {
+    return fs.readFileSync(path.join(installRoot, "rules", "worker-commands.md"), "utf8");
+  } catch {
+    return undefined; // the shipped extension carries only the JSON
+  }
+}
+
+/**
+ * The owner's approved shared lists (#62), from `rules/worker-commands.json`
+ * beside this module in the bridge install. Throws when the file is missing or
+ * its recorded rulebook sha is not the approved one — the bridge never widens
+ * silently, so an unreadable list is never a guess.
+ */
+export function loadApprovedCommands(installRoot: string): ApprovedCommands {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(fs.readFileSync(path.join(installRoot, "rules", "worker-commands.json"), "utf8"));
+  } catch (e) {
+    throw new Error(`approved worker commands unreadable in ${installRoot}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (parsed.rulebookSha256 !== RULEBOOK_SHA256) {
+    throw new Error("approved worker commands were built against a different rulebook revision; refusing to apply them");
+  }
+  const list = (v: unknown): string[] => {
+    if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !x.trim())) throw new Error("approved worker commands must hold non-empty string lists");
+    return v as string[];
+  };
+  return { allow: list(parsed.allow), deny: list(parsed.deny) };
+}
+
+/**
+ * The effective list for a workspace (rulebook §8): the shared approved list
+ * plus the workspace's own `workers.commands {allow, deny}` additions. Deny
+ * entries are added together; allow entries are appended. The result never
+ * contains a command that is in neither list (the bridge never widens
+ * silently).
+ */
+export function effectiveCommands(shared: ApprovedCommands, workspace: { allow?: string[]; deny?: string[] } | undefined): ApprovedCommands {
+  const wsDeny = (workspace?.deny ?? []).filter((d) => !shared.deny.includes(d));
+  const wsAllow = (workspace?.allow ?? []).filter((a) => !shared.allow.includes(a));
+  return {
+    allow: [...shared.allow, ...wsAllow],
+    deny: [...shared.deny, ...wsDeny],
+  };
+}
+
+/**
+ * Rulebook §8: a workspace allow entry no §2 deny entry may sit under.
+ * Compared word by word (doctor's own view) AND by characters (Zoo's real
+ * matcher, a case-insensitive startsWith — matcher record
+ * corpora/vendor/zoo-code/observed/command-matcher-3.93.md), except the bare
+ * `git`, `python`, `powershell` and `node` entries, which forbid only the
+ * command with no arguments. Returns the refusing deny entry, or null.
+ */
+export function refusedAllowEntry(shared: ApprovedCommands, allowEntry: string): string | null {
+  const entry = allowEntry.trim().toLowerCase();
+  if (!entry) return null;
+  const words = entry.split(/\s+/);
+  for (const deny of shared.deny) {
+    const d = deny.trim().toLowerCase();
+    if (!d) continue;
+    if (BARE_DENY.has(d)) {
+      // Bare: only the exact command with no arguments is refused.
+      if (entry === d) return deny;
+      continue;
+    }
+    // Word-by-word: "git push origin x" begins with the deny "git push".
+    const dw = d.split(/\s+/);
+    if (dw.length <= words.length && dw.every((w, i) => w === words[i])) return deny;
+    // Character prefix: Zoo matches startsWith, so allow "rmx" would sit
+    // under the deny "rm" in the worker's real matcher.
+    if (entry.startsWith(d)) return deny;
+  }
+  return null;
 }

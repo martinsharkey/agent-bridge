@@ -39,6 +39,9 @@ function cleanEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (k === "ELECTRON_RUN_AS_NODE" || k.startsWith("VSCODE_")) continue;
+    // An npx-launched parent exports npm_config_package; every npx inside the
+    // staged build would then install that package instead of its own (#92).
+    if (k === "npm_config_package") continue;
     out[k] = v;
   }
   return out;
@@ -101,13 +104,17 @@ function run(cmd, args, opts = {}) {
     cmd = `${cmd}.cmd`;
     opts = { shell: true, ...opts };
   }
+  // #100: lowPriority, setPriority and log are this helper's own options, not execFile's.
+  const { lowPriority, setPriority, log, ...execOpts } = opts;
   return new Promise((resolve, reject) => {
     // v0.7.0 Part 2 (#54): remember the child so killTree can take down the
     // staged test run's tree before a staging cleanup.
-    this._lastRunChild = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: opts.timeout ?? 15 * 60 * 1000, ...opts }, (err, stdout, stderr) => {
+    const child = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: execOpts.timeout ?? 15 * 60 * 1000, ...execOpts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));
       else resolve(stdout.toString());
     });
+    if (this) this._lastRunChild = child;
+    if (lowPriority) lowerPriority(child, { setPriority, log });
   });
 }
 
@@ -133,6 +140,42 @@ function run(cmd, args, opts = {}) {
  * injectable so the tests can simulate win32 without a Windows host.
  * Best-effort: never throws.
  */
+/**
+ * #100: the staged smoke suite's files — the release's targeted check
+ * (version, mailbox, front start): the three things a broken release breaks
+ * first. Selected through the test runner's own AB_TEST_FILES env var, so no
+ * second runner exists. The lead's pre-tag gate runs the FULL suite.
+ */
+const SMOKE_TEST_FILES = ["test/agent-bridge.test.ts", "test/workspace.test.ts", "test/front.test.ts"];
+
+/**
+ * #100: lower a staged-run child's priority with Node's own API. Node docs,
+ * "OS: os.setPriority([pid, ]priority)" and "os.constants.priority",
+ * https://nodejs.org/docs/latest-v20.x/api/os.html (read 2026-10-31):
+ * PRIORITY_BELOW_NORMAL "corresponds to BELOW_NORMAL_PRIORITY_CLASS on
+ * Windows, and a nice value of 10 on all other platforms", and the docs advise
+ * passing the constants. This replaces the earlier `nice` / cmd `start
+ * /belownormal /wait` wrappers: under execFile the Windows one never returned
+ * (Node escapes the quotes in cmd's /c line) and, once quoted verbatim, it
+ * reported a failing step's exit code as 0. The docs name no errors the call
+ * throws, so a refusal is logged once and the run carries on: priority never
+ * fails a run. A grandchild started before the call keeps normal priority.
+ */
+let priorityWarned = false;
+function lowerPriority(child, { setPriority = os.setPriority, log = () => {} } = {}) {
+  if (!child || typeof child.pid !== "number") return false;
+  try {
+    setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    return true;
+  } catch (e) {
+    if (!priorityWarned) {
+      priorityWarned = true;
+      log(`could not lower the staged run's priority (${e instanceof Error ? e.message : String(e)}); it runs at normal priority`);
+    }
+    return false;
+  }
+}
+
 function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
   if (!child || typeof child.pid !== "number") return false;
   try {
@@ -354,6 +397,8 @@ class Updater {
    * @param {number} [o.pollMs]       idle-wait poll interval (default 1 s)
    * @param {number} [o.deferLimit]   idle-wait iteration cap before deferring (default 3600)
    * @param {string} [o.attachNote]   why this window attached to no workspace (#57); recorded in the state file
+   * @param {number} [o.reloadBlockedAfterMs]  #88: how long an approval-blocked seat may block the reload before it is treated as reloadable (default 10 min)
+   * @param {() => string[]} [o.approvalBlockedSeats]  #88: seats whose ONLY open task is blocked on an approval prompt (with how long it has been unchanged, when known)
    */
   constructor(o) {
     Object.assign(this, o);
@@ -382,14 +427,47 @@ class Updater {
    this.stateFile = o.stateFile ?? (wsRuntime ? runtimeStateFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`));
    this.ws = wsRuntime; // the workspace this runtime belongs to (tests and repair read it)
     this.busy = false;
-    // Build/verify steps run in the staged clone; injectable for tests.
-    this.build = o.build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]];
+    // #100 (owner load concern, 2026-10-31): the staged run a swapper performs
+    // on the owner's machine is the release's TARGETED smoke check, not the
+    // full 467-test suite (which the lead runs before the tag — docs/process/
+    // adlc.md tiers): setup (build + install) plus a small smoke suite
+    // (version, mailbox, front start) selected through AB_TEST_FILES. It runs
+    // at low priority and under a time cap, so it never competes with the
+    // workers for CPU. The full suite remains the lead's pre-tag gate.
+    this.build = o.build ?? [
+      ["npm", ["run", "setup"]],
+      ["npm", ["test", "--", "--log", "tmp/staged-smoke.log"]],
+    ];
+    // #100: the smoke suite's file selection (AB_TEST_FILES, ":"-separated,
+    // the runner's own mechanism) — version, mailbox and the front, the three
+    // things a broken release breaks first.
+    this.smokeFiles = o.smokeFiles ?? SMOKE_TEST_FILES;
+    // #100: staged-run caps. Low priority: each staged step's process gets
+    // os.setPriority(PRIORITY_BELOW_NORMAL) (lowerPriority; setPriority is
+    // injectable for tests). Time cap:
+    // the whole staged build/test run may not exceed this (default 10 min);
+    // exceeding it aborts the run cleanly through the run() timeout.
+    this.stagedRunTimeoutMs = o.stagedRunTimeoutMs ?? 10 * 60 * 1000;
+    this.stagedPriority = o.stagedPriority ?? true;
+    this.setPriority = o.setPriority ?? os.setPriority;
     this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.pollMs = o.pollMs ?? 1000;
     this.deferLimit = o.deferLimit ?? 3600;
+    // v0.7.1 #88: the deadlock breaker. A worker blocked on an approval only
+    // the NEW release's decide could answer never goes idle, so the reload
+    // would wait forever. After this long with an unchanged approval-blocked
+    // seat, waitIdle treats it as reloadable (the journal and auto-resume
+    // bring the task back) and tells the lead before reloading. From
+    // configuration: the reloadBlockedAfterMs option, or the
+    // AGENT_BRIDGE_RELOAD_BLOCKED_AFTER_MS env var; default 10 minutes.
+    this.reloadBlockedAfterMs = o.reloadBlockedAfterMs ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_RELOAD_BLOCKED_AFTER_MS ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 10 * 60 * 1000;
+    })();
+    this.approvalBlockedSeats = o.approvalBlockedSeats ?? (() => []);
     this.reload = o.reload ?? o.promptReload;
     this.confirmReload = !!o.confirmReload;
     // v0.7.0 Task 14 (#31): the doorbell hot-swap and the shim fingerprint.
@@ -412,6 +490,7 @@ class Updater {
     this.alerted = new Set(); // `${kind}:${status}:${version}` already broadcast
     this.timer = null;
     this.stopped = false;
+    this._reloadTold = false; // #88: the lead-notice flag for the current waitIdle
   }
 
   // --- scheduling (#30 recovery): backoff after failure, normal interval otherwise ---
@@ -658,13 +737,68 @@ class Updater {
    * the host's history is NOT busy, even though its stack is non-empty. While
    * waiting, the state file records `waiting-idle` with the busy seats' names
    * (shown by doctor and the status command).
+   *
+   * v0.7.1 #88 (b): a host whose only open task is blocked on an approval
+   * prompt, unchanged for longer than reloadBlockedAfterMs, no longer blocks
+   * the reload forever. Once every busy seat is either gone or
+   * approval-blocked past the grace period, the lead is told (a broadcast,
+   * once per wait) and waitIdle resolves true so the reload proceeds — the
+   * journal and auto-resume bring the worker's task back, and the new
+   * release's decide can answer its prompt.
    */
   waitIdle(limit = this.deferLimit) {
+    // #88: `limit` is a wait budget in SECONDS (the documented "up to 3600 × 1 s"),
+    // not an iteration count, so a shorter pollMs never shortens the wait. The
+    // budget covers the grace wait too: an approval-blocked seat that never
+    // passes its grace period eventually gives up the lock (the caller alerts
+    // the owner) rather than waiting forever.
+    const deadline = Date.now() + limit * 1000;
+    const blockedFor = () => {
+      const m = new Map();
+      for (const s of this.approvalBlockedSeats()) {
+        // The seat may report its blocked-for duration in ms; a bare name
+        // means "blocked since the first poll of this wait".
+        m.set(typeof s === "string" ? s : s.seat, typeof s === "string" ? null : s.blockedForMs);
+      }
+      return m;
+    };
+    const firstSeen = new Map();
+    this._reloadTold = false; // one lead notice per wait, not per process
     return new Promise((resolve) => {
       const step = () => {
+        if (Date.now() >= deadline) return resolve(false);
         const busy = [...this.busySeats(), ...this.hookSeatsBusy()];
         if (busy.length === 0) return resolve(true);
-        if (limit-- <= 0) return resolve(false);
+        const blocked = blockedFor();
+        const reloadable = busy.filter((seat) => blocked.has(seat));
+        if (reloadable.length > 0 && reloadable.length === busy.length) {
+          const now = Date.now();
+          const everySeatPastGrace = reloadable.every((seat) => {
+            const reported = blocked.get(seat);
+            if (typeof reported === "number") return reported >= this.reloadBlockedAfterMs;
+            if (!firstSeen.has(seat)) firstSeen.set(seat, now);
+            return now - firstSeen.get(seat) >= this.reloadBlockedAfterMs;
+          });
+          if (everySeatPastGrace) {
+            // Tell the lead before the reload (once per wait).
+            if (!this._reloadTold) {
+              this._reloadTold = true;
+              const text = `UPDATE RELOAD: every busy seat (${busy.join(", ")}) has been blocked on an approval prompt for over ${Math.round(this.reloadBlockedAfterMs / 1000)}s; reloading this window now so the new release can answer it. The worker's task is resumed from its journal.`;
+              try { this.broadcast?.(text, "update"); } catch (e) { this.log(`reload notice failed: ${e.message}`); }
+              this.log(text);
+            }
+            return resolve(true);
+          }
+          // Still inside the grace period: keep waiting WITHOUT spending the
+          // defer budget. The reload-blocked grace (reloadBlockedAfterMs, a
+          // default 10 min) is shorter than the defer limit (3600 s) in any
+          // sane deployment, but a test or a tight configuration may set
+          // reloadBlockedAfterMs past the limit; the grace wait is its own
+          // budget, so it is not cut short by the defer count (#88).
+          this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for approval-blocked seat(s) inside the ${Math.round(this.reloadBlockedAfterMs / 1000)}s reload grace: ${busy.join(", ")}` });
+          this.sleep(this.pollMs).then(step);
+          return;
+        }
         this.writeState({ result: "INFO", status: "waiting-idle", version: this._waitingVersion ?? "unknown", reason: `waiting for busy seat(s): ${busy.join(", ")}` });
         this.sleep(this.pollMs).then(step);
       };
@@ -815,10 +949,18 @@ class Updater {
     // system node. A failing run's output is saved next to the state file and
     // the failing test is named in the broadcast and the state record.
     try {
+      // #100: the staged smoke run — the release's targeted check. AB_TEST_FILES
+      // selects the smoke suite's files (the runner's own env var), the run
+      // gets the time cap, and its process gets below-normal priority
+      // (lowerPriority: os.setPriority) so it never freezes the owner's machine
+      // alongside the workers. runOverride sees the command as it is run (the
+      // tests observe the system node).
+      const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: (this.smokeFiles ?? []).join(path.delimiter) };
       for (const [cmd, args] of this.build) {
         const realCmd = cmd === "node" ? systemNode() : cmd;
-        if (this.runOverride) await this.runOverride(realCmd, args, { cwd: this.staging, env: cleanEnv() });
-        else await run.call(this, realCmd, args, { cwd: this.staging, env: cleanEnv() });
+        const opts = { cwd: this.staging, env: smokeEnv, timeout: this.stagedRunTimeoutMs };
+        if (this.runOverride) await this.runOverride(realCmd, args, opts);
+        else await run.call(this, realCmd, args, { ...opts, lowPriority: this.stagedPriority, setPriority: this.setPriority, log: (m) => this.log(m) });
       }
     } catch (e) {
       killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
@@ -1068,6 +1210,7 @@ module.exports = {
   systemNode,
   failingTestName,
   killTree,
+  lowerPriority,
   asideFolders,
   stagedComplete,
   RETRY_STATUS,
@@ -1099,9 +1242,14 @@ module.exports = {
       fs.rmSync(staging, { recursive: true, force: true });
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
+    // #100: the same lighter staged run as the updater's own check — the
+    // release's TARGETED smoke suite (setup + a few files through
+    // AB_TEST_FILES), never the full 467-test suite inside a workspace
+    // install. The lead runs the full suite before the tag.
+    const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: SMOKE_TEST_FILES.join(path.delimiter) };
     for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
       const realCmd = cmd === "node" ? systemNode() : cmd;
-      await runFn(realCmd, args, { cwd: staging, env: cleanEnv() });
+      await runFn(realCmd, args, { cwd: staging, env: smokeEnv, lowPriority: true });
     }
     fs.mkdirSync(path.dirname(home), { recursive: true });
     fs.renameSync(staging, home);

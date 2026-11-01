@@ -101,19 +101,23 @@ describe("v0.7.0 (brief v070-runtime-from-release): a fresh workspace's runtime 
     assert.ok(!zooArg.includes(home), `no home path in the config: ${zooArg}`);
   }, 120000);
 
-  it("a workspace already using the HOME install still migrates as M1 does (no release install)", () => {
+  it("a workspace already using the HOME install installs the newest release tag, never the HOME copy (#102)", () => {
     const home = legacyHome("0.6.7");
+    const origin = releaseOrigin("0.6.8");
     const ws = legacyWorkspace(home);
-    const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
+    const env = { ...process.env, HOME: home, USERPROFILE: home, AGENT_BRIDGE_ORIGIN: origin } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
-    delete env.AGENT_BRIDGE_ORIGIN;
-    // The self-heal repair (session-start runs doctor --fix): the M1 copy.
+    // The self-heal repair (session-start runs doctor --fix). #102 replaced the
+    // M1 home-copy: an existing workspace with no runtime installs the newest
+    // release tag, so it is never coupled to the retired shared home install.
     const r = runCli(["--workspace", ws, "session-start"], env);
     assert.strictEqual(r.code, 0, r.out);
-    const runtime = path.join(ws, ".agent-bridge", "runtime", "0.6.7");
+    const runtime = path.join(ws, ".agent-bridge", "runtime", "0.6.8");
     assert.ok(fs.existsSync(path.join(runtime, "package.json")), "runtime installed");
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(runtime, "package.json"), "utf8")).version, "0.6.7", "the workspace keeps the release it ran (M1), not a newer tag");
-  });
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(runtime, "package.json"), "utf8")).version, "0.6.8", "the newest release tag, not the HOME copy's 0.6.7");
+    assert.strictEqual(fs.readFileSync(path.join(runtime, "cli", "agent-bridge.mjs"), "utf8"), "// cli 0.6.8", "the runtime's content comes from the release");
+    assert.ok(!fs.existsSync(path.join(ws, ".agent-bridge", "runtime", "0.6.7")), "the HOME copy's version was never copied");
+  }, 120000);
 
   it("with no reachable release tag, init exits non-zero with a message naming the missing release", () => {
     const home = legacyHome("0.6.7");

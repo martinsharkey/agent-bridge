@@ -25,10 +25,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-import { isPidAlive, listAgents } from "./mailbox.js";
+// #84 part 2: doorbell liveness is the doorbell's own heartbeat record, never
+// the MCP seat record (an MCP-only seat is a dead doorbell that looks live).
+import { isPidAlive, listAgents, doorbellState } from "./mailbox.js";
 // SDK-free (front-state, not front: doctor must load in a tree without
 // server/node_modules — a temp repo, a stripped install).
 import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
@@ -43,7 +46,7 @@ function serverVersion(): string {
     return "0.0.0";
   }
 }
-import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, type Policy } from "./policy.js";
+import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, loadApprovedCommands, effectiveCommands, refusedAllowEntry, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
@@ -500,7 +503,7 @@ export function checkPolicy(ws: string): CheckResult {
   const bits: string[] = [];
   if (p.workspace) bits.push(`workspace ${p.workspace}`);
   if (p.lead) bits.push(`lead ${p.lead}`);
-  if (p.workers) bits.push(`git ${p.workers.git ?? "unset"}, shell ${p.workers.shell ?? "unset"}`);
+  if (p.workers) bits.push(`git ${p.workers.git ?? "unset"}, shell ${p.workers.shell ?? "unset"}, files ${p.workers.files ?? "unchecked"}`);
   if (p.handles) bits.push(`handles ${Object.keys(p.handles).length}`);
   const preamble = workerInstructions(p, defaultWorkerSeat(ws, p));
   return ok("policy", `${bits.join("; ")}; doorbell preamble it would produce: "${preamble}"`);
@@ -514,14 +517,31 @@ export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   const pr = loadPolicy(ws);
   const hash = pr.error ? undefined : commandsHash(pr.policy);
   if (!hash) return ok("command-policy", "no approved command lists in policy.json");
+  const root = repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  // v070: the workspace's own allow entries may not sit under a §2 deny entry
+  // (word by word, or as a character prefix in Zoo's real matcher). doctor
+  // FAILs a policy with a refused entry (rulebook §8).
+  let shared;
+  try { shared = loadApprovedCommands(root); } catch { return warn("command-policy", "approved list unreadable", "run agent-bridge doctor from the bridge install"); }
+  const wsAllow = pr.policy?.workers?.commands?.allow ?? [];
+  const refused = wsAllow.map((a) => ({ a, d: refusedAllowEntry(shared, a) })).filter((x) => x.d);
+  if (refused.length) {
+    return fail(
+      "command-policy",
+      `refused workspace allow entr${refused.length === 1 ? "y" : "ies"}: ${refused.map((x) => `"${x.a}" sits under the deny "${x.d}"`).join("; ")}`,
+      `a workspace may forbid more than the shared rules, never less (rulebook §8): remove or narrow the entr${refused.length === 1 ? "y" : "ies"} in ${policyFile(ws)}`
+    );
+  }
+  const eff = effectiveCommands(shared, pr.policy?.workers?.commands);
+  const effHash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
   let reg: Registry;
   try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
   const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
   const pending = seats.filter((seat) => {
-    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== hash; } catch { return true; }
+    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== effHash; } catch { return true; }
   });
-  if (pending.length === 0) return ok("command-policy", `policy ${hash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
-  return warn("command-policy", `policy ${hash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
+  if (pending.length === 0) return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
+  return warn("command-policy", `effective list ${effHash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
 }
 
 /** The seat the doorbell preamble is built for: the policy lead if set, else the default worker seat from the registry. */
@@ -573,10 +593,14 @@ export function checkGitIdentity(ws: string, gitName: string | undefined): Check
 // --- #32: doorbell liveness and session-wide IPC variables -----------------
 
 /**
- * WARN when a workspace has .agent-bridge/ but no live doorbell seat for an
- * installed roo-family host (#32): nothing can wake that agent, so requests
- * to its seat queue forever. `rooSeats` maps roo-family host ids to the seats
- * the registry gives them.
+ * WARN when a workspace has .agent-bridge/ but no live doorbell for an
+ * installed roo-family host (#32, #84 part 2): nothing can wake that agent,
+ * so requests to its seat queue forever. #84: the MCP seat record does NOT
+ * count as a live doorbell — the incident's worker seat was kept alive by its
+ * MCP server while the doorbell sat idle all day. Only the heartbeat record
+ * the doorbell itself writes (.agent-bridge/doorbell/<seat>.json: extension
+ * pid, window, timestamp) proves a live doorbell; an MCP-only seat gives a
+ * WARN saying "doorbell idle".
  */
 export function checkDoorbellLive(ws: string, root?: string): CheckResult {
   if (!fs.existsSync(path.join(ws, ".agent-bridge"))) return ok("doorbell", "no mailbox in this workspace; nothing to wake");
@@ -588,11 +612,18 @@ export function checkDoorbellLive(ws: string, root?: string): CheckResult {
   const roo = reg.hosts.filter((h) => h.api === "roo-family" && recorded.includes(h.id));
   if (roo.length === 0) return ok("doorbell", "no recorded roo-family host in this workspace; no doorbell needed");
   const agents = listAgents(ws);
-  const missing = roo.filter((h) => !agents.some((a) => a.name === h.defaultSeat && a.alive));
+  const missing = roo.filter((h) => {
+    const state = doorbellState(ws, h.defaultSeat, { seatAlive: agents.some((a) => a.name === h.defaultSeat && a.alive) });
+    return state !== "live";
+  });
   if (missing.length > 0) {
+    const idleSeats = missing.filter((h) => doorbellState(ws, h.defaultSeat) !== undefined || agents.some((a) => a.name === h.defaultSeat && a.alive));
+    const why = idleSeats.length > 0
+      ? `doorbell idle for recorded roo-family host(s) — seat record alive but no doorbell heartbeat (an MCP-only seat cannot be woken): ${idleSeats.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`
+      : `no live doorbell for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`;
     return warn(
       "doorbell",
-      `no live doorbell seat for recorded roo-family host(s): ${missing.map((h) => `${h.id} (seat ${h.defaultSeat})`).join(", ")}`,
+      why,
       `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
     );
   }
@@ -793,6 +824,89 @@ export function checkFront(ws: string, frontVersion: string): CheckResult {
   return ok("front", `front ${frontVersion}, runtime ${installed}; ${swapNote}`);
 }
 
+// --- #103: nothing bridge-related outside the workspace ----------------------
+
+/**
+ * #93/#103 (owner, 2026-10-31: "files outside this workspace are a secure
+ * breach"): every LIVE seat whose recorded server script resolves outside the
+ * workspace FAILs. The seat's serverScript is written by its own heartbeat
+ * (index.ts seatMeta, from its process.argv), so it names the file actually
+ * running, not what a config claims.
+ */
+export function checkSeatServers(ws: string): CheckResult {
+  const agents = listAgents(ws);
+  const outside = agents.filter((a) => a.alive && a.serverScript && path.resolve(a.serverScript) !== ws && !path.resolve(a.serverScript).startsWith(ws + path.sep));
+  if (outside.length > 0) {
+    return fail(
+      "seat-servers",
+      `${outside.length} live seat(s) run bridge code from outside the workspace: ${outside.map((a) => `${a.name} (${a.serverScript})`).join(", ")}`,
+      "run agent-bridge doctor --fix to point every config at <workspace>/.agent-bridge/runtime/, then restart the agents; the bridge never runs from a shared home install (#103)",
+    );
+  }
+  return ok("seat-servers", agents.length ? `every live seat's server runs from this workspace (${agents.filter((a) => a.alive).length} live)` : "no seats registered yet");
+}
+
+/**
+ * #99/#103: the updater's state, lock, staging and previous folders must live
+ * under the workspace runtime; anything bridge-related beside a home install
+ * FAILs. `home` is the live clone the updater runs against (DoctorInput.home),
+ * and the legacy scaffolding paths are the ones updater.js itself computes for
+ * a non-workspace home (`.<base>-update-state.json`, `-staging`, `-previous`
+ * beside it) — reused here by name, never a second list.
+ */
+export function checkBridgeStatePaths(ws: string, home: string): CheckResult {
+  // The updater home the DOORBELL would use for this workspace: its own
+  // runtime's folder when one is installed (startUpdater), else the passed
+  // `home` (a fallback the doorbell no longer takes — exactly the breach #103
+  // FAILs). The CLI's own tree (DoctorInput.home when no runtime exists) is
+  // not the workspace's updater; the runtime's absence is the failure.
+  const newest = newestRuntimeRelease(ws);
+  const resolved = path.resolve(newest ?? home);
+  const inside = resolved === ws || resolved.startsWith(ws + path.sep);
+  if (!inside) {
+    // The updater's own home is outside the workspace: every path it writes
+    // (state, lock, staging, previous) lands outside too. Name them from the
+    // updater's own layout rules.
+    const dir = path.dirname(resolved);
+    const base = path.basename(resolved);
+    const strays = [
+      path.join(dir, `.${base}-update-state.json`),
+      path.join(dir, `.${base}-update.lock`),
+      path.join(dir, `${base}-staging`),
+      path.join(dir, `${base}-previous`),
+    ].filter((p) => fs.existsSync(p));
+    return fail(
+      "bridge-state",
+      `the bridge's live install is ${resolved}, outside the workspace${strays.length ? `, with state beside it: ${strays.join(", ")}` : ""}`,
+      "run agent-bridge doctor --fix to install the workspace runtime and repoint every config at it; the updater's state, lock, staging and previous folders then live under <workspace>/.agent-bridge/runtime/ (#99, #103)",
+    );
+  }
+  return ok("bridge-state", newest ? "the bridge's state and update folders live under this workspace's runtime" : "no workspace runtime yet; nothing to update outside it");
+}
+
+/**
+ * #102/#103: ~/.agent-bridge is RETIRED. While it still exists doctor WARNs
+ * (never deletes it — the owner removes it himself, per the ruling); the fix
+ * repoints every config and process off it. `env` defaults to process.env.
+ */
+export function checkLegacyHome(env: NodeJS.ProcessEnv = process.env): CheckResult {
+  const home = homeFor(env, process.platform);
+  const legacy = path.join(home, ".agent-bridge");
+  if (fs.existsSync(legacy)) {
+    return warn(
+      "legacy-home",
+      `a retired shared bridge install still exists at ${legacy}`,
+      `run agent-bridge doctor --fix in every workspace on this machine to point its configs at its own runtime, then remove ${legacy} yourself (the bridge never deletes it)`,
+    );
+  }
+  return ok("legacy-home", `no shared bridge install at ${legacy}`);
+}
+
+// session-memory is withdrawn from the shipped registry until v0.8.0 (owner
+// ruling, 2026-10-31), so there is no python runtime to check here. The
+// venv check was removed with it; v0.8.0 reinstates it with search and an
+// owner-approved embedding model.
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
@@ -800,6 +914,9 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMcpConfigs(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
+    checkSeatServers(ws),
+    checkBridgeStatePaths(ws, input.home ?? input.repo),
+    checkLegacyHome(input.env ?? process.env),
     checkDoorbellLive(ws, input.repo),
     checkIpcVars(input.env ?? process.env),
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),

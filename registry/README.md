@@ -27,7 +27,7 @@ registry/
 {
   "profile": "my-workspace",
   "registry": [
-    { "id": "session-memory" }
+    { "id": "backlog" }
   ]
 }
 ```
@@ -36,9 +36,7 @@ registry/
 
 ## Current entries
 
-| ID | Description | Runtime |
-|---|---|---|
-| `session-memory` | Agent session-memory vector store — notes, summaries, cross-session context | Python 3 |
+None. `session-memory` (agent session-memory vector store) is **withdrawn from the shipped registry until v0.8.0** (owner ruling, 2026-10-31): it returns with search and an owner-approved embedding model, which will also settle its python runtime. A workspace profile listing `session-memory` today resolves no registry server — the CLI's unknown-id path already skips it as the workspace's own business.
 
 ## Adding a new server
 

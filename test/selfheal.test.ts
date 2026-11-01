@@ -56,6 +56,7 @@ function makeWs() {
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(TESTFORK_POLICY));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.5", hosts: ["testfork"], at: new Date().toISOString() }));
   fs.mkdirSync(path.join(ws, ".testfork"), { recursive: true });
+  seedRuntime(ws); // #100: a seeded runtime, so doctor --fix never does a real release install
   return ws;
 }
 
@@ -155,6 +156,7 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
     const ws = tmpWs();
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "bare" }));
+    seedRuntime(ws); // #100: no real release install inside a unit test
     const r = runCli(ws, ["doctor", "--fix"]);
     assert.match(r.out, /no hosts recorded.*run agent-bridge init/);
     assert.ok(!fs.existsSync(path.join(ws, ".mcp.json")), "nothing was written");
@@ -316,9 +318,16 @@ describe("D: the two #32 doctor WARNs", () => {
     assert.strictEqual(r.status, "WARN");
     assert.match(r.detail, /testfork/);
     assert.match(r.fix, /doctor --fix/);
-    // A live seat for the host turns it OK.
+    // #84 part 2: a seat record alone — even a live one — is NOT a live
+    // doorbell. The MCP heartbeat keeps the seat looking live (the incident's
+    // false "live"), so doctor must still WARN with "doorbell idle".
     const mb = await import(pathToFileURL(mailboxPath).href);
     mb.heartbeat(ws, "testfork", { product: "Test Fork" });
+    const idleRun = doctor.checkDoorbellLive(ws);
+    assert.strictEqual(idleRun.status, "WARN", idleRun.detail);
+    assert.match(idleRun.detail, /doorbell idle/, `an MCP-only seat is reported idle, got: ${idleRun.detail}`);
+    // A fresh doorbell heartbeat (the record only the doorbell writes) turns it OK.
+    mb.beatDoorbell(ws, "testfork", "window-heal-1");
     const okRun = doctor.checkDoorbellLive(ws);
     assert.strictEqual(okRun.status, "OK", okRun.detail);
   });

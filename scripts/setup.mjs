@@ -29,6 +29,10 @@ copyFileSync("server/build/journal.js", "extension/journal.mjs");
 copyFileSync("server/build/chain.js", "extension/chain.mjs");
 copyFileSync("server/build/resume.js", "extension/resume.mjs");
 copyFileSync("hosts/registry.json", "extension/registry.json");
+// #62 (v070 brief): the owner-approved worker-command list ships with the
+// extension — the doorbell reads it to apply the effective list per workspace.
+mkdirSync("extension/rules", { recursive: true });
+copyFileSync("rules/worker-commands.json", "extension/rules/worker-commands.json");
 // v0.7.0 (brief v070-board-autostart, defect 5): the tools registry ships
 // with the extension too — the board tool's id and version come from it.
 mkdirSync("extension/registry", { recursive: true });
@@ -48,3 +52,6 @@ for (const f of ["extension/mailbox.mjs", "extension/hosts.mjs", "extension/work
   writeFileSync(f, readFileSync(f, "utf8").replace(/from "\.\/(policy|hosts|workspace|journal|chain|mailbox|resume)\.js"/g, 'from "./$1.mjs"'));
 }
 run("npx", ["--yes", "@vscode/vsce@3", "package", "--no-dependencies", "--skip-license", "-o", "agent-bridge.vsix"], "extension");
+// setup is python-free by construction (owner ruling, 2026-10-31: session-memory
+// is withdrawn from the shipped registry until v0.8.0): no venv, no pip, no
+// python probe — it builds and packages on any machine that has node.

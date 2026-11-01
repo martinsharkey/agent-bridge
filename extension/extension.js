@@ -52,6 +52,14 @@ let releaseDir = null;
 let activeCtx = null;
 /** #55: the doorbell's own test hooks re-exported (notifyOwner et al.). */
 let hooks = {};
+/** #84: the idle watch — file watchers + the workspace-folders subscription
+ * kept alive while the shim is idle, so `init` in another terminal attaches
+ * the doorbell with no window reload. Disposed as soon as the doorbell
+ * attaches to a workspace (or on deactivate). */
+let idleWatch = null;
+/** #84: the last workspace detection result, so the re-check can tell a real
+ * change (idle -> attached) from a no-op (still idle). */
+let idleNote = null;
 
 /** v0.7.0 Task 13: resolve the release folders the doorbell can be loaded
  * from, NEWEST FIRST. The workspace runtime (v0.6.8 #53) holds one folder per
@@ -94,6 +102,135 @@ function cmpVersions(a, b) {
   const pb = b.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
   return 0;
+}
+
+/**
+ * #84: watch for the workspace becoming configured while the shim is idle.
+ *
+ * Grounding — VS Code's own file watching, per the vendored API docs
+ * (corpora/vendor/vscode/vscode-api.d.ts.md:14034-14089): "The basic anatomy
+ * of a file watcher is as follows: const watcher =
+ * vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(<folder>,
+ * <pattern>)); watcher.onDidChange(uri => ...); watcher.onDidCreate(uri =>
+ * ...); watcher.onDidDelete(uri => ...); watcher.dispose();" — and
+ * workspace.onDidChangeWorkspaceFolders for folders added/removed after
+ * activation. A RelativePattern per open folder also covers "out of workspace"
+ * watching (same doc: "pass in a `Uri` to such a folder").
+ *
+ * What is watched, per open folder: `.agent-bridge/init.json` (the #57 marker
+ * `init` writes) and every registered host's config path (a folder a
+ * pre-marker workspace configured). On any event, the #57 ranking is re-run;
+ * when a workspace is now chosen, the idle doorbell is stopped (handover
+ * intact) and the real one started — no window reload. A stray folder never
+ * initialises, so no event under it can ever produce a chosen workspace.
+ */
+function startIdleWatch(context, { mb, hostsMod, warnOwner }) {
+  if (idleWatch) return; // already watching
+  const disposables = [];
+  const folders = () => (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  const policyHosts = (ws) => {
+    try {
+      const pr = mb.loadPolicy(ws);
+      return pr.error ? undefined : pr.policy;
+    } catch { return undefined; }
+  };
+  const registryFor = (ws) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyHosts(ws)?.hosts);
+  const ownHostIds = hostsMod.loadRegistry(__dirname).hosts.filter((h) => h.api === "roo-family").map((h) => h.id);
+  const watched = new Map(); // folder -> disposables (folders can be removed)
+  const watchFolder = (folder) => {
+    if (watched.has(folder)) return;
+    const ds = [];
+    // The init marker: `.agent-bridge/init.json` under this folder.
+    ds.push(vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, ".agent-bridge/init.json")));
+    // Every registered host's config path (relative paths only; a registry
+    // entry with an absolute or home config is not per-workspace state).
+    const relConfigs = [...new Set(hostsMod.loadRegistry(__dirname).hosts.map((h) => h.mcpConfig?.path).filter((p) => p && !p.startsWith("/") && !p.startsWith("~")))];
+    for (const rel of relConfigs) ds.push(vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, rel)));
+    for (const w of ds) {
+      for (const ev of [w.onDidCreate, w.onDidChange, w.onDidDelete]) {
+        try { ev(() => recheck()); } catch { /* watcher shape varies by host */ }
+      }
+    }
+    watched.set(folder, ds);
+    disposables.push(...ds);
+  };
+  for (const f of folders()) watchFolder(f);
+  // Folders added to (or removed from) the window after activation.
+  let sub;
+  try {
+    sub = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      const now = folders();
+      for (const f of now) watchFolder(f);
+      for (const [f, ds] of watched) {
+        if (!now.includes(f)) {
+          for (const d of ds) { try { d.dispose(); } catch { /* already gone */ } }
+          watched.delete(f);
+        }
+      }
+      recheck();
+    });
+    disposables.push(sub);
+  } catch { /* host without the event: watchers above still cover the folders open now */ }
+  idleWatch = { disposables, watched, recheck };
+  try { context?.subscriptions?.push({ dispose: () => stopIdleWatch() }); } catch { /* no subscriptions list */ }
+
+  async function recheck() {
+    if (!idleWatch || !doorbell) return;
+    const choice = mb.chooseWorkspace(folders(), registryFor, ownHostIds);
+    const ws = choice.chosen;
+    if (!ws) return; // still idle: nothing ranks a workspace yet
+    if (choice.ambiguous.length) {
+      const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
+      if (text !== idleNote) {
+        idleNote = text;
+        warnOwner(text);
+      }
+      return;
+    }
+    // A workspace is now configured: stop the idle doorbell (handover intact)
+    // and start the real one, the way activate() does. No window reload.
+    idleNote = null;
+    stopIdleWatch();
+    out.appendLine(`workspace configured while idle: attaching to ${ws} (rank ${choice.rank}); no reload needed`);
+    try { vscode.window.showInformationMessage("Agent Bridge: this workspace is now configured; attaching (no reload needed)."); } catch { /* message UI varies by host */ }
+    const handover = await doorbell.stop();
+    activeCtx = { ws, context };
+    const candidates = resolveReleaseDirs(ws);
+    let started = false;
+    let lastErr = null;
+    for (let i = 0; i < candidates.length && !started; i++) {
+      const dir = candidates[i];
+      let mod;
+      try {
+        mod = await loadDoorbell(dir);
+        await mod.start({ vscode, ws, context, out, handover });
+        started = true;
+        releaseDir = dir;
+        doorbell = mod;
+        out.appendLine(`doorbell loaded from ${path.join(dir, "doorbell.js")}`);
+      } catch (e) {
+        lastErr = e;
+        try { await mod.stop(); } catch { /* nothing further to clean */ }
+        const next = candidates[i + 1] ? `; falling back to ${path.join(candidates[i + 1], "doorbell.js")}` : "";
+        out.appendLine(`doorbell rollback: the doorbell at ${path.join(dir, "doorbell.js")} failed (${e && e.message ? e.message : e})${next}`);
+      }
+    }
+    if (!started) {
+      out.appendLine(`attaching after idle failed: ${lastErr && lastErr.message ? lastErr.message : lastErr}; staying idle and watching`);
+      releaseDir = __dirname;
+      doorbell = await loadDoorbell(releaseDir);
+      await doorbell.start({ vscode, ws: null, context, out, handover });
+      startIdleWatch(context, { mb, hostsMod, warnOwner });
+    }
+  }
+}
+
+/** #84: tear the idle watch down (the doorbell attached, or the window dies). */
+function stopIdleWatch() {
+  if (!idleWatch) return;
+  const { disposables } = idleWatch;
+  idleWatch = null;
+  for (const d of disposables) { try { d.dispose(); } catch { /* already gone */ } }
 }
 
 /** Load (or reload, bypassing the require cache) doorbell.js from `dir`. */
@@ -144,6 +281,26 @@ async function activate(context) {
   for (const stray of choice.strays) {
     warnOwner(`Agent Bridge: ${path.join(stray, ".agent-bridge")} was never initialised (no init marker and no host config naming agent-bridge); it is ignored. Remove it, or run \`agent-bridge init\` in ${stray} if that folder should be a bridge workspace.`);
   }
+  // #86 (owner, 2026-10-31: "I have no console or ui way of checking agent
+  // bridge updates or configuration"): the palette commands are registered
+  // BEFORE any idle return (ambiguous or unconfigured), so "Agent Bridge:
+  // Check for updates" and "Show status" work in an idle window instead of
+  // failing with "command not found". The doorbell's start(ws:null) runs its
+  // own registration; these are the shim's, available whatever it does.
+  try {
+    context.subscriptions.push(vscode.commands.registerCommand("agentBridge.checkForUpdates", async () => {
+      try {
+        const upd = require(path.join(__dirname, "updater.js"));
+        const r = await new upd.Updater({ home: __dirname, log: (m) => out.appendLine(m) }).check();
+        vscode.window.showInformationMessage(`Agent Bridge: update check — ${r.status}${r.latest ? ` (latest ${r.latest})` : ""}`);
+      } catch (e) {
+        vscode.window.showWarningMessage(`Agent Bridge: update check failed (${e && e.message ? e.message : e})`);
+      }
+    }));
+    context.subscriptions.push(vscode.commands.registerCommand("agentBridge.status", async () => {
+      vscode.window.showInformationMessage("Agent Bridge: no workspace configured; idle. Run `agent-bridge init` to enable.");
+    }));
+  } catch { /* registration is best-effort; the doorbell may have won the id */ }
   if (choice.ambiguous.length) {
     const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
     warnOwner(text);
@@ -164,8 +321,14 @@ async function activate(context) {
     doorbell = await loadDoorbell(releaseDir);
     out.appendLine(`doorbell loaded from ${path.join(releaseDir, "doorbell.js")}`);
     await doorbell.start({ vscode, ws: null, context, out, attachNote: text });
+    // #84: idle is not a decision made once. Watch every open folder for the
+    // init marker and the registry's host config paths, plus workspace-folder
+    // changes, and re-run detection when any of them changes — so `init` in
+    // another terminal attaches the doorbell with no window reload.
+    startIdleWatch(context, { mb, hostsMod, warnOwner });
     return;
   }
+  stopIdleWatch();
   if (folderPaths.length > 1) out.appendLine(`workspace: ${ws} (rank ${choice.rank} of ${folderPaths.length} open folders)`);
 
   // --- Task 13: load the hot-swappable doorbell from the release folder ----
@@ -258,6 +421,7 @@ async function _swapDoorbell(newReleaseDir) {
 }
 
 function deactivate() {
+  stopIdleWatch();
   try { doorbell?.stop(); } catch {}
   doorbell = null;
 }

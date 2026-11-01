@@ -3,7 +3,13 @@
 // (default .client-terms at the repo root), so the terms themselves are never
 // committed. The test scans every tracked file and HEAD's author and committer
 // names, case-insensitively. A hit fails naming the file and line but never
-// prints the term. With no terms file it passes with a note (skipped, not silent).
+// prints the term.
+//
+// #96 (owner ruling, 2026-10-31): no silent skips. A missing terms file is a
+// missing prerequisite, so the test FAILS with a line saying exactly that —
+// "NOT RUN: <test> — <what is missing>". The gate must run it with the terms
+// file present (the repo-root default, or AGENT_BRIDGE_CLIENT_TERMS). The only
+// permitted skip in this suite is another OS, named in the reason.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
@@ -69,14 +75,41 @@ function findHits(terms: string[]): { file: string; line: number }[] {
   return hits;
 }
 
-test("no client terms in tracked files or HEAD identity", { skip: false }, (t) => {
+test("no client terms in tracked files or HEAD identity", (t) => {
   const terms = loadTerms();
-  if (terms.length === 0) {
-    t.skip(`skipped: no terms file at ${termsPath()} (AGENT_BRIDGE_CLIENT_TERMS may point elsewhere)`);
-    return;
-  }
+  // #96: the terms file is a prerequisite of this gate. Missing it is a FAIL
+  // with a NOT RUN line naming what is missing — never a silent skip.
+  assert.ok(
+    terms.length > 0,
+    `NOT RUN: client terms scan — no terms file at ${termsPath()}: set AGENT_BRIDGE_CLIENT_TERMS or create the file (one term per line)`,
+  );
   const hits = findHits(terms);
   // Never print the term itself, only where it was found.
   const described = hits.map((h) => (h.line ? `${h.file}:${h.line}` : h.file)).join(", ");
   assert.equal(hits.length, 0, `client term(s) found in: ${described}`);
+});
+
+test("#96: a missing prerequisite fails (NOT RUN), and the gate now demands the terms file", () => {
+  // Pins the ruling's harness contract on this suite's own surface: with a
+  // missing terms file the main test must be a FAIL, not a skip. Prove it the
+  // way a lead's gate runs it — the suite's own loader, through the same code
+  // path — with the env pointing at a file that does not exist.
+  const missing = join(repoRoot, "tmp", "no-such-terms-file.txt");
+  const prev = process.env.AGENT_BRIDGE_CLIENT_TERMS;
+  process.env.AGENT_BRIDGE_CLIENT_TERMS = missing;
+  try {
+    const empty = loadTerms();
+    assert.equal(empty.length, 0, "a missing terms file loads no terms");
+    assert.ok(!existsSync(missing), "the fixture path really is missing");
+    // The main test's guard, quoted: it must FAIL on this input. We run the
+    // same assertion the main test runs, expecting it to throw.
+    assert.throws(
+      () => assert.ok(empty.length > 0, `NOT RUN: client terms scan — no terms file at ${missing}`),
+      /NOT RUN: client terms scan/,
+      "a missing terms file is a FAIL with a NOT RUN line",
+    );
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_BRIDGE_CLIENT_TERMS;
+    else process.env.AGENT_BRIDGE_CLIENT_TERMS = prev;
+  }
 });

@@ -111,6 +111,17 @@ describe("#57 no mailbox without init", () => {
     assert.deepStrictEqual(marker.hosts, ["zoo"]);
   });
 
+  it("#84: init prints a plain line about windows already open (the shim re-checks while idle, no reload needed)", () => {
+    const ws = tmp("ab84-init-");
+    seedRuntime(ws);
+    const out = execFileSync(process.execPath, [CLI, "init", ws, "--hosts", "zoo"], { encoding: "utf8" });
+    // (b) of the issue: until the idle watch shipped, init had to tell the
+    // owner to reload any window opened before init. Now the shim watches and
+    // attaches by itself, so the line says no reload is needed — a plain line
+    // either way, naming the windows that were open before init.
+    assert.match(out, /already open in this folder attach automatically \(no window reload needed\)/, out);
+  });
+
   it("the CLI says \"not initialised\" in one line, exits 1, and creates nothing", () => {
     const ws = tmp("ab57-cli-");
     const { AGENT_BRIDGE_NAME: _n, ...inherited } = process.env;

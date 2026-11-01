@@ -146,22 +146,37 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
   });
 
   it("doctor --fix rewrites a pre-0.7 entry to front.js and is idempotent", () => {
-    // A v0.6.x home install (its runtime now ships front.js) and a workspace
-    // whose config still points at the core's index.js.
+    // #102: the workspace's runtime installs from a release tag on the origin
+    // (never a copy of the retired home install), and the fix rewrites a
+    // config that still points at the core's index.js to the front.
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-home-"));
+    const origin = (() => {
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-origin-"));
+      const origin = path.join(base, "origin.git");
+      const work = path.join(base, "work");
+      execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { cwd: base });
+      execFileSync("git", ["clone", "-q", origin, work], { cwd: base });
+      fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "agent-bridge", version: "0.7.0", scripts: { setup: "node -e 0", test: "node -e 0" } }));
+      fs.mkdirSync(path.join(work, "server", "build"), { recursive: true });
+      fs.mkdirSync(path.join(work, "cli"), { recursive: true });
+      fs.writeFileSync(path.join(work, "server", "build", "index.js"), "// core");
+      fs.writeFileSync(path.join(work, "server", "build", "front.js"), "// front");
+      fs.writeFileSync(path.join(work, "cli", "agent-bridge.mjs"), "// cli");
+      execFileSync("git", ["add", "-A"], { cwd: work });
+      execFileSync("git", ["commit", "-qm", "release 0.7.0"], { cwd: work });
+      execFileSync("git", ["tag", "v0.7.0"], { cwd: work });
+      execFileSync("git", ["push", "-q", "--tags", "origin", "HEAD:main"], { cwd: work });
+      return origin;
+    })();
     const bridge = path.join(home, ".agent-bridge");
-    fs.mkdirSync(path.join(bridge, "server", "build"), { recursive: true });
-    fs.mkdirSync(path.join(bridge, "cli"), { recursive: true });
-    fs.writeFileSync(path.join(bridge, "package.json"), JSON.stringify({ name: "agent-bridge", version: "0.7.0" }));
-    fs.writeFileSync(path.join(bridge, "server", "build", "index.js"), "// core");
-    fs.writeFileSync(path.join(bridge, "server", "build", "front.js"), "// front");
-    fs.writeFileSync(path.join(bridge, "cli", "agent-bridge.mjs"), "// cli");
+    fs.mkdirSync(bridge, { recursive: true });
+    fs.writeFileSync(path.join(bridge, "package.json"), JSON.stringify({ name: "agent-bridge", version: "0.6.9" }));
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-ws-"));
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.9", hosts: ["claude-code", "zoo"], at: new Date().toISOString(), via: "init" }));
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "mig", initHosts: ["claude-code", "zoo"] }));
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [`${bridge}/server/build/index.js`] } } }, null, 2) + "\n");
-    const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
+    const env = { ...process.env, HOME: home, USERPROFILE: home, AGENT_BRIDGE_ORIGIN: origin } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
     const run = (args: string[]) => {
       try {

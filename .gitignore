@@ -12,4 +12,7 @@ extension/workspace.mjs
 extension/registry.json
 .client-terms
 tmp/
+# any local python venv stays out of the tree; harmless while session-memory is
+# withdrawn from the shipped registry until v0.8.0 (owner ruling, 2026-10-31)
+.venv/
 extension/integrations/

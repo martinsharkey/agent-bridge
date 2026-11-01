@@ -23,6 +23,10 @@ import {
   runDoctor,
 } from "../server/src/doctor.js";
 import { toolsList } from "../server/src/hosts.js";
+import { loadApprovedCommands, effectiveCommands } from "../server/src/policy.js";
+
+// The bridge install root (rules/worker-commands.json lives there).
+const bridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
 const tmp = (prefix: string) => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
@@ -260,8 +264,11 @@ describe("agent-bridge doctor CLI", () => {
     const pending = checkCommandPolicy(ws);
     assert.strictEqual(pending.status, "WARN");
     assert.match(pending.detail, /not yet applied to zoo/);
+    // v070: the applied hash is of the EFFECTIVE list (shared approved list
+    // merged with the workspace additions), not the policy's own lists.
     const policy = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"));
-    const hash = createHash("sha256").update(JSON.stringify({ allow: policy.workers.commands.allow, deny: policy.workers.commands.deny })).digest("hex");
+    const eff = effectiveCommands(loadApprovedCommands(bridgeRoot), policy.workers.commands);
+    const hash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
     fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash }));
     assert.strictEqual(checkCommandPolicy(ws).status, "OK");
   });
