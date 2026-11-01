@@ -1,6 +1,6 @@
 // #95 (owner, 2026-10-31: "The bridge is not enabling the environment tools on
-// first deployment and agents don't know what they are supposed to do. Alaya
-// had no [idea] about backlog md").
+// first deployment and agents don't know what they are supposed to do.
+// [one workspace's lead] had no [idea] about backlog md").
 //
 // Three requirements, P0 for the next minor release:
 // 1. A DEFAULT TOOLSET on first deployment, not opt-in: init and doctor --fix
