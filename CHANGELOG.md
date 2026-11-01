@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.5 (2026-11-01) — v0.7.4 installs on Windows
+
+Patch. Windows runs before the tag, because it fixes checkout bytes on Windows.
+
+**Lead actions:**
+- On Windows, install this release in place of v0.7.4, which the updater refused there. macOS workspaces on v0.7.4 just take it.
+
+Changes:
+- **The shared library, the registry and the integration bundles check out LF on Windows.** `.gitattributes` pins `library/**`, `registry/**` and `integrations/**`, as `rules/` and `policies/` already were. Without it, Windows checked library/owner-rules.md out with CRLF, its sha256 no longer matched library/CATALOG.json, and the staged suite failed.
+- **Tests import by file URL:** test/b110 uses `pathToFileURL(...).href` for its dynamic imports. Windows rejects a bare `c:` path (ERR_UNSUPPORTED_ESM_URL_SCHEME).
+
 ## 0.7.4 (2026-11-01) — installable from 0.7.2, a ready workspace on first install, the watchdog
 
 Minor tier: it doesn't touch the updater, the shim or the front, so the full suite runs on Node 24 and 20.12.2, plus a full run in a clean clone at a release tag with no terms file (#121).

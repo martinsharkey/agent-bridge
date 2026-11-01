@@ -1,3 +1,18 @@
+# Byte-stable checkouts: every file whose sha256 the bridge pins, or whose
+# bytes a test compares, must land LF on Windows too (core.autocrlf would
+# otherwise check it out CRLF and break the pin — v0.7.5 defect 1, #122).
+# The shared library: library/CATALOG.json pins each document's sha256
+# (test/v073-default-toolset-guide.test.ts "a fresh runtime's library matches
+# its catalogue sha256s"), including the read-logs/.
+library/** text eol=lf
+# registry/tools.json is byte-read and parsed by tests and by the CLI
+# (tool entries, alwaysAllow lists); registry/*.json likewise.
+registry/** text eol=lf
+# Integration bundles are copied verbatim into host configs and hashed by
+# extension/integrations.js (state.files sha256), so their bytes are pinned.
+integrations/** text eol=lf
+# The owner rulebook is sha-pinned (56ec04b3… rev 8) by server/src/policy.ts
+# and test/v070-worker-commands.test.ts.
 rules/*.md text eol=lf
 policies/*.json text eol=lf
 rules/*.json text eol=lf
