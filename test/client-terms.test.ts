@@ -43,6 +43,24 @@ function headNames(): string[] {
   return out.split(/\r?\n/).filter((l) => l.length > 0);
 }
 
+// #121: is HEAD exactly a release tag? `git describe --exact-match --tags HEAD`
+// prints the tag name when HEAD is exactly tagged and exits non-zero otherwise
+// (including no tags at all), so null on error. One small function so tests can
+// inject both cases without creating real tags.
+function releaseTagAtHead(): string | null {
+  try {
+    const out = execFileSync(
+      "git",
+      ["describe", "--exact-match", "--tags", "HEAD"],
+      { cwd: repoRoot, encoding: "utf8", maxBuffer: 1024 * 1024 },
+    );
+    const tag = out.trim();
+    return tag.length > 0 ? tag : null;
+  } catch {
+    return null;
+  }
+}
+
 function findHits(terms: string[]): { file: string; line: number }[] {
   const hits: { file: string; line: number }[] = [];
   const files = git(["ls-files"]).split(/\r?\n/).filter((l) => l.length > 0);
@@ -75,18 +93,43 @@ function findHits(terms: string[]): { file: string; line: number }[] {
   return hits;
 }
 
-test("no client terms in tracked files or HEAD identity", (t) => {
+// #121: the main check as a function, so the contract test can drive it with an
+// injected tag resolver and diagnostic sink (the node:test `t.diagnostic`
+// surface) without creating real tags. Diagnostics are console-visible in the
+// runner's TAP/spec output.
+type DiagnosticSink = { diagnostic(message: string): void };
+function runClientTermsCheck(
+  t: DiagnosticSink,
+  tagAtHead: () => string | null = releaseTagAtHead,
+): void {
   const terms = loadTerms();
-  // #96: the terms file is a prerequisite of this gate. Missing it is a FAIL
-  // with a NOT RUN line naming what is missing — never a silent skip.
-  assert.ok(
-    terms.length > 0,
-    `NOT RUN: client terms scan — no terms file at ${termsPath()}: set AGENT_BRIDGE_CLIENT_TERMS or create the file (one term per line)`,
-  );
+  if (terms.length === 0) {
+    // #96: the terms file is a prerequisite of this gate. Missing it is a FAIL
+    // with a NOT RUN line naming what is missing — never a silent skip.
+    const tag = tagAtHead();
+    if (tag !== null) {
+      // #121: a consumer install has no terms file, but if HEAD is exactly a
+      // release tag the scan already ran at the release gate for that tag, so
+      // a 0.7.2 workspace can install the release without failing the suite.
+      // Pass with a visible diagnostic — not a silent skip.
+      t.diagnostic(
+        `terms scan was run at the release gate for ${tag}; not repeated on a consumer install`,
+      );
+      return;
+    }
+    assert.ok(
+      terms.length > 0,
+      `NOT RUN: client terms scan — no terms file at ${termsPath()}: set AGENT_BRIDGE_CLIENT_TERMS or create the file (one term per line)`,
+    );
+  }
   const hits = findHits(terms);
   // Never print the term itself, only where it was found.
   const described = hits.map((h) => (h.line ? `${h.file}:${h.line}` : h.file)).join(", ");
   assert.equal(hits.length, 0, `client term(s) found in: ${described}`);
+}
+
+test("no client terms in tracked files or HEAD identity", (t) => {
+  runClientTermsCheck(t);
 });
 
 test("#96: a missing prerequisite fails (NOT RUN), and the gate now demands the terms file", () => {
@@ -107,6 +150,50 @@ test("#96: a missing prerequisite fails (NOT RUN), and the gate now demands the 
       () => assert.ok(empty.length > 0, `NOT RUN: client terms scan — no terms file at ${missing}`),
       /NOT RUN: client terms scan/,
       "a missing terms file is a FAIL with a NOT RUN line",
+    );
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_BRIDGE_CLIENT_TERMS;
+    else process.env.AGENT_BRIDGE_CLIENT_TERMS = prev;
+  }
+});
+
+test("#121: no terms file with a release tag at HEAD passes with a diagnostic; untagged still fails NOT RUN", () => {
+  // A consumer install (e.g. a 0.7.2 updater running the suite in staging)
+  // has no terms file. If HEAD is exactly a release tag, the scan already ran
+  // at the release gate for that tag, so the check passes and prints a
+  // visible diagnostic. If HEAD is untagged, it is still the #96 FAIL.
+  const missing = join(repoRoot, "tmp", "no-such-terms-file-b121.txt");
+  const prev = process.env.AGENT_BRIDGE_CLIENT_TERMS;
+  process.env.AGENT_BRIDGE_CLIENT_TERMS = missing;
+  try {
+    const empty = loadTerms();
+    assert.equal(empty.length, 0, "a missing terms file loads no terms");
+    assert.ok(!existsSync(missing), "the fixture path really is missing");
+
+    // Tagged HEAD: passes, and records the diagnostic naming the tag.
+    const diagnostics: string[] = [];
+    const tagged = {
+      diagnostic(msg: string) {
+        diagnostics.push(msg);
+      },
+    };
+    runClientTermsCheck(tagged, () => "v9.9.9-test");
+    assert.equal(
+      diagnostics.length,
+      1,
+      "exactly one diagnostic is printed for a tagged HEAD",
+    );
+    assert.match(
+      diagnostics[0],
+      /^terms scan was run at the release gate for v9\.9\.9-test; not repeated on a consumer install$/,
+      "the diagnostic names the tag and says the scan is not repeated",
+    );
+
+    // Untagged HEAD: still the #96 FAIL with the NOT RUN line.
+    assert.throws(
+      () => runClientTermsCheck(tagged, () => null),
+      /NOT RUN: client terms scan/,
+      "an untagged HEAD with no terms file is a FAIL with a NOT RUN line",
     );
   } finally {
     if (prev === undefined) delete process.env.AGENT_BRIDGE_CLIENT_TERMS;

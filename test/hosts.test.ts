@@ -136,7 +136,8 @@ describe("init --hosts (part R)", () => {
     const out = execFileSync(process.execPath, [cli, "init", ws, "--hosts", "claude-code,zoo"], { encoding: "utf8" });
     assert.match(out, /Claude Code -> agent-bridge \(agent "claude"\)/);
     assert.match(out, /Zoo Code -> agent-bridge \(agent "zoo"\)/);
-    assert.match(out, /\.claude\/settings\.json\s+SessionStart hook \(Claude Code\)/);
+    // #111: without --hooks the summary names the owner's action instead.
+    assert.match(out, /\.claude\/settings\.json\s+hooks UNCHANGED — owner runs agent-bridge doctor --fix --hooks \(Claude Code\)/);
     const wsBob = tmp("ab-init-out2-");
     seedRuntime(wsBob);
     const outBob = execFileSync(process.execPath, [cli, "init", wsBob, "--hosts", "ibm-bob"], { encoding: "utf8" });
@@ -144,7 +145,7 @@ describe("init --hosts (part R)", () => {
     // v0.7.0 Task 3 (#31): Bob gained a hooksPath (.bob/settings.json), so
     // init arms its hooks too. A host genuinely without a hooksPath still
     // gets none (the CLI filters on hooksPath, not on the host id).
-    assert.match(outBob, /SessionStart hook \(IBM Bob\)/, "Bob's hooks are written (v0.7.0 registry hooksPath)");
+    assert.match(outBob, /hooks UNCHANGED — owner runs agent-bridge doctor --fix --hooks \(IBM Bob\)/, "Bob's hooks are named in the owner line (v0.7.0 registry hooksPath)");
   });
 
   it("init picks up a policy-only host (testfork) with --hosts testfork", () => {

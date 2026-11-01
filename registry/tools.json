@@ -6,11 +6,37 @@
       "description": "Backlog.md board CLI and MCP server",
       "install": "npm",
       "defaultPath": "tools/backlog.md",
+      "default": true,
       "bundle": "backlog-md",
       "mcp": {
         "command": "node",
-        "args": ["${workspaceFolder}/tools/backlog.md/node_modules/backlog.md/mcp-server.js"],
-        "alwaysAllow": ["create_task", "list_tasks", "update_task", "get_task", "backlog_help"]
+        "args": ["${workspaceFolder}/tools/backlog.md/node_modules/backlog.md/cli.js", "mcp", "start", "--cwd", "${workspaceFolder}"],
+        "alwaysAllow": [
+          "definition_of_done_defaults_get",
+          "definition_of_done_defaults_upsert",
+          "document_archive",
+          "document_create",
+          "document_delete",
+          "document_list",
+          "document_restore",
+          "document_search",
+          "document_update",
+          "document_view",
+          "get_backlog_instructions",
+          "milestone_add",
+          "milestone_archive",
+          "milestone_list",
+          "milestone_remove",
+          "milestone_rename",
+          "task_archive",
+          "task_create",
+          "task_delete",
+          "task_edit",
+          "task_list",
+          "task_restore",
+          "task_search",
+          "task_view"
+        ]
       }
     }
   ]

@@ -15,7 +15,7 @@
 ## 2. Code and build
 - A worker builds from a brief, on a branch, in its own worktree. The lead creates or approves the worktree (worker-command rulebook §4).
 - **Identity per agent:** every commit carries the worker's own handle as author. Every bridge action is recorded under its seat in the hash-chained audit (the ADLC's "distinct identity … for auditing").
-- **Least privilege:** worker commands follow `rules/worker-commands.md` (owner-approved, sha a5a7fa6a…).
+- **Least privilege:** worker commands follow `rules/worker-commands.md` (owner-approved, rev 8, sha 56ec04b3…).
 - **Observability:** the journal, the audit chain and doctor are our traces.
 
 ## 3. Test and release

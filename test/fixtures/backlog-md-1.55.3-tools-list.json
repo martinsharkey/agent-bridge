@@ -1,0 +1,29 @@
+{
+  "source": "backlog.md 1.55.3 MCP server (`node <pkg>/cli.js mcp start --cwd <initialized backlog project>`), tools/list captured 2026-10-31 by zoo over the SDK's StdioClientTransport, against the pinned npm packages (backlog.md 1.55.3 shasum 111a4069de6aa0e6ebfe08568b8ca513dfc0f3ef; platform binary backlog.md-darwin-arm64 1.55.3 shasum c90a6c03aa92822bf687e3dcb4b417a7f14bbc8e). Reproduce: initialize a project with `backlog init --defaults`, then run `node cli.js mcp start --cwd <project>` and issue tools/list.",
+  "tools": [
+    "definition_of_done_defaults_get",
+    "definition_of_done_defaults_upsert",
+    "document_archive",
+    "document_create",
+    "document_delete",
+    "document_list",
+    "document_restore",
+    "document_search",
+    "document_update",
+    "document_view",
+    "get_backlog_instructions",
+    "milestone_add",
+    "milestone_archive",
+    "milestone_list",
+    "milestone_remove",
+    "milestone_rename",
+    "task_archive",
+    "task_create",
+    "task_delete",
+    "task_edit",
+    "task_list",
+    "task_restore",
+    "task_search",
+    "task_view"
+  ]
+}

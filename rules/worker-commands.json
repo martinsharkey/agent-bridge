@@ -1,7 +1,7 @@
 {
-  "rulebookSha256": "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada",
-  "sha256": "682f02ba94641b09f587a6bfefff254e410c2bc62eabfa605148dfcf83ed7e9a",
-  "note": "The §2 deny entries and §3 allow entries of rules/worker-commands.md revision 7, exactly as the rulebook words them. The readers that cannot be guarded against the secrets deny (cat, grep, diff, type, findstr) and the held items (echo, npm ci, npm run setup) are left out, per the matcher record corpora/vendor/zoo-code/observed/command-matcher-3.93.md. The gh read entries are left out: rulebook §3 allows them only on the workspace managedRepos, which a prefix cannot name. Bare git, python, powershell and node are not deny entries because Zoo matches character prefixes and would also block git -C and node --import forms; the lead enforces them by review (rulebook §9).",
+  "rulebookSha256": "56ec04b33db8f18480af42a17d74644e5478a55bfdd1a335dab845ba923145cd",
+  "sha256": "179942779d2248715115147cc982188e9e591c0990d5cf67228bb1c96c58d409",
+  "note": "The §2 deny entries and §3 allow entries of rules/worker-commands.md revision 8, exactly as the rulebook words them. The readers that cannot be guarded against the secrets deny (cat, grep, diff, type, findstr) and the held items (echo, npm ci, npm run setup) are left out, per the matcher record corpora/vendor/zoo-code/observed/command-matcher-3.93.md. The gh read entries are left out: rulebook §3 allows them only on the workspace managedRepos, which a prefix cannot name. Bare git, python, powershell and node are not deny entries because Zoo matches character prefixes and would also block git -C and node --import forms; the lead enforces them by review (rulebook §9).",
   "deny": [
     "git push",
     "git reset",
