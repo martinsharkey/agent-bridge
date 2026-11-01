@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.7 (2026-11-01) — the lead decides every approval; the bridge repairs hooks itself
+
+Dogfooded: this release ran live in the lead's workspace before the tag (owner rule, 2026-11-01).
+
+**Lead actions:**
+- None to perform. After the update, the bridge repairs your workspace's hooks itself.
+- A worker's git writes in a worktree must be scoped `git -C <worktree> …` for `decide` to approve them (#135).
+
+Changes:
+- **Every worker approval can be decided by the lead (#97).** A missed approval prompt is re-read from the worker's task log, and its alert carries the hash. The root cause is fixed too: late output from a command the lead just approved no longer wipes the next prompt. Before this, the owner had to click.
+- **The bridge repairs hooks itself (#119).** doctor --fix and the doorbell repoint stale hooks and restore missing ones. init writes hooks by default (`--no-hooks` opts out). No message tells the owner to run a hook step. A config never moves to an older runtime, and doctor FAILs on a stale hook CLI or on a config pointing at an older runtime.
+- **A nested repo's worktree is pinned, not refused (#135).** A brief naming a worktree of a clone inside the workspace starts, pinned there. The worktree pin names both main checkouts. decide approves only git writes scoped with `git -C` to a worktree, and reads past `-C`.
+- An owner quote in the shared guide code no longer names a workspace.
+
 ## 0.7.6 (2026-11-01) — the doorbell starts again under the 0.7.4/0.7.5 extension
 
 Urgent patch. It touches the shim, so a Windows run of the shim tests comes before the tag.
