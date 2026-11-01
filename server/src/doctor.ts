@@ -350,10 +350,11 @@ export function checkMcpConfigVersions(ws: string, root?: string): CheckResult {
  * claude-code-hooks API, "." for the bob api). A hook running any other
  * agent-bridge CLI — a stale home copy (0.6.1), an older runtime — FAILs,
  * naming the hook file and the command: that hook's self-heal runs the OLD
- * code (the #119 downgrade). The fix is the owner-only
- * `agent-bridge doctor --fix --hooks` (rules §9: hooks change only from the
- * owner). Commands that are not agent-bridge CLI calls are the host's own and
- * are never judged here.
+ * code (the #119 downgrade). The fix is `agent-bridge doctor --fix`, which the
+ * BRIDGE runs (the owner ruling of 2026-11-01: "The bridge changes hooks not
+ * me. I've never changed a hook ever." — the bridge owns the repair, on the
+ * doorbell's activation and after an update, not the owner). Commands that are
+ * not agent-bridge CLI calls are the host's own and are never judged here.
  */
 export function checkHooksRuntime(ws: string, root?: string): CheckResult {
   const hosts = workspaceRegistry(ws, root).hosts.filter((h) => h.hooksPath);
@@ -399,7 +400,7 @@ export function checkHooksRuntime(ws: string, root?: string): CheckResult {
     return fail(
       "hooks-runtime",
       `${stale.length} hook command(s) run a stale agent-bridge CLI: ${stale.join("; ")}`,
-      "run `agent-bridge doctor --fix --hooks` yourself (only the owner restores hooks): it rewrites every agent-bridge hook to the workspace runtime CLI",
+      "the bridge repairs this itself: `agent-bridge doctor --fix` rewrites every agent-bridge hook to the workspace runtime CLI (the doorbell runs the same repair on activation and after an update)",
     );
   }
   return ok(
@@ -1185,15 +1186,18 @@ function readJsonOrUndefined(file: string): any {
  * - the agent-bridge entry in each *recorded* host's MCP config (policy.json
  *   `initHosts`); never adds hosts beyond that set, never touches other servers;
  * - `.agent-bridge/` in .gitignore (the init append, cli/agent-bridge.mjs:140-142);
- * - alwaysAllow for the bridge tools in roo-format configs.
- * Hooks are NOT written here (rules §9: only the owner changes hooks) unless
- * `withHooks` is set, which only the owner passes (`doctor --fix --hooks`).
+ * - alwaysAllow for the bridge tools in roo-format configs;
+ * - the hook files: repointed and restored through the same writer init uses
+ *   (#119, the owner ruling of 2026-11-01: the bridge repairs a stale or
+ *   missing hook itself — `doctor --fix` needs no --hooks gate, and the
+ *   doorbell runs the same repair on activation and after an update).
  * `serverFor(hostHomeVar, hostWsVar)` builds the entry exactly as init would.
  */
 export function runDoctorFix(
   ws: string,
   opts: {
     root?: string;
+    /** Kept for older callers' shape; hooks are now always repaired (#119). */
     withHooks?: boolean;
     /** Builds the server entry the same way init's configFor does. */
     entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
@@ -1201,7 +1205,7 @@ export function runDoctorFix(
     ensureGitignore: () => boolean;
     /** v0.6.8 (M5): git rm --cached the given config paths; returns those removed. */
     untrackConfigs?: (paths: string[]) => string[];
-    /** Restores the SessionStart hook for a host (owner-only path, --hooks). */
+    /** Restores every bridge hook for a host (the shared writeHostHooks writer). */
     ensureHooks?: (host: HostEntry) => void;
     /** Broadcasts `BRIDGE HEALED <what>` to the workspace's seats. */
     broadcast?: (what: string) => void;
@@ -1318,28 +1322,17 @@ export function runDoctorFix(
     }
   }
   if (opts.ensureGitignore()) repairs.push(".gitignore: .agent-bridge/ line restored");
-  if (opts.withHooks) {
-    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
-      const abs = path.join(ws, ...host.hooksPath!.split("/"));
-      const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
-      opts.ensureHooks?.(host);
-      if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
-        repairs.push(`${host.hooksPath}: SessionStart hook restored`);
-      }
-    }
-  } else {
-    // Rules §9: hooks change only from the owner. Report, never write.
-    // v0.6.9 Part 4: every event the bridge installs is checked and named —
-    // not only SessionStart (the Part-4 review found the WARN as partial as
-    // the repair was). The event list is the CLI's own HOOK_EVENTS, mirrored
-    // here once (cli/agent-bridge.mjs writeHostHooks).
-    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
-      const file = path.join(ws, ...host.hooksPath!.split("/"));
-      const cfg = readJsonOrUndefined(file);
-      const missing = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"].filter((ev) => !Array.isArray(cfg?.hooks?.[ev]));
-      if (missing.length > 0) {
-        warns.push(`${host.hooksPath}: ${missing.join(", ")} hook(s) missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
-      }
+  // #119 (owner ruling, 2026-11-01: "The bridge changes hooks not me. I've
+  // never changed a hook ever."): the repair always restores hooks — no
+  // --hooks gate. A stale or missing hook is repaired, not only reported, and
+  // the report names the bridge as the actor. The repair only runs where a
+  // hooks writer exists (a recorded host with a hooksPath).
+  for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+    const abs = path.join(ws, ...host.hooksPath!.split("/"));
+    const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+    opts.ensureHooks?.(host);
+    if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
+      repairs.push(`${host.hooksPath}: hooks restored (repointed to the workspace runtime CLI by the bridge)`);
     }
   }
   return { repairs, warns, error };

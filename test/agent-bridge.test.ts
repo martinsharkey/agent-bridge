@@ -491,7 +491,8 @@ describe("agent-bridge init", () => {
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
-    // #111: hooks are the owner's action — the test passes --hooks, the way
+    // #119: hooks are on by default (the bridge is the actor) — --hooks is
+    // kept as a no-op for #111-era commands; the default write is asserted.
     // the owner's install does now.
     execFileSync(process.execPath, [cli, "init", ws, "--hooks"]);
     execFileSync(process.execPath, [cli, "init", ws, "--hooks"]); // idempotent
@@ -513,7 +514,7 @@ describe("agent-bridge init", () => {
     seedRuntime(ws);
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
-    // #111: --hooks, the owner's install action — the hook path is asserted below.
+    // #119: the default hooks write arms the hook path asserted below.
     execFileSync(process.execPath, [cli, "init", ws, "--hooks"]);
     const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(ws, ...p), "utf8"));
     const claudeArg: string = read(".mcp.json").mcpServers["agent-bridge"].args[0];

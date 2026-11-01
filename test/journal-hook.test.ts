@@ -90,9 +90,10 @@ describe("journal-hook: host events journal through the CLI (Task 3)", () => {
     assert.strictEqual(seatBusy(w, "claude"), false, "idle after Stop");
   });
 
-  it("init (owner-run) writes the SessionStart and journal hooks", () => {
+  it("init writes the SessionStart and journal hooks by default (#119)", () => {
     const w = ws();
-    // #111: --hooks is the owner's action; a plain init leaves the file alone.
+    // #119: hooks are on by default; --hooks is kept as a no-op for
+    // #111-era commands, so this invocation still exercises the default.
     execFileSync(process.execPath, [cli, "init", w, "--hosts", "claude-code", "--hooks"], { encoding: "utf8" });
     const settings = JSON.parse(fs.readFileSync(path.join(w, ".claude", "settings.json"), "utf8"));
     assert.ok(settings.hooks.SessionStart?.length >= 1, "SessionStart hook written");

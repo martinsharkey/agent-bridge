@@ -148,6 +148,11 @@ async function start(ctx) {
   const registryFor = (w) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(w)?.hosts);
 
   // --- C (#32): self-heal on activation, on the workspace the shim chose ----
+  // #119 (owner ruling, 2026-11-01): the same activation self-heal also
+  // repairs hooks — repoints stale agent-bridge hook commands at the
+  // workspace runtime CLI and restores missing ones. The updater runs the
+  // identical repair after a swap (updater.js post-swap: `session-start`,
+  // which is runFix), so activation and update converge on the same hooks.
   let healRoot = ws;
   const serverEntryFor = (host) => {
     // Same shape the CLI writes. v0.6.8 (#53): one copy per workspace — the
@@ -198,6 +203,41 @@ async function start(ctx) {
   if (healed.length > 0) {
     out.appendLine(`self-heal: restored agent-bridge entries in ${ws}: ${healed.join(", ")}`);
     try { mb.sendMessage(ws, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch {}
+  }
+  // #119: the hook repair — the same writer the CLI's doctor --fix uses
+  // (writeHostHooks through runFix). The doorbell cannot import the CLI's
+  // module, so it runs the runtime's own CLI with `doctor --fix`, which
+  // repairs configs AND hooks, then reports only the hook-relevant lines.
+  // Runs on every activation and after a swap (the updater's post-swap
+  // session-start), converging on the workspace runtime CLI hooks.
+  try {
+    // `home` is resolved later in start(); resolve the runtime home here the
+    // same way the updater's runtimeHome does: <ws>/.agent-bridge/runtime/<this release>.
+    const thisVersion = (() => { try { return require("./package.json").version; } catch { return null; } })();
+    const healHome = process.env.AGENT_BRIDGE_HOME || (thisVersion ? path.join(ws, ".agent-bridge", "runtime", thisVersion) : null);
+    const cliPath = healHome && fs.existsSync(path.join(healHome, "cli", "agent-bridge.mjs"))
+      ? path.join(healHome, "cli", "agent-bridge.mjs")
+      : null;
+    if (cliPath) {
+      const { spawn } = require("node:child_process");
+      await new Promise((resolve) => {
+        const p = spawn(process.execPath, [cliPath, "--workspace", ws, "doctor", "--fix"], { stdio: ["ignore", "pipe", "pipe"], env: process.env });
+        let buf = "";
+        p.stdout?.on("data", (d) => { buf += String(d); });
+        p.stderr?.on("data", (d) => { buf += String(d); });
+        p.on("error", () => resolve());
+        p.on("close", () => {
+          for (const line of buf.split("\n")) {
+            if (/hooks restored|hook\(s\) missing|hooks-runtime/.test(line)) out.appendLine(`self-heal (hooks): ${line.trim()}`);
+          }
+          resolve();
+        });
+        // The repair must never block activation for long.
+        setTimeout(resolve, 30000).unref?.();
+      });
+    }
+  } catch (e) {
+    out.appendLine(`hooks self-heal failed: ${e && e.message ? e.message : e}`);
   }
   const registry = registryFor(ws);
   const policy = policyFor(ws);
