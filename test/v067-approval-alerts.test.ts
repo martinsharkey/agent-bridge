@@ -4,10 +4,11 @@
 // `npx -y -p node@20.12.2 ...`. Cause: the ask sets pendingApproval, but the
 // command's streaming output arrives as partial messages, which the message
 // handler skips entirely, so pendingApproval is never cleared and the alert
-// fires after the grace period. Fix: an ask that the host answered — any
-// further output for the task (even partial), or the task going active again —
-// is no longer pending; the alert fires only for an ask still unanswered after
-// the grace period.
+// fires after the grace period. Fix: an ask that the host answered — further
+// output for the task whose own ts is newer than the ask's (even partial:
+// the auto-approved command's output starts after the ask), or the task
+// going active again — is no longer pending; the alert fires only for an ask
+// still unanswered after the grace period.
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
@@ -51,8 +52,13 @@ class FakeZoo extends EventEmitter {
   getCurrentTaskStack() { return this.stack; }
   async isTaskInHistory(id: string) { return this.history[id] !== undefined; }
   async getTaskHistoryItem(id: string) { return this.history[id] !== undefined ? { ts: this.historyTs[id] ?? Date.now(), task: "the prompt", lastResult: this.history[id], tokensIn: 0, tokensOut: 0 } : undefined; }
-  say(taskId: string, say: string, text: string, partial = false) { this.emit("message", { taskId, message: { type: "say", say, text, partial } }); }
-  ask(taskId: string, ask: string, text = "") { this.emit("message", { taskId, message: { type: "ask", ask, text } }); }
+  // Zoo ui messages carry a ts (epoch ms) set when the message is created
+  // (observed Zoo 3.91 bundle, corpora/vendor/zoo-code/observed/
+  // delegation-events-3.91.md). The partial command output in cases 1 and 2
+  // starts AFTER the ask, so its ts is newer — exactly what the doorbell's
+  // #97 rule needs to clear the record.
+  say(taskId: string, say: string, text: string, partial = false, ts = Date.now()) { this.emit("message", { taskId, message: { type: "say", say, text, partial, ts } }); }
+  ask(taskId: string, ask: string, text = "", ts = Date.now()) { this.emit("message", { taskId, message: { type: "ask", ask, text, ts } }); }
 }
 
 function setup() {

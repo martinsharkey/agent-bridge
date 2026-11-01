@@ -85,7 +85,7 @@ function notifyOwner(kind, text, action, command) {
  * @property {Record<string, { current?: {
  *   msgId: string; taskId: string; childTaskId?: string;
  *   waitingSince?: number; question?: string;
- *   pendingApproval?: { kind: string; detail: string } | null;
+ *   pendingApproval?: { kind: string; detail: string; askTs: number } | null;
  *   approvalSince?: number | null; lastAt?: number;
  * } }>} seats
  */
@@ -808,7 +808,10 @@ async function start(ctx) {
         else await api.pressSecondaryButton();
         log(`pressed ${dec.decision} for request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
         current.pendingApproval = null;
-        current.approvalPressedAt = Date.now();
+        // #97 (seen live, 2026-11-01 20:52): the press ends the wait. Clearing
+        // waitingSince too stops the approval-notify tick firing a "not
+        // captured" alert milliseconds after every press.
+        current.waitingSince = null;
         current.approvalNotified = false;
         recordPendingApproval();
         try {
@@ -829,9 +832,20 @@ async function start(ctx) {
     // message handler records, named once here so every #97 path shares it).
     const APPROVAL_ASKS = ["tool", "command", "use_mcp_server", "browser_action_launch"];
     // #97: record a message (event or ui-log read) as the pending approval.
+    // The ask's own ts (epoch ms) is recorded with it: Zoo ui messages carry
+    // a ts set when the message is created (observed Zoo 3.91
+    // dist/extension.js, corpora/vendor/zoo-code/observed/
+    // delegation-events-3.91.md: a say is pushed as {type:"say",...,
+    // ts:Date.now()}, and the message event forwards that stored object).
+    // Only a non-ask message with a ts GREATER than this askTs may clear the
+    // record — partial or not (see the message handler).
     function recordApprovalAsk97(message) {
       const wasPending = Boolean(current.pendingApproval);
-      current.pendingApproval = { kind: message.ask, detail: message.text ?? "" };
+      current.pendingApproval = {
+        kind: message.ask,
+        detail: message.text ?? "",
+        askTs: typeof message.ts === "number" ? message.ts : Date.now(),
+      };
       if (!wasPending) {
         current.approvalSince = Date.now();
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
@@ -846,6 +860,10 @@ async function start(ctx) {
     // feature-detected — observed Zoo API, docs/zoo-api-observed.md O8 shows
     // the task's ui messages are loadable per task) and record an
     // approval-kind ask as the last message.
+    // NOTE (checked 2026-11-01): the installed Zoo 3.93 extension
+    // (dist/extension.js) exposes NEITHER getTaskUiMessages NOR
+    // getTaskMessages, so on real Zoo 3.93 this path never runs — it is kept
+    // behind the feature check below for a host that does expose one.
     async function recaptureAsk97() {
       if (!current || !current.taskId || current.pendingApproval || current.question) return;
       let msgs;
@@ -862,43 +880,11 @@ async function start(ctx) {
     }
     on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message) return;
+      current.lastAt = Date.now();
       // #97: an approval-kind ask is recorded even while its text is still
       // streaming (partial) — the ask itself is the wait, and a partial ask
-      // was previously ignored outright (one recorded miss). Non-ask partials
-      // keep the v0.6.7 behaviour below.
-      if (message.partial && !(message.type === "ask" && APPROVAL_ASKS.includes(message.ask))) {
-        current.lastAt = Date.now();
-        // #97 follow-up (seen live, 2026-11-01): the press-race guard above
-        // held a pendingApproval FOREVER when the host auto-approved the ask
-        // itself — no taskActive fires on an auto-approval, so nothing ever
-        // cleared the record. The guard now holds only within a short window
-        // after our own press (AGENT_BRIDGE_PRESS_RACE_MS, default 3000);
-        // after that, output clears a pending approval exactly as before
-        // #97, and the stale approvalPressedAt is cleared too.
-        const PRESS_RACE_MS = Number(process.env.AGENT_BRIDGE_PRESS_RACE_MS || 3000);
-        if (current.approvalPressedAt && Date.now() - current.approvalPressedAt > PRESS_RACE_MS) {
-          current.approvalPressedAt = null;
-          recordPendingApproval();
-        }
-        // #97 (the press race): partial output of the PRESSED command can
-        // arrive after the NEXT ask was recorded; the v0.6.7 clearing wiped
-        // that new ask's record. An ask recorded AFTER our own press — and
-        // within the press-race window — is kept.
-        if (current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
-          log(`pending approval kept: task ${taskId} streaming output after a pressed approval (press race, #97)`);
-          return;
-        }
-        if (current.pendingApproval) {
-          current.pendingApproval = null;
-          current.approvalSince = null;
-          current.waitingSince = null;
-          current.approvalNotified = false;
-          recordPendingApproval();
-          log(`pending approval cleared: task ${taskId} is streaming output (host answered the ask itself)`);
-        }
-        return;
-      }
-      current.lastAt = Date.now();
+      // was previously ignored outright (one recorded miss).
+      const isApprovalAsk = message.type === "ask" && APPROVAL_ASKS.includes(message.ask);
       // #97 follow-up (seen live, 2026-11-01): stallNotified is NOT reset on
       // every message any more — that re-sent the "possibly stuck" lease
       // note on every message while a pendingApproval was wrongly held. It
@@ -907,41 +893,54 @@ async function start(ctx) {
       // pending (which the lease block below decides).
       // #48: the last non-partial message text seen for the task — the
       // fallback alert names it when no ask was captured.
-      if (message.text) current.lastSeenText = String(message.text);
-      if (message.type === "ask" && APPROVAL_ASKS.includes(message.ask)) {
+      if (!message.partial && message.text) current.lastSeenText = String(message.text);
+      if (isApprovalAsk) {
         const prev = current.pendingApproval;
         recordApprovalAsk97(message);
-        // A different ask replaces the wait: the lease note may fire once
-        // for the new wait too.
+        // A different ask replaces the wait — kind, detail AND askTs are
+        // rewritten together, so the hash check always sees the current
+        // record. The lease note may fire once for the new wait too.
         if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
           current.stallNotified = false;
         }
       } else {
-        // #97 follow-up: the same expiry as the partial branch above — the
-        // guard holds only within the short window after our own press.
-        const PRESS_RACE_MS = Number(process.env.AGENT_BRIDGE_PRESS_RACE_MS || 3000);
-        if (current.approvalPressedAt && Date.now() - current.approvalPressedAt > PRESS_RACE_MS) {
-          current.approvalPressedAt = null;
-          recordPendingApproval();
+        // #97 (v0.7.7, final rule): ANY non-ask message — partial or not —
+        // clears the pending approval when its own ts is GREATER than the
+        // ask's. The output of a command the host auto-approved starts
+        // AFTER the ask, so its ts is newer and it must clear (#29's false
+        // alerts were exactly that partial output). A message with ts <=
+        // the ask's started BEFORE the ask (Zoo keeps streaming partials of
+        // such messages long after the ask was recorded, seen live
+        // 2026-11-01 20:52) and never clears it. A message with no ts
+        // cannot clear either (fail-safe, logged once per task);
+        // taskActive still clears. Zoo ui messages carry a ts (epoch ms)
+        // set when the message is created — observed Zoo 3.91
+        // dist/extension.js, corpora/vendor/zoo-code/observed/
+        // delegation-events-3.91.md ({type:"say",...,ts:Date.now()}, and
+        // the message event forwards that stored object). This replaces the
+        // press-race time window (AGENT_BRIDGE_PRESS_RACE_MS, 6a3d875):
+        // there is no window left to expire.
+        if (current.pendingApproval) {
+          const msgTs = typeof message.ts === "number" ? message.ts : null;
+          const askTs = current.pendingApproval.askTs;
+          if (msgTs === null) {
+            if (!current.noTsClearLogged) {
+              current.noTsClearLogged = true;
+              log(`pending approval kept: task ${taskId} message carries no ts, so it cannot clear the recorded ask (#97 fail-safe)`);
+            }
+          } else if (msgTs <= askTs) {
+            log(`pending approval kept: task ${taskId} output predates the recorded ask (ts ${msgTs} <= ask ts ${askTs}, #97)`);
+          } else {
+            current.pendingApproval = null;
+            current.approvalSince = null;
+            current.stallNotified = false; // the wait ended: the lease may note a new one
+            recordPendingApproval();
+          }
+        } else {
+          // Progress with no approval pending re-arms the lease note (the
+          // lease block below decides whether it is really stalled).
+          current.stallNotified = false;
         }
-        // #97 (the press race, seen live): after a decide press, late
-        // output of the PRESSED command arrives while the next ask is
-        // already recorded; the v0.6.7 clearing below wiped that new ask's
-        // record. Output that is merely late does not clear an ask that was
-        // recorded AFTER the press — only output newer than the recorded
-        // ask does, and an ask recorded later always wins.
-        const isSay = message.type === "say";
-        if (isSay && current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
-          // output right after our own press: the pressed command running —
-          // keep the (possibly newer) record; the host going active again
-          // already cleared the pressed one.
-          log(`pending approval kept: task ${taskId} output after a pressed approval (press race, #97)`);
-          return;
-        }
-        current.pendingApproval = null;
-        current.approvalSince = null;
-        current.stallNotified = false; // the wait ended: the lease may note a new one
-        recordPendingApproval();
       }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
