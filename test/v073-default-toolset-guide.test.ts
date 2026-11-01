@@ -61,6 +61,45 @@ const fakeNpmEnv = (installs: string[]) => ({
   AB_V073_INSTALLS: installs.join("\n"),
 });
 
+// doctor's `versions` check reads the VSIX installed in the REAL home
+// (~/.vscode-insiders/extensions, registry extensionsDirs) and compares it to
+// the repo — a test must not depend on the machine's installed extension. The
+// existing doctor CLI test (doctor.test.ts, "agent-bridge doctor CLI")
+// isolates it with AGENT_BRIDGE_REPO pointing at a temp repo; the same
+// mechanism is used here. The temp repo carries what doctor needs — the built
+// server, extension/updater.js (findInstalledVsix's comparator), the
+// extension installer + registry/tools.json (so the toolset check still names
+// the board) and its yaml dep — but NO hosts/registry.json, so
+// findInstalledVsix finds no extensions dir: no machine VSIX, and `versions`
+// WARNs ("no installed VSIX found") instead of comparing against 0.7.2. HOME
+// is never touched.
+let hermeticRepoCache: string | undefined;
+const hermeticRepo = (): string => {
+  if (hermeticRepoCache) return hermeticRepoCache;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ab-95-repo-"));
+  const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+  fs.cpSync(path.join(root, "server", "build"), path.join(repo, "server", "build"), { recursive: true });
+  // server/package.json declares "type": "module"; without it Node loads the
+  // copied server/build as CommonJS (observed on Node 20, doctor.test.ts).
+  fs.cpSync(path.join(root, "server", "package.json"), path.join(repo, "server", "package.json"));
+  fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
+  fs.cpSync(path.join(root, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
+  fs.cpSync(path.join(root, "extension", "integrations.js"), path.join(repo, "extension", "integrations.js"));
+  fs.cpSync(path.join(root, "registry"), path.join(repo, "registry"), { recursive: true });
+  fs.cpSync(path.join(root, "node_modules", "yaml"), path.join(repo, "node_modules", "yaml"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "agent-bridge", version }));
+  fs.writeFileSync(path.join(repo, "server", "package.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, "server", "package.json"), "utf8")), version }));
+  fs.writeFileSync(path.join(repo, "extension", "package.json"), JSON.stringify({ name: "agent-bridge", version }));
+  hermeticRepoCache = repo;
+  return repo;
+};
+
+/** fakeNpmEnv plus the hermetic AGENT_BRIDGE_REPO, for doctor-touching runs. */
+const hermeticEnv = (installs: string[]): Record<string, string> => ({
+  ...fakeNpmEnv(installs),
+  AGENT_BRIDGE_REPO: hermeticRepo(),
+});
+
 describe("#95: the default toolset installs without the profile naming it", () => {
   it("registry/tools.json pins backlog.md and marks it a default tool", () => {
     const catalog = JSON.parse(fs.readFileSync(path.join(root, "registry", "tools.json"), "utf8"));
@@ -135,7 +174,9 @@ describe("#95: the default toolset installs without the profile naming it", () =
     fs.rmSync(path.join(ws, "tools"), { recursive: true, force: true });
     // Wipe the bundle state so the install is genuinely fresh for the fix.
     fs.rmSync(path.join(ws, ".agent-bridge", "integrations"), { recursive: true, force: true });
-    const r = runCli(ws, ["doctor", "--fix"], fakeNpmEnv([]));
+    // Hermetic AGENT_BRIDGE_REPO: doctor's versions check must not read the
+    // VSIX installed in the real home.
+    const r = runCli(ws, ["doctor", "--fix"], hermeticEnv([]));
     assert.strictEqual(r.code, 0, r.out);
     assert.ok(fs.existsSync(path.join(ws, "backlog", "config.yml")), "doctor --fix restored the board");
     const cfg = JSON.parse(fs.readFileSync(path.join(ws, ".roo", "mcp.json"), "utf8"));
@@ -218,7 +259,9 @@ describe("#95: the generated .agent-bridge/GUIDE.md", () => {
     runCli(ws, ["init", "--hosts", "zoo"], fakeNpmEnv([]));
     // An owner edit is overwritten: the file is bridge-owned and generated.
     fs.writeFileSync(path.join(ws, ".agent-bridge", "GUIDE.md"), "stale by hand\n");
-    const r = runCli(ws, ["doctor", "--fix"], fakeNpmEnv([]));
+    // Hermetic AGENT_BRIDGE_REPO: doctor's versions check must not read the
+    // VSIX installed in the real home.
+    const r = runCli(ws, ["doctor", "--fix"], hermeticEnv([]));
     assert.strictEqual(r.code, 0, r.out);
     const guide = fs.readFileSync(path.join(ws, ".agent-bridge", "GUIDE.md"), "utf8");
     assert.match(guide, /ADLC/, "regenerated, not the hand edit");
@@ -270,8 +313,9 @@ describe("#95 acceptance: a fresh workspace with only a lead, after one init", (
     // The library landed in the runtime.
     assert.ok(fs.existsSync(path.join(ws, ".agent-bridge", "runtime", version, "library", "adlc.md")), "library in the runtime");
 
-    // doctor shows the tools.
-    const dj = runCli(ws, ["doctor", "--json"], fakeNpmEnv([])).out;
+    // doctor shows the tools. Hermetic AGENT_BRIDGE_REPO: the versions check
+    // must not read the VSIX installed in the real home.
+    const dj = runCli(ws, ["doctor", "--json"], hermeticEnv([])).out;
     const report = JSON.parse(dj);
     const fails = (report.checks ?? []).filter((c: any) => c.status === "FAIL");
     assert.deepStrictEqual(fails.map((c: any) => `${c.name}: ${c.detail}`), [], "no FAIL checks");

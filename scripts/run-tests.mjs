@@ -124,7 +124,10 @@ if (invokedDirectly) {
   const i = argv.indexOf("--log");
   const log = resolveLogPath(i !== -1 ? argv[i + 1] : undefined);
   // AB_TEST_FILES: absolute file paths, ":"-separated (the suite's own CLI test).
+  // Positional args ending in .test.ts (relative or absolute) restrict the run
+  // to those files, so a gate can target one suite without the env var.
   const picked = (process.env.AB_TEST_FILES ?? "").split(path.delimiter).filter((f) => f && f.endsWith(".test.ts"));
-  const files = picked.length > 0 ? picked : readdirSync("test").filter((n) => n.endsWith(".test.ts")).sort().map((n) => `test/${n}`);
+  const positional = argv.filter((a) => a.endsWith(".test.ts"));
+  const files = picked.length > 0 ? picked : positional.length > 0 ? positional : readdirSync("test").filter((n) => n.endsWith(".test.ts")).sort().map((n) => `test/${n}`);
   process.exit(runTestFiles(files, { log }).status);
 }
