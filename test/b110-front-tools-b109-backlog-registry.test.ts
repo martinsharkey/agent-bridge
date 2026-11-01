@@ -17,7 +17,7 @@
 // resolveBinary.cjs, postuninstall.cjs), and its alwaysAllow must equal the
 // server's real tools/list at the pinned version, recorded as a fixture
 // captured from the running server (never recall).
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -72,8 +72,10 @@ describe("#110: the front advertises exactly the bridge's tools", () => {
     fs.cpSync(path.join(root, "server", "build"), path.join(runtime, "server", "build"), { recursive: true });
     fs.cpSync(path.join(root, "server", "node_modules"), path.join(runtime, "server", "node_modules"), { recursive: true });
     fs.copyFileSync(path.join(root, "server", "package.json"), path.join(runtime, "server", "package.json"));
-    const { Client } = await import(path.join(SDK_ESM, "client", "index.js"));
-    const { StdioClientTransport } = await import(path.join(SDK_ESM, "client", "stdio.js"));
+    // Windows: a dynamic import needs a file:// URL, not a bare path
+    // (ERR_UNSUPPORTED_ESM_URL_SCHEME otherwise) — v0.7.5 defect 2, #122.
+    const { Client } = await import(pathToFileURL(path.join(SDK_ESM, "client", "index.js")).href);
+    const { StdioClientTransport } = await import(pathToFileURL(path.join(SDK_ESM, "client", "stdio.js")).href);
     const transport = new StdioClientTransport({ command: process.execPath, args: [FRONT, "--front-workspace", ws], stderr: "inherit" });
     const client = new Client({ name: "test-110", version: "1.0.0" });
     await client.connect(transport);
