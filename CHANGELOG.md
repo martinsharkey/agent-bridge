@@ -13,6 +13,7 @@ Changes:
 - **The bridge repairs hooks itself (#119).** doctor --fix and the doorbell repoint stale hooks and restore missing ones. init writes hooks by default (`--no-hooks` opts out). No message tells the owner to run a hook step. A config never moves to an older runtime, and doctor FAILs on a stale hook CLI or on a config pointing at an older runtime.
 - **A nested repo's worktree is pinned, not refused (#135).** A brief naming a worktree of a clone inside the workspace starts, pinned there. The worktree pin names both main checkouts. decide approves only git writes scoped with `git -C` to a worktree, and reads past `-C`.
 - An owner quote in the shared guide code no longer names a workspace.
+- **#128: the default-toolset self-heal picks the newest runtime by version number and ignores the updater's state files** (found while running the candidate in the lead workspace).
 
 ## 0.7.6 (2026-11-01) — the doorbell starts again under the 0.7.4/0.7.5 extension
 
