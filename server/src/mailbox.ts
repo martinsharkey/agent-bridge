@@ -1066,11 +1066,6 @@ export function namedWorktree(text: string): { worktree: string; main: string } 
   return null;
 }
 
-/** Does `text` name exactly `folder` (not a path under it)? */
-function namesFolder(text: string, folder: string): boolean {
-  return rawPaths(text).some((p) => samePath(p, folder));
-}
-
 /** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
 export function isMainCheckout(ws: string, folder: string): boolean {
   const layout = gitLayout(ws);
@@ -1103,20 +1098,23 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   if (!layout) return false;
   // The pending text must name the main checkout (the working folder).
   if (!containsPath(pendingText, layout.main)) return false;
-  // #135: a worktree inside the main folder (the workspace's own, or a nested
-  // clone's) is not the main checkout, unless the text also names it exactly.
-  if (namedWorktree(pendingText) && !namesFolder(pendingText, layout.main)) return false;
   // ...and hold a git write sub-command after ANY occurrence of the word
   // "git" (the prompt may read "Run git command in <dir>: git add -A", where
-  // the first "git" is prose and the command follows).
-  const lowered = pendingText.toLowerCase();
-  let at = lowered.indexOf("git");
-  while (at !== -1) {
-    const m = /([a-z-]+)/.exec(lowered.slice(at + 3));
-    if (m && GIT_WRITE_SUBCOMMANDS.has(m[1])) return true;
-    at = lowered.indexOf("git", at + 1);
+  // the first "git" is prose and the command follows). `git -C <dir>` is read
+  // past, so -C cannot hide the sub-command (#135).
+  let writes = 0;
+  let scoped = 0;
+  for (const m of pendingText.matchAll(/\bgit(?:\s+-C\s+("[^"]+"|'[^']+'|\S+))?\s+([A-Za-z-]+)/g)) {
+    if (!GIT_WRITE_SUBCOMMANDS.has(m[2].toLowerCase())) continue;
+    writes++;
+    // #135: Zoo's ask text does not show the command's cwd, so a worktree path
+    // that is merely mentioned proves nothing. Only a write explicitly scoped
+    // with `git -C <worktree>` (the workspace's own or a nested clone's) is
+    // known to run outside the main checkout.
+    const dir = m[1]?.replace(/^["']|["']$/g, "");
+    if (dir && path.isAbsolute(dir) && namedWorktree(dir)) scoped++;
   }
-  return false;
+  return writes > 0 && scoped < writes;
 }
 
 /**

@@ -7,8 +7,11 @@
 // would be refused at decide.
 //
 // Fixed: a named folder is resolved to its own repo. A worktree of any repo
-// (the workspace's or a nested one) is pinned, not refused; a main checkout,
-// the workspace's or a nested clone's, is still refused.
+// (the workspace's or a nested one) is pinned, not refused, and the pin names
+// both main checkouts; a main checkout, the workspace's or a nested clone's,
+// is still refused. At decide, Zoo's ask text does not show the cwd, so only
+// a git write scoped with `git -C <worktree>` is exempt; a write that merely
+// mentions a worktree path, or `git -C <main checkout>`, is still refused.
 //
 // Tests first: every test here was written before the fix and seen failing.
 // Every folder a test creates is removed in after() (#113, owner ruling
@@ -61,7 +64,7 @@ function initRepo(dir: string) {
 /**
  * The workspace repo at `main` with its own worktree `main/wt-a`, and a
  * separate clone nested inside it at `main/dev/inner` with ITS worktree at
- * `main/dev/inner-wt` (the Alaya layout: dev/agent-bridge and dev/agent-bridge-116).
+ * `main/dev/inner-wt` (a tool's clone at dev/<tool> with its worktree at dev/<tool>-<n>).
  */
 function nestedLayout() {
   const base = tmp("ab-135-");
@@ -163,7 +166,11 @@ describe("#135: a worktree of a nested repo is pinned, not refused as the main c
       await until(() => zoo.tasks.length === 1 || mb.transcript(ws, 50).some((m: any) => m.replyTo === req.id));
       assert.strictEqual(zoo.tasks.length, 1, `the task starts: ${JSON.stringify(mb.transcript(ws, 50).find((m: any) => m.replyTo === req.id)?.body)}`);
       assert.match(zoo.tasks[0], new RegExp(`WORKTREE PIN: work in ${escapeRe(l.nativeInnerWorktree)}`), "the task is pinned to the nested worktree");
-      assert.match(zoo.tasks[0], new RegExp(`main checkout \\(${escapeRe(l.nativeInner)}\\)`), "the pin forbids the nested repo's own main checkout");
+      assert.match(zoo.tasks[0], /Never work in, or run git in, the main checkouts? \(/, "the pin forbids the main checkouts");
+      const pin = zoo.tasks[0].slice(zoo.tasks[0].indexOf("WORKTREE PIN"));
+      assert.ok(pin.includes(l.nativeInner), "the pin names the nested clone's own main checkout");
+      // As a whole path: the workspace path is a prefix of the nested one.
+      assert.match(pin, new RegExp(`${escapeRe(fs.realpathSync.native(l.main))}(?![\\\\/\\w-])`), "the pin names the workspace's main checkout, where the owner's uncommitted work lives");
     } finally { ext.deactivate(); }
   });
 
@@ -201,32 +208,62 @@ describe("#135: a worktree of a nested repo is pinned, not refused as the main c
     } finally { ext.deactivate(); }
   });
 
+  // `command` may hold {dir} (the named folder) and {main} (the workspace's
+  // main checkout). Zoo's ask text does not show the command's cwd, so only a
+  // write scoped with `git -C <worktree>` proves where it runs.
   async function decideGit(dir: string, command: string) {
     const l = nestedLayout();
     const target = dir === "inner-wt" ? l.innerWorktree : dir === "wt-a" ? l.wsWorktree : dir === "inner" ? l.inner : l.main;
+    command = command.split("{dir}").join(target).split("{main}").join(l.main);
     const h = await start(l.main);
     // A neutral brief, so the decide guard is tested apart from the start guard.
     const req = h.mb.sendMessage(h.ws, "claude", "zoo", "do the thing");
     await until(() => h.zoo.tasks.length === 1);
     await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "inflight-zoo.json")));
-    const text = `Run git command in ${target}: ${command}`;
+    // dir "none": the ask text is the bare command, with no folder in prose.
+    const text = dir === "none" ? command : `Run git command in ${target}: ${command}`;
     h.zoo.ask("task-1", "tool", text);
     await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "approval-zoo.json")));
     const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", h.mb.approvalHash("tool", text), "go ahead");
     return { h, r };
   }
 
-  it("decide approve on a git write in a nested repo's worktree is applied", { timeout: 20000 }, async () => {
-    const { h, r } = await decideGit("inner-wt", "git add file.txt");
+  it("decide approve on a git write scoped to a nested repo's worktree (git -C) is applied", { timeout: 20000 }, async () => {
+    const { h, r } = await decideGit("inner-wt", "git -C {dir} add file.txt");
     try {
       assert.strictEqual(r.applied, true, r.result);
     } finally { h.ext.deactivate(); }
   });
 
-  it("decide approve on a git write in the workspace repo's own worktree is applied", { timeout: 20000 }, async () => {
-    const { h, r } = await decideGit("wt-a", "git commit -m fix");
+  it("decide approve on a git write scoped to the workspace repo's own worktree (git -C) is applied", { timeout: 20000 }, async () => {
+    const { h, r } = await decideGit("wt-a", "git -C {dir} commit -m fix");
     try {
       assert.strictEqual(r.applied, true, r.result);
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("decide approve on a git write that only MENTIONS a worktree path is still refused", { timeout: 20000 }, async () => {
+    const { h, r } = await decideGit("none", "git add {main}/dev/inner-wt/file.txt");
+    try {
+      assert.strictEqual(r.applied, false, "a path argument proves nothing about the cwd");
+      assert.match(r.result, /main checkout/i);
+      assert.strictEqual(h.zoo.pressed.length, 0, "nothing was pressed");
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("decide approve on git -C <main checkout> with a write is refused", { timeout: 20000 }, async () => {
+    const { h, r } = await decideGit("main", "git -C {dir} reset --hard");
+    try {
+      assert.strictEqual(r.applied, false, "-C must not hide the write sub-command");
+      assert.match(r.result, /main checkout/i);
+      assert.strictEqual(h.zoo.pressed.length, 0, "nothing was pressed");
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("a mix of a scoped write and an unscoped write is refused", { timeout: 20000 }, async () => {
+    const { h, r } = await decideGit("inner-wt", "git -C {dir} add file.txt; git -C {main} commit -m x");
+    try {
+      assert.strictEqual(r.applied, false, "every write must be scoped to a worktree");
     } finally { h.ext.deactivate(); }
   });
 

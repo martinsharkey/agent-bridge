@@ -1151,8 +1151,13 @@ async function start(ctx) {
         // the pin states the worktree AND the main checkout it must never run
         // in, so the model cannot read "work in the workspace" as permission
         // to run git in the main folder.
+        // #135: a nested clone's worktree has two main checkouts to stay out
+        // of — the workspace's (the owner's uncommitted work) and the clone's.
+        const mains98 = pin98 && pinMain98 !== layout98.main
+          ? `the main checkouts (${layout98.main} and ${pinMain98})`
+          : `the main checkout (${pinMain98})`;
         const pin98Text = pin98
-          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, the main checkout (${pinMain98}); the owner's uncommitted work lives there. `
+          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, ${mains98}; the owner's uncommitted work lives there. `
           : "";
         // #95: every worker task preamble points at the generated GUIDE — the
         // workspace's tools (the board), the rules and the ADLC process — so a
