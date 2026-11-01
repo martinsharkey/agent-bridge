@@ -825,10 +825,58 @@ async function start(ctx) {
     const jr = (kind, input) => {
       try { mb.appendJournal(ws, SEAT, { kind, source: "bridge", ...input }); } catch {}
     };
+    // #97: the ask kinds whose prompt is a human approval (the same list the
+    // message handler records, named once here so every #97 path shares it).
+    const APPROVAL_ASKS = ["tool", "command", "use_mcp_server", "browser_action_launch"];
+    // #97: record a message (event or ui-log read) as the pending approval.
+    function recordApprovalAsk97(message) {
+      const wasPending = Boolean(current.pendingApproval);
+      current.pendingApproval = { kind: message.ask, detail: message.text ?? "" };
+      if (!wasPending) {
+        current.approvalSince = Date.now();
+        jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+      }
+      recordPendingApproval();
+    }
+    // #97 (seen live, 2026-11-01): the message event can miss an approval ask
+    // — after a decide-approve the NEXT ask goes unrecorded, and sometimes the
+    // first ask of a task does too, while the ask IS the task's last ui
+    // message. While a tracked task waits with no pendingApproval, re-read its
+    // ui messages through the host API (getTaskUiMessages / getTaskMessages,
+    // feature-detected — observed Zoo API, docs/zoo-api-observed.md O8 shows
+    // the task's ui messages are loadable per task) and record an
+    // approval-kind ask as the last message.
+    async function recaptureAsk97() {
+      if (!current || !current.taskId || current.pendingApproval || current.question) return;
+      let msgs;
+      try {
+        if (typeof api.getTaskUiMessages === "function") msgs = await api.getTaskUiMessages(current.taskId);
+        else if (typeof api.getTaskMessages === "function") msgs = await api.getTaskMessages(current.taskId);
+      } catch { return; }
+      if (!Array.isArray(msgs) || msgs.length === 0) return;
+      const last = msgs[msgs.length - 1];
+      if (!last || last.type !== "ask" || !APPROVAL_ASKS.includes(last.ask)) return;
+      recordApprovalAsk97(last);
+      if (!current.waitingSince) current.waitingSince = Date.now();
+      log(`recaptured a missed approval ask for task ${current.taskId} from the ui log (${last.ask})`);
+    }
     on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message) return;
-      if (message.partial) {
+      // #97: an approval-kind ask is recorded even while its text is still
+      // streaming (partial) — the ask itself is the wait, and a partial ask
+      // was previously ignored outright (one recorded miss). Non-ask partials
+      // keep the v0.6.7 behaviour below.
+      if (message.partial && !(message.type === "ask" && APPROVAL_ASKS.includes(message.ask))) {
         current.lastAt = Date.now();
+        // #97 (the press race): partial output of the PRESSED command can
+        // arrive after the NEXT ask was recorded; the v0.6.7 clearing wiped
+        // that new ask's record. An ask recorded AFTER our own press is kept
+        // — the task going active again (taskActive) clears it when the host
+        // really answered the ask itself.
+        if (current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
+          log(`pending approval kept: task ${taskId} streaming output after a pressed approval (press race, #97)`);
+          return;
+        }
         if (current.pendingApproval) {
           current.pendingApproval = null;
           current.approvalSince = null;
@@ -844,17 +892,27 @@ async function start(ctx) {
       // #48: the last non-partial message text seen for the task — the
       // fallback alert names it when no ask was captured.
       if (message.text) current.lastSeenText = String(message.text);
-      if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
-        jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+      if (message.type === "ask" && APPROVAL_ASKS.includes(message.ask)) {
+        recordApprovalAsk97(message);
+      } else {
+        // #97 (the press race, seen live): after a decide press, late partial
+        // output of the PRESSED command arrives while the next ask is already
+        // recorded; the v0.6.7 clearing below wiped that new ask's record.
+        // Output that is merely late does not clear an ask that was recorded
+        // AFTER the press — only output newer than the recorded ask does,
+        // and an ask recorded later always wins.
+        const isSay = message.type === "say";
+        if (isSay && current.pendingApproval && current.approvalPressedAt && (current.approvalSince ?? 0) > current.approvalPressedAt) {
+          // output right after our own press: the pressed command running —
+          // keep the (possibly newer) record; the host going active again
+          // already cleared the pressed one.
+          log(`pending approval kept: task ${taskId} output after a pressed approval (press race, #97)`);
+          return;
+        }
+        current.pendingApproval = null;
+        current.approvalSince = null;
+        recordPendingApproval();
       }
-      const wasPending = Boolean(current.pendingApproval);
-      current.pendingApproval =
-        message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
-          ? { kind: message.ask, detail: message.text ?? "" }
-          : null;
-      if (current.pendingApproval && !wasPending) current.approvalSince = Date.now();
-      if (!current.pendingApproval) current.approvalSince = null;
-      recordPendingApproval();
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
       if (message.type === "ask" && message.ask === "followup" && !current.question) {
@@ -1061,6 +1119,12 @@ async function start(ctx) {
             }
           } catch {}
           await applyDecision();
+          // #97: re-read the task's ui messages for a missed approval ask
+          // (the live failure: the ask is in the host's own task log but the
+          // message event never reached the doorbell). Recaptured here on
+          // every periodic check that sees the request waiting with no
+          // pendingApproval, and before the not-captured alert below.
+          await recaptureAsk97();
           // #108: the watchdog checks progress before the approval wait, so
           // both alerts can quote the same prompt.
           runWatchdog();
