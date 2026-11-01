@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.6 (2026-11-01) — the doorbell starts again under the 0.7.4/0.7.5 extension
+
+Urgent patch. It touches the shim, so a Windows run of the shim tests comes before the tag.
+
+**Lead actions:**
+- Since the 0.7.4 extension, the worker windows in your workspace have had no doorbell: `agents` shows the worker offline, and briefs aren't delivered. The automatic update runs inside the doorbell, so this release has to be pulled in once with "Agent Bridge: Check for updates" from the command palette in any window, then a window reload. After that, check that `agents` shows the worker alive, and re-send its brief.
+
+Changes:
+- **The doorbell no longer fails to start (#130).** The 0.7.4 shim registered "Check for updates" and "Show status" before loading the workspace doorbell, which registers the same command ids. VS Code throws on a duplicate id, so every doorbell's start() threw and the window was left with none. The shim now registers its palette commands only while the window is idle. The doorbell skips an id that's already registered, rather than throwing.
+- The idle window (#86) had the same clash with the idle doorbell's updater, and that's fixed too.
+
 ## 0.7.5 (2026-11-01) — v0.7.4 installs on Windows
 
 Patch. Windows runs before the tag, because it fixes checkout bytes on Windows.
