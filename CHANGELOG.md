@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.4 (2026-11-01) — installable from 0.7.2, a ready workspace on first install, the watchdog
+
+Minor tier: it doesn't touch the updater, the shim or the front, so the full suite runs on Node 24 and 20.12.2, plus a full run in a clean clone at a release tag with no terms file (#121).
+
+**Lead actions:**
+- Install this release in place of 0.7.3. A 0.7.2 updater can't install 0.7.3 (#121); it can install this one.
+- After the update, run `agent-bridge doctor` and check that the toolset line names the Backlog.md board and that `.agent-bridge/GUIDE.md` exists.
+- Read rules/worker-commands.md revision 8, §6: GitHub limits are for workers. Leads manage their workspace's issues and PRs, and agent-bridge's, by default.
+
+Changes:
+- **v0.7.3 can now be installed from 0.7.2 (#121):** a 0.7.2 updater runs the full suite in staging, and the client-terms scan failed there because a consumer has no terms file. On a commit that is exactly a release tag, the scan now passes with a visible note (it ran at the release gate). On any untagged commit, a missing terms file still FAILs (#96).
+- **A ready workspace on first install (#95):** Backlog.md is part of the default toolset and installs without a profile. init and the session-start self-heal install the default toolset and the shared library (#85: owner rules, the worker-command rulebook, the ADLC process) and generate `.agent-bridge/GUIDE.md`: what is installed, how to use it, the rules, and where the plan and backlog live. doctor shows the toolset and the guide.
+- **init writes hooks only with `--hooks` (#111),** the owner's action, matching doctor. Without it, init prints the one line the owner runs. A workspace with a missing or empty runtime is repaired from a release, or init exits non-zero with the reason before writing anything.
+- **The watchdog (#108):** an in-flight request with no progress for `watchdog.noProgressMinutes` (default 10) alerts the issuer and the live lead once, quoting a waiting prompt and its approvalHash so `decide` can answer it. The queue shows each entry's age, and `agents`/`status` show the last progress.
+- **doctor names the host's always-allow toggle (#110)** as the cause when Zoo rewrites the project MCP config, and **the registry's Backlog.md entry (#109)** carries the real 1.55.3 tool list.
+- **doctor's ipc-vars check gives the Windows fix on Windows.**
+- **Worker-command rulebook revision 8:** §6 says the GitHub limits are for workers, and leads manage issues and PRs by default (owner ruling 2026-11-01; sha256 56ec04b3…, approved by the owner).
+- **Tests:** the #95 tests no longer depend on the extension installed on the machine. `run-tests.mjs` honours positional test files.
+
 ## 0.7.3 (2026-10-31) — the owner's controls: approved worker commands, the data-loss guard, workspace-only workers, update and reload on request
 
 Touches the updater, the front end and the shim, so it gets the major test tier: the full suite on Node 24 and 20.12.2 and a Windows run before the tag (docs/process/adlc.md).
