@@ -593,7 +593,7 @@ server.registerTool(
   "queue",
   {
     description:
-      "List a worker seat's queue of waiting requests (id, from, preview, order). " +
+      "List a worker seat's queue of waiting requests (id, from, preview, order, ageMinutes since it started waiting). " +
       "You may list a seat's queue when you may interrupt it, or when it is your own queue.",
     inputSchema: {
       seat: z.string().describe("The seat whose queue to list"),

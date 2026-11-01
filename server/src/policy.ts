@@ -67,6 +67,12 @@ export interface Policy {
    */
   lease?: { stepMinutes?: number; approvalMinutes?: number };
   /**
+   * #108: the watchdog. A request in flight with no progress signal for
+   * `noProgressMinutes` alerts the lead and the issuer once (repeating at
+   * most every noProgressMinutes×3). Default 10.
+   */
+  watchdog?: { noProgressMinutes?: number };
+  /**
    * #59: who may interrupt a worker seat (stop its task, control its queue).
    * The key is the seat that may be interrupted; the list holds the seats (and
    * roles) that may interrupt it. The policy `lead` may interrupt every seat;
@@ -113,7 +119,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -217,6 +223,18 @@ export function validatePolicy(raw: unknown): Policy {
     const approval = minutes("approvalMinutes");
     if (approval !== undefined) lease.approvalMinutes = approval;
     out.lease = lease;
+  }
+  if (p.watchdog !== undefined) {
+    if (typeof p.watchdog !== "object" || p.watchdog === null || Array.isArray(p.watchdog)) throw new Error("watchdog must be an object with noProgressMinutes");
+    const w = p.watchdog as Record<string, unknown>;
+    for (const key of Object.keys(w)) if (key !== "noProgressMinutes") throw new Error(`watchdog.${key} is not a known policy key (expected noProgressMinutes)`);
+    const outW: NonNullable<Policy["watchdog"]> = {};
+    if (w.noProgressMinutes !== undefined) {
+      const v = w.noProgressMinutes;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error("watchdog.noProgressMinutes must be a positive number of minutes");
+      outW.noProgressMinutes = v;
+    }
+    out.watchdog = outW;
   }
   if (p.approvals !== undefined) {
     if (typeof p.approvals !== "object" || p.approvals === null || Array.isArray(p.approvals)) throw new Error("approvals must be an object with ownerOnly");

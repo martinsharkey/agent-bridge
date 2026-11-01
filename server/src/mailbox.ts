@@ -144,8 +144,12 @@ export interface AgentInfo {
    * The seat's in-flight request, if any (#76): the request id, the host task
    * id, and the age in minutes since the task started. Reported by the seat's
    * heartbeat from its persisted inflight file; never persisted itself.
+   * #108 adds lastProgressMinutesAgo: minutes since the doorbell last saw a
+   * progress signal (host message, tool call, journal step or answered
+   * prompt) — the heartbeat's live value, so `agents` and `status` can say
+   * "last progress <n> min ago".
    */
-  inflight?: { requestId: string; taskId: string; ageMinutes?: number };
+  inflight?: { requestId: string; taskId: string; ageMinutes?: number; lastProgressMinutesAgo?: number };
   /**
    * #93/#103: the server script this seat's process runs from, as the config
    * that launched it named it (resolved to an absolute path at heartbeat
@@ -1387,7 +1391,7 @@ export function bridgeStatus(ws: string): BridgeStatus {
   } catch { /* no state yet */ }
   const updateCheckWaiting = fs.existsSync(updateCheckFile(ws));
   // The seats with their doorbell state, from the mailbox's own records.
-  const seats = listAgents(ws).map((a) => ({ name: a.name, alive: !!a.alive, ...(a.doorbell ? { doorbell: a.doorbell } : {}), ...(a.product ? { product: a.product } : {}) }));
+  const seats = listAgents(ws).map((a) => ({ name: a.name, alive: !!a.alive, ...(a.doorbell ? { doorbell: a.doorbell } : {}), ...(a.product ? { product: a.product } : {}), ...(a.inflight ? { inflight: a.inflight } : {}) }));
   const pr = loadPolicy(ws);
   const cHash = pr.error ? undefined : commandsHash(pr.policy);
   // The server's version, from server/package.json (the same source
@@ -1478,6 +1482,8 @@ export interface QueueEntry {
   preview: string;
   subject?: string;
   queuePriority?: number;
+  /** #108: minutes this request has waited in the queue (from ts, never persisted). */
+  ageMinutes: number;
 }
 
 /** List a seat's queue. The interrupters, and the seat itself, may see it. */
@@ -1494,6 +1500,8 @@ export function listQueue(ws: string, by: string, seat: string): QueueEntry[] {
     to: m.to,
     ts: m.ts,
     preview: m.body.slice(0, 200),
+    // #108: the queue's age — how long each waiting request has waited.
+    ageMinutes: Math.max(0, Math.round((Date.now() - new Date(m.ts).getTime()) / 60000)),
     ...(m.subject ? { subject: m.subject } : {}),
     ...(m.queuePriority !== undefined ? { queuePriority: m.queuePriority } : {}),
   }));

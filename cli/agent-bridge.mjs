@@ -993,7 +993,7 @@ else if (cmd === "watch") {
   })();
   // #84: a seat kept alive only by its MCP server shows "doorbell idle" — it
   // cannot be woken, which the old "live" hid.
-  const agents = mb.listAgents(ws, { doorbellSeats }).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.doorbell === "idle" ? " [doorbell idle]" : ""}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})]` : ""}`).join("; ") || "none yet";
+  const agents = mb.listAgents(ws, { doorbellSeats }).map((a) => `${a.name} (${[a.product ?? a.host ?? "unknown", model(a)].join(", ")}) ${a.stale ? "STALE (missed its own heartbeats)" : a.alive ? "live" : "offline"}${a.doorbell === "idle" ? " [doorbell idle]" : ""}${a.inbox && a.inbox !== "attached" ? ` [inbox ${a.inbox}]` : ""}${a.inflight ? ` [in-flight ${a.inflight.requestId} (${a.inflight.taskId}${typeof a.inflight.ageMinutes === "number" ? `, ${a.inflight.ageMinutes} min` : ""})${typeof a.inflight.lastProgressMinutesAgo === "number" ? ` [last progress ${a.inflight.lastProgressMinutesAgo} min ago]` : ""}]` : ""}`).join("; ") || "none yet";
   // #51: the Claude seat comes from policy or the registry, never a guess.
   // With no AGENT_BRIDGE_NAME: policy lead, else the claude-code-hooks host's
   // defaultSeat, else the first roo-family defaultSeat, else "<seat>".

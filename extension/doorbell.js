@@ -629,7 +629,14 @@ async function start(ctx) {
       try { saved = JSON.parse(fs.readFileSync(inflightFile, "utf8")); } catch { return undefined; }
       if (!saved || !saved.msgId || !saved.taskId) return undefined;
       const ageMinutes = typeof saved.startedAt === "number" ? Math.max(0, Math.round((Date.now() - saved.startedAt) / 60000)) : undefined;
-      return { requestId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}) };
+      // #108: minutes since the last progress signal, so `agents` and
+      // `status` can say "last progress <n> min ago" — the live value from
+      // the doorbell's own tracking (lastAt is every host message, and the
+      // message handler resets it on each event).
+      const lastProgressMinutesAgo = current && current.msg && current.msg.id === saved.msgId && typeof current.lastAt === "number"
+        ? Math.max(0, Math.round((Date.now() - current.lastAt) / 60000))
+        : undefined;
+      return { requestId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}), ...(lastProgressMinutesAgo !== undefined ? { lastProgressMinutesAgo } : {}) };
     }
     const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
     const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
@@ -874,6 +881,57 @@ async function start(ctx) {
       out.appendLine(`[${new Date().toISOString()}] [${SEAT}] ${s}`);
     }
 
+    // #108: the watchdog. For each request in flight it tracks the time of
+    // the last progress signal — current.lastAt, which every host message
+    // and taskActive event resets (the message handler at 'message' below
+    // sets it, and so does taskActive). After N minutes with no progress it
+    // alerts the LEAD and the issuer once, quoting the waiting prompt and
+    // its approvalHash when there is one (so decide can answer it), or the
+    // last activity when there isn't; it repeats at most every N×3 minutes.
+    // The owner channel (#55) gets it when no lead is live. N comes from
+    // policy `watchdog.noProgressMinutes`, default 10.
+    const WATCHDOG_MS = () => {
+      const pol = (policyFor(ws) || {}).watchdog || {};
+      const m = Number(pol.noProgressMinutes ?? 10);
+      return (Number.isFinite(m) && m > 0 ? m : 10) * 60_000;
+    };
+    const watchdogLastAlert = new Map(); // msg id -> ms of the last alert
+    function runWatchdog() {
+      if (!current || !current.msg) return;
+      // The same progress definition the lease uses: lastAt is every host
+      // event; an answered prompt (question) is progress; a pending approval
+      // waits on a human, so its stall is the lease's business, not the
+      // watchdog's — but the watchdog still quotes it.
+      if (current.question) return;
+      const N = WATCHDOG_MS();
+      const idleMs = Date.now() - (current.lastAt ?? Date.now());
+      if (idleMs <= N) return;
+      const lastAlert = watchdogLastAlert.get(current.msg.id) ?? 0;
+      if (Date.now() - lastAlert < N * 3) return; // at most every N×3 minutes
+      watchdogLastAlert.set(current.msg.id, Date.now());
+      const mins = Math.round(idleMs / 60000);
+      const hash = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
+      const waiting = current.pendingApproval
+        ? `waiting on a human approval (${current.pendingApproval.kind})${current.pendingApproval.detail ? `: ${current.pendingApproval.detail.slice(0, 400)}` : ""}${hash ? ` (approvalHash ${hash})` : ""}`
+        : current.lastSeenText
+          ? `last activity: ${String(current.lastSeenText).slice(0, 400)}`
+          : `no host message seen (task ${current.taskId ?? "unknown"})`;
+      const line = `${SEAT} no progress for ${mins} min on <${current.msg.id}> (from ${current.msg.from}); ${waiting}`;
+      // The issuer and the lead each get it once per window; the owner
+      // channel (#55) gets it when no lead is live.
+      try { mb.sendMessage(ws, SEAT, current.msg.from, `${line}. If it should be moving, check on it, cancel it, or answer the prompt.`, { subject: `${SEAT}-watchdog`, ...(hash ? { approvalHash: hash } : {}) }); } catch {}
+      const pol = policyFor(ws) || {};
+      const lead = pol.lead;
+      let leadLive = false;
+      if (lead) {
+        try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
+        if (leadLive && lead !== current.msg.from) {
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: interrupt it, or answer the prompt.`, { subject: `${SEAT}-watchdog` }); } catch {}
+        }
+      }
+      if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
+      log(`watchdog: ${line}`);
+    }
     // #45: requests held by a live host task. First tick that sees a held
     // request records when; after HELD_NOTICE_MS the requester is told ONCE
     // (heldNotified per message id) that their request is queued.
@@ -946,6 +1004,9 @@ async function start(ctx) {
             }
           } catch {}
           await applyDecision();
+          // #108: the watchdog checks progress before the approval wait, so
+          // both alerts can quote the same prompt.
+          runWatchdog();
           const APPROVAL_NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
           if (since && !current.question && !current.approvalNotified && Date.now() - since > APPROVAL_NOTIFY_MS) {
