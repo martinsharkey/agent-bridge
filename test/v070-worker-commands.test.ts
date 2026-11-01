@@ -1,5 +1,5 @@
 // #62 (brief v070-apply-worker-commands): the owner-approved worker-command
-// rulebook rules/worker-commands.md (rev 7, sha256 a5a7fa6a…) becomes a
+// rulebook rules/worker-commands.md (rev 8, sha256 56ec04b3…) becomes a
 // machine-readable list, a per-workspace effective list, doctor refusal
 // checks, and the doorbell's application through startNewTask configuration.
 //
@@ -28,7 +28,7 @@ const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 // --- 1: the machine-readable list cannot drift from the approved rulebook ---
 
 describe("#62 v070: rules/worker-commands.json matches the approved rulebook", () => {
-  it("the rulebook's sha256 is still the approved a5a7fa6a…", () => {
+  it("the rulebook's sha256 is still the approved 56ec04b3… (rev 8)", () => {
     const sha = createHash("sha256").update(fs.readFileSync(path.join(root, "rules", "worker-commands.md"))).digest("hex");
     assert.strictEqual(sha, RULEBOOK_SHA256, "the rulebook changed: the owner must re-approve before the JSON can be trusted");
   });

@@ -449,8 +449,8 @@ export function commandsHash(policy: Policy | undefined): string | undefined {
 
 // --- #62 (v070 brief): the owner-approved worker-command list ---------------
 
-/** The rulebook revision this build implements: rules/worker-commands.md, approved by the owner 2026-10-31. */
-export const RULEBOOK_SHA256 = "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada";
+/** The rulebook revision this build implements: rules/worker-commands.md revision 8, approved by the owner 2026-11-01 (revision 7: 2026-10-31). */
+export const RULEBOOK_SHA256 = "56ec04b33db8f18480af42a17d74644e5478a55bfdd1a335dab845ba923145cd";
 
 /** The bare-command §2 entries that forbid only the command with no arguments (rulebook §8). */
 const BARE_DENY = new Set(["git", "python", "powershell", "node"]);

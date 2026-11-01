@@ -7,6 +7,8 @@
 - On installs: "This is a rule that needs to be aligned with all other agents and should be agreed with Bob briefcase and written into the agent bridge rules".
 - On GitHub comments and network calls: "Only if it is GitHub repo you are managing … We should be managing this via backlog md. Again the [agent] bridge should include these instructions and you should[n']t be asking me".
 
+**The owner's words (2026-11-01, given directly to the agent-bridge lead), on leads and GitHub:** "I never stopped leads posting on GitHub. They are all supposed to be managing this as part of their lead role by default." and "You can tell all agents for me that they are allowed. They had all been doing it for me the entire time including agentic squad so I don't know why they stopped."
+
 ## 1. Who is who, and when these rules apply
 - **Worker:** a seat that implements, for example Zoo.
 - **Lead:** the seat named `lead` in the workspace's `policy.json`.
@@ -65,10 +67,11 @@ A worker never commits, or changes branches, on its own say-so. These commands a
 
 ## 6. Network and public posting
 - **GitHub comments, issues and PRs:**
-  - Allowed on a repository the workspace's lead manages, listed in its `policy.json` as `managedRepos`.
+  - **These limits are for workers.** This rulebook governs worker commands. It never limits a lead. Managing GitHub issues and PRs is part of every lead's role by default (owner, 2026-11-01). That covers the workspace's own repositories and agent-bridge, where leads file, comment on, triage and review bridge issues. A lead posts on its own identity, signed.
+  - A worker may post on a repository the workspace's lead manages, listed in its `policy.json` as `managedRepos`.
   - A seat posts on its own identity, signed.
-  - On any other repository: forbidden.
-  - A workspace with no managed repository tracks its work in Backlog.md (the backlog-md bundle) and posts nothing to GitHub.
+  - A worker may not post on any other repository.
+  - In a workspace with no managed repository, workers track their work in Backlog.md (the backlog-md bundle) and post nothing to GitHub.
 - **`curl` and `wget`:** forbidden on the shared list. A workspace may allow a named local service, such as its own RAG hub on `127.0.0.1`, in its own `policy.json`. Fetching outside sources is the lead's job (owner rules §5).
 
 ## 7. Before these rules are enforced
