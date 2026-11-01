@@ -1146,6 +1146,7 @@ async function start(ctx) {
         // told to name the worktree instead.
         const layout98 = mb.gitLayout ? mb.gitLayout(ws) : null;
         let pin98 = null; // the worktree the request names, when it names one
+        let pinMain98 = layout98 ? layout98.main : null; // that worktree's own main checkout
         if (layout98) {
           // The policy read here is the same file the worker instructions
           // come from below; unset git means "not none", so the guard holds.
@@ -1158,8 +1159,14 @@ async function start(ctx) {
           const has98 = typeof mb.containsPath === "function" ? mb.containsPath : containsPath98;
           const namesMain = has98(next.body, layout98.main);
           const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
+          // #135: a worktree of a NESTED clone inside the workspace is not in
+          // the workspace repo's list; git resolves it to its own repo.
+          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body) : null;
           if (namedWorktree) {
             pin98 = namedWorktree;
+          } else if (nested135) {
+            pin98 = nested135.worktree;
+            pinMain98 = nested135.main;
           } else if (namesMain && pol98WorkerGit !== "none") {
             try {
               mb.replyTo(ws, SEAT, next.id,
@@ -1184,8 +1191,13 @@ async function start(ctx) {
         // the pin states the worktree AND the main checkout it must never run
         // in, so the model cannot read "work in the workspace" as permission
         // to run git in the main folder.
+        // #135: a nested clone's worktree has two main checkouts to stay out
+        // of — the workspace's (the owner's uncommitted work) and the clone's.
+        const mains98 = pin98 && pinMain98 !== layout98.main
+          ? `the main checkouts (${layout98.main} and ${pinMain98})`
+          : `the main checkout (${pinMain98})`;
         const pin98Text = pin98
-          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, the main checkout (${layout98.main}); the owner's uncommitted work lives there. `
+          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, ${mains98}; the owner's uncommitted work lives there. `
           : "";
         // #95: every worker task preamble points at the generated GUIDE — the
         // workspace's tools (the board), the rules and the ADLC process — so a

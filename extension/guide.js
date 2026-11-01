@@ -1,8 +1,8 @@
 // Agent Bridge: the generated workspace guide (#95).
 //
 // Owner, 2026-10-31: "The bridge is not enabling the environment tools on
-// first deployment and agents don't know what they are supposed to do. Alaya
-// had no [idea] about backlog md."
+// first deployment and agents don't know what they are supposed to do.
+// [one workspace's lead] had no [idea] about backlog md."
 //
 // .agent-bridge/GUIDE.md is BRIDGE-OWNED AND GENERATED: written by init and
 // doctor --fix from the installed toolset, so it is always current; a hand
