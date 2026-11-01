@@ -34,7 +34,7 @@ const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents, doorbellState } from "./mailbox.js";
 // SDK-free (front-state, not front: doctor must load in a tree without
 // server/node_modules — a temp repo, a stripped install).
-import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
+import { newestRuntimeRelease, readFrontState, frontStateFile, cmpVersions } from "./front-state.js";
 export { frontStateFile };
 import { readFileSync } from "node:fs";
 
@@ -293,6 +293,157 @@ export function checkMcpConfigs(
     return fail("mcp-configs", `${entries.length} agent-bridge config(s); ${problems.length} problem(s)`, `fix or regenerate: ${problems.join("; ")} (agent-bridge init rewrites them)`);
   }
   return ok("mcp-configs", `${entries.length} agent-bridge config(s) resolve: ${[...new Set(entries.map((e) => path.relative(ws, e.file)))].join(", ")}`);
+}
+
+// --- #119: runtime versions in configs and hooks ----------------------------
+
+/**
+ * #119 point 2: every MCP config must point at the NEWEST runtime installed
+ * under .agent-bridge/runtime/ (or exactly at a `runtime.pin` in policy — the
+ * pin is the only way an older version is held). A config on an older runtime
+ * is a downgrade: it is how a stale home CLI's self-heal left the workspace
+ * (issue #119), and it FAILs with the fix. Reuses cmpVersions from
+ * front-state.ts (never a second comparator) and findMcpEntries' registry
+ * shape, comparing the version the config names through a
+ * `/runtime/<version>/` segment against the newest installed folder.
+ */
+export function checkMcpConfigVersions(ws: string, root?: string): CheckResult {
+  const installed = installedRuntimeVersions(ws);
+  if (installed.length === 0) {
+    return ok("mcp-config-versions", "no runtime installed in this workspace; nothing to compare");
+  }
+  const newest = installed[installed.length - 1];
+  const pin = (() => {
+    try {
+      const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+      return pol?.runtime?.pin && /^\d+\.\d+\.\d+$/.test(pol.runtime.pin) ? pol.runtime.pin : null;
+    } catch {
+      return null;
+    }
+  })();
+  const entries = findMcpEntries(ws, root);
+  const stale: string[] = [];
+  for (const e of entries) {
+    const v = runtimeVersionInArgs(e.args);
+    if (!v) continue; // no version segment: a path shape the other checks cover
+    if (pin ? v === pin : v === newest) continue;
+    stale.push(`${path.relative(ws, e.file)} points at runtime ${v} (newest installed ${newest}${pin ? `, runtime.pin ${pin}` : ""})`);
+  }
+  if (stale.length > 0) {
+    const why = pin
+      ? `the pin (${pin}) is the version every config must name`
+      : `holding a workspace at an older release is a policy pin (runtime.pin), never a config edit`;
+    return fail(
+      "mcp-config-versions",
+      `${stale.length} of ${entries.length} agent-bridge config(s) on an older runtime: ${stale.join("; ")}`,
+      `run agent-bridge doctor --fix to repoint every config at runtime ${pin ?? newest}; ${why}`,
+    );
+  }
+  return ok("mcp-config-versions", `${entries.length} config(s) point at runtime ${pin ?? newest} (${pin ? `runtime.pin ${pin}` : "the newest installed"})`);
+}
+
+/**
+ * #119 point 1: every host with a hooksPath must run the workspace runtime's
+ * CLI in its hook commands — the path cliFor() builds,
+ * <workspace>/.agent-bridge/runtime/<newest-or-pin>/cli/agent-bridge.mjs (the
+ * CLI's own variable for its workspace: ${CLAUDE_PROJECT_DIR} for the
+ * claude-code-hooks API, "." for the bob api). A hook running any other
+ * agent-bridge CLI — a stale home copy (0.6.1), an older runtime — FAILs,
+ * naming the hook file and the command: that hook's self-heal runs the OLD
+ * code (the #119 downgrade). The fix is the owner-only
+ * `agent-bridge doctor --fix --hooks` (rules §9: hooks change only from the
+ * owner). Commands that are not agent-bridge CLI calls are the host's own and
+ * are never judged here.
+ */
+export function checkHooksRuntime(ws: string, root?: string): CheckResult {
+  const hosts = workspaceRegistry(ws, root).hosts.filter((h) => h.hooksPath);
+  if (hosts.length === 0) return ok("hooks-runtime", "no host with a hooks file registered here");
+  const installed = installedRuntimeVersions(ws);
+  const target = (() => {
+    if (installed.length === 0) return null;
+    try {
+      const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+      return pol?.runtime?.pin && installed.includes(pol.runtime.pin) ? pol.runtime.pin : installed[installed.length - 1];
+    } catch {
+      return installed[installed.length - 1];
+    }
+  })();
+  const stale: string[] = [];
+  let checked = 0;
+  for (const host of hosts) {
+    const file = path.join(ws, ...host.hooksPath!.split("/"));
+    let cfg: any;
+    try {
+      cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue; // no hooks file: the hooks-missing check covers it
+    }
+    // The variable the CLI's own hook writer uses for this host's workspace
+    // (writeHostHooks): the claude-code-hooks api's documented env var, else a
+    // plain relative path (the api schema value, never a seat).
+    const cliVar = host.api === "claude-code-hooks" ? "${CLAUDE_PROJECT_DIR}" : ".";
+    for (const ev of Object.keys(cfg.hooks ?? {})) {
+      for (const g of cfg.hooks[ev] ?? []) {
+        for (const h of g?.hooks ?? []) {
+          if (typeof h?.command !== "string" || !h.command.includes("agent-bridge")) continue;
+          if (!/agent-bridge(?:\.mjs)?\s+\w/.test(h.command) && !h.command.includes("agent-bridge.mjs")) continue;
+          checked++;
+          if (target && !h.command.includes(`.agent-bridge/runtime/${target}/cli/agent-bridge.mjs`)) {
+            stale.push(`${host.hooksPath}: "${h.command}" does not run the workspace runtime CLI (${cliVar}/.agent-bridge/runtime/${target}/cli/agent-bridge.mjs)`);
+          }
+        }
+      }
+    }
+  }
+  if (stale.length > 0) {
+    return fail(
+      "hooks-runtime",
+      `${stale.length} hook command(s) run a stale agent-bridge CLI: ${stale.join("; ")}`,
+      "run `agent-bridge doctor --fix --hooks` yourself (only the owner restores hooks): it rewrites every agent-bridge hook to the workspace runtime CLI",
+    );
+  }
+  return ok(
+    "hooks-runtime",
+    checked > 0
+      ? `${checked} agent-bridge hook command(s) run the workspace runtime CLI${target ? ` (runtime ${target})` : ""}`
+      : "no agent-bridge hook commands in this workspace's hook files",
+  );
+}
+
+/**
+ * The runtime versions installed under <ws>/.agent-bridge/runtime/ (folders
+ * with an agent-bridge package.json), oldest-first. The comparator is the
+ * front's own cmpVersions (front-state.ts), never a second one.
+ */
+function installedRuntimeVersions(ws: string): string[] {
+  const runtime = path.join(ws, ".agent-bridge", "runtime");
+  let versions: string[] = [];
+  try {
+    versions = fs
+      .readdirSync(runtime)
+      .filter((d) => {
+        if (d === "staging" || d === "previous" || !/^\d+\.\d+\.\d+$/.test(d)) return false;
+        try {
+          const p = JSON.parse(fs.readFileSync(path.join(runtime, d, "package.json"), "utf8")) as { name?: string };
+          return p?.name === "agent-bridge";
+        } catch {
+          return false;
+        }
+      })
+      .sort(cmpVersions);
+  } catch {
+    return [];
+  }
+  return versions;
+}
+
+/** The `<version>` in a `/runtime/<version>/` segment of an arg, if any. */
+function runtimeVersionInArgs(args: string[]): string | undefined {
+  for (const a of args) {
+    const m = /\/runtime\/(\d+\.\d+\.\d+)\//.exec(String(a));
+    if (m) return m[1];
+  }
+  return undefined;
 }
 
 // --- alwaysAllow, per configured host (registry-driven) --------------------
@@ -981,6 +1132,9 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkEnvironment(input.env ?? process.env),
     checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
     checkMcpConfigs(ws, input.repo),
+    // #119: the runtime versions the configs and hook commands actually use.
+    checkMcpConfigVersions(ws, input.repo),
+    checkHooksRuntime(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
     checkSeatServers(ws),
@@ -1093,6 +1247,32 @@ export function runDoctorFix(
     const serversKey = Object.keys(mutate)[0];
     const entryName = Object.keys(mutate[serversKey])[0];
     const existing = before?.[serversKey]?.[entryName];
+    // #119: the no-downgrade guard. The entry the repair would write points at
+    // the newest installed runtime (the caller's activeRuntimeVersion, the
+    // same target cliFor()/serverFor() build — ensureRuntime already prefers a
+    // `runtime.pin`). When the config on disk names a NEWER runtime than that
+    // target, rewriting it is the #119 downgrade (a stale CLI healing the
+    // workspace down to its own release): the config is left byte-identical
+    // and a WARN names what was kept and why. A `runtime.pin` is the only
+    // override and is applied upstream (ensureRuntime), so a pinned repair
+    // still converges the config to the pinned version — including its
+    // alwaysAllow — and never moves it to the newest.
+    const wantedVersion = runtimeVersionInArgs(((mutate[serversKey][entryName]?.args ?? []) as unknown[]).map(String));
+    if (wantedVersion && existing) {
+      let pin: string | null = null;
+      try {
+        const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+        pin = pol?.runtime?.pin && /^\d+\.\d+\.\d+$/.test(pol.runtime.pin) ? pol.runtime.pin : null;
+      } catch {
+        /* no policy: no pin */
+      }
+      const haveVersion = runtimeVersionInArgs(((existing.args ?? []) as unknown[]).map(String));
+      if (haveVersion && !pin && cmpVersions(haveVersion, wantedVersion) > 0) {
+        // Keep the newer entry: never rewrite down.
+        warns.push(`${file}: agent-bridge entry points at runtime ${haveVersion}, newer than the repair target ${wantedVersion} — left untouched; installing the runtime it names (or setting runtime.pin to ${haveVersion}) makes the repair converge (#119 no-downgrade guard)`);
+        continue;
+      }
+    }
     let changed = false;
     if (!existing) {
       changed = true;

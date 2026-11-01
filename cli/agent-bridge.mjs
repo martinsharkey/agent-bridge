@@ -108,6 +108,41 @@ const FRONT_WS_FLAG = "--front-workspace";
 // The CLI path written into hooks, workspace-relative.
 const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
 
+// #119: the runtimes installed in a workspace, NEWEST-first (the updater's
+// own comparator, never a second one), plus the policy `runtime.pin` when it
+// names one of them. One helper for init, the self-heal and the hook writer:
+// every config or hook the bridge writes points at the newest installed
+// runtime, and only a pin holds an older one.
+const installedRuntimes = (wsDir) => {
+  try {
+    const cmp = requireCjs(path.join(HOME_DIR, "extension", "updater.js")).compareVersions;
+    const pin = (() => {
+      try {
+        const p = JSON.parse(fs.readFileSync(path.join(wsDir, ".agent-bridge", "policy.json"), "utf8"));
+        return typeof p?.runtime?.pin === "string" ? p.runtime.pin : null;
+      } catch { return null; }
+    })();
+    const root = path.join(wsDir, ".agent-bridge", "runtime");
+    const list = fs.readdirSync(root)
+      .map((d) => ({ d, pkg: (() => { try { return JSON.parse(fs.readFileSync(path.join(root, d, "package.json"), "utf8")); } catch { return null; } })() }))
+      .filter((x) => x.pkg && x.pkg.name === "agent-bridge" && typeof x.pkg.version === "string" && x.d !== "staging" && x.d !== "previous")
+      .sort((a, b) => cmp(b.pkg.version, a.pkg.version));
+    return { versions: list.map((x) => x.pkg.version), pin: pin && list.some((x) => x.pkg.version === pin) ? pin : null };
+  } catch {
+    return { versions: [], pin: null };
+  }
+};
+
+// #119: the runtime version a config entry names through a
+// /runtime/<version>/ segment, when it names one.
+const entryRuntimeVersion = (entry) => {
+  for (const a of entry?.args ?? []) {
+    const m = /\/runtime\/(\d+\.\d+\.\d+)\//.exec(String(a));
+    if (m) return m[1];
+  }
+  return null;
+};
+
 // v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
 // installs for a host with a hooksPath, and the one writer that installs
 // them — used by BOTH init --hooks (owner-run) and doctor --fix --hooks, so the two
@@ -121,8 +156,22 @@ const HOOK_EVENTS = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"];
 
 function writeHostHooks(wsDir, host) {
   const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
+  // #119: the hook command must be the WORKSPACE RUNTIME CLI. A hook file can
+  // already hold an agent-bridge command from an older write — a stale home
+  // copy (0.6.1), an older runtime — and the host runs EVERY command in the
+  // file, so appending a correct one leaves the stale CLI healing the
+  // workspace with old code (the #119 downgrade). The writer therefore
+  // replaces every agent-bridge hook command, keeping the host's own hooks
+  // (any command that is not ours) byte-for-byte.
+  const isBridgeHook = (command) =>
+    typeof command === "string" && command.includes("agent-bridge") && /(?:^|\s)node\s+\S*agent-bridge(?:\.mjs)?\s/.test(command);
   mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
+    for (const ev of Object.keys(d.hooks)) {
+      d.hooks[ev] = d.hooks[ev]
+        .map((g) => (g && Array.isArray(g.hooks) ? { ...g, hooks: g.hooks.filter((h) => !isBridgeHook(h?.command)) } : g))
+        .filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
+    }
     // SessionStart reports bridge state and re-arms the watcher.
     const command = `node ${hookCliFor(host)} session-start`;
     d.hooks.SessionStart ??= [];
@@ -224,6 +273,17 @@ async function init(ws, opts = {}) {
     }
   }
   configTargetWs = ws; // the runtime the entry targets is this workspace's
+  // #119: an existing workspace that already has runtimes installs nothing and
+  // must not have its configs pointed at anything older than it already has:
+  // init targets the newest installed (a `runtime.pin` that names one of them
+  // is the only hold). Without this, a CLI older than the workspace's runtime
+  // rewrote the configs down to its own version — the #119 downgrade through
+  // init. A fresh workspace installs from a release below and sets its own
+  // activeRuntimeVersion.
+  {
+    const { versions, pin } = installedRuntimes(ws);
+    if (versions.length > 0) activeRuntimeVersion = pin ?? versions[0];
+  }
   // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace — no
   // .agent-bridge/ at all — installs its runtime from the newest release tag
   // on the origin BEFORE any config is written (the configs name the runtime
@@ -599,17 +659,15 @@ const line = (seat, m) => {
 const ensureRuntime = async (wsDir) => {
   // A workspace that already has any runtime keeps it: the running release is
   // its own, and the updater (not the repair) moves it forward.
+  // #119: a `runtime.pin` in policy that names one of the installed runtimes
+  // is the only way an older version is held — otherwise the newest installed
+  // wins, so the repair never writes a config pointing at an older runtime.
   const runtimeRoot = path.join(wsDir, ".agent-bridge", "runtime");
-  try {
-    const installed = fs.readdirSync(runtimeRoot)
-      .map((d) => ({ d, pkg: (() => { try { return JSON.parse(fs.readFileSync(path.join(runtimeRoot, d, "package.json"), "utf8")); } catch { return null; } })() }))
-      .filter((x) => x.pkg && x.pkg.name === "agent-bridge" && typeof x.pkg.version === "string" && x.d !== "staging" && x.d !== "previous")
-      .sort((a, b) => requireCjs(path.join(HOME_DIR, "extension", "updater.js")).compareVersions(b.pkg.version, a.pkg.version));
-    if (installed.length > 0) {
-      activeRuntimeVersion = installed[0].pkg.version;
-      return path.join(runtimeRoot, installed[0].d);
-    }
-  } catch { /* no runtime root yet */ }
+  const { versions, pin } = installedRuntimes(wsDir);
+  if (versions.length > 0) {
+    activeRuntimeVersion = pin ?? versions[0];
+    return path.join(runtimeRoot, activeRuntimeVersion);
+  }
   // No runtime: install from a release tag (never a home copy). A pin holds
   // the workspace at the pinned version (#102).
   let tag = null;
