@@ -275,6 +275,53 @@ describe("#119 point 4: doctor --fix (no gate) and init write the workspace runt
     }
   });
 
+  // #119 follow-up (2026-11-01): the checker and the writer share ONE
+  // predicate (server/src/hook-command.ts, isAgentBridgeHookCommand). The
+  // drift it fixes, found running the 0.7.7 candidate live: `doctor --fix`
+  // added the correct runtime hook but LEFT a quoted stale one
+  // (node "$HOME/.agent-bridge/cli/agent-bridge.mjs" session-start) next to
+  // it — the old writer's regex could not cross the quote — while doctor
+  // kept FAILing hooks-runtime on it.
+  it("doctor --fix replaces a QUOTED $HOME stale hook and an unquoted ~ one, leaving exactly one runtime SessionStart hook", () => {
+    const { ws, env } = makeWs();
+    const quotedStale = 'node "$HOME/.agent-bridge/cli/agent-bridge.mjs" session-start';
+    const tildeStale = "node ~/.agent-bridge/cli/agent-bridge.mjs session-start";
+    const ledger = "node ./tools/ledger-hook.mjs --event SessionStart";
+    fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, HOOK_FILE),
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            { hooks: [{ type: "command", command: quotedStale, timeout: 10 }] },
+            { hooks: [{ type: "command", command: tildeStale, timeout: 10 }] },
+            { hooks: [{ type: "command", command: ledger, timeout: 10 }] },
+          ],
+        },
+      }),
+    );
+    // The checker recognises both stale forms (they FAIL before the fix).
+    const before = runCli(ws, env, ["doctor", "--json"]);
+    const beforeCheck = JSON.parse(before.out).checks.find((c: any) => c.name === "hooks-runtime");
+    assert.strictEqual(beforeCheck.status, "FAIL", `the quoted and ~ stale hooks FAIL: ${beforeCheck.detail}`);
+    assert.match(beforeCheck.detail, /session-start/, "the quoted stale command is named");
+
+    runCli(ws, env, ["doctor", "--fix"]);
+    const commands = hookCommands(path.join(ws, HOOK_FILE));
+    assert.ok(!commands.includes(quotedStale), `the quoted $HOME stale command is removed, got ${JSON.stringify(commands)}`);
+    assert.ok(!commands.includes(tildeStale), "the unquoted ~ stale command is removed");
+    const cfg = JSON.parse(fs.readFileSync(path.join(ws, HOOK_FILE), "utf8"));
+    const sessionStart = (cfg.hooks.SessionStart ?? []).flatMap((g: any) => g.hooks ?? []).map((h: any) => h.command);
+    const bridge = sessionStart.filter((c: string) => c.includes("agent-bridge.mjs"));
+    assert.strictEqual(bridge.length, 1, `exactly one SessionStart bridge hook, got ${JSON.stringify(bridge)}`);
+    assert.match(bridge[0], /\.agent-bridge\/runtime\/0\.7\.4\/cli\/agent-bridge\.mjs session-start$/, `it is the workspace runtime command: ${bridge[0]}`);
+    assert.ok(commands.includes(ledger), "the ledger hook (not ours) is untouched");
+    // And doctor now passes the hooks check on the repaired file.
+    const r = runCli(ws, env, ["doctor", "--json"]);
+    const hooksCheck = JSON.parse(r.out).checks.find((c: any) => c.name === "hooks-runtime");
+    assert.strictEqual(hooksCheck.status, "OK", hooksCheck.detail);
+  });
+
   it("init --no-hooks leaves the hook file untouched", () => {
     const { ws, env } = makeWs();
     fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });

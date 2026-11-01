@@ -163,8 +163,28 @@ function writeHostHooks(wsDir, host) {
   // workspace with old code (the #119 downgrade). The writer therefore
   // replaces every agent-bridge hook command, keeping the host's own hooks
   // (any command that is not ours) byte-for-byte.
-  const isBridgeHook = (command) =>
-    typeof command === "string" && command.includes("agent-bridge") && /(?:^|\s)node\s+\S*agent-bridge(?:\.mjs)?\s/.test(command);
+  // #119 follow-up (2026-11-01): the predicate is the SAME ONE doctor's
+  // hooks-runtime checker uses (server/src/hook-command.ts, loaded from the
+  // built server like every other server module): a quoted stale path
+  // (node "$HOME/.agent-bridge/cli/agent-bridge.mjs" session-start) had the
+  // checker FAIL it while this writer left it in place next to the new
+  // runtime hook — the checker and the writer can never drift again.
+  const isBridgeHook = (() => {
+    let cached = null;
+    return (command) => {
+      if (!cached) {
+        try {
+          cached = requireCjs(path.join(HOME_DIR, "server", "build", "hook-command.js")).isAgentBridgeHookCommand;
+        } catch {
+          // No built server in this install: the same predicate, inline, so
+          // the writer never loses its guard (the checker owns the shared
+          // module; this fallback is the identical expression).
+          cached = (c) => typeof c === "string" && /node\s+(?:"[^"]*agent-bridge(?:\.mjs)?"|\S*agent-bridge(?:\.mjs)?)\s+(?:session-start|journal-hook)\b/.test(c);
+        }
+      }
+      return cached(command);
+    };
+  })();
   mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
     for (const ev of Object.keys(d.hooks)) {

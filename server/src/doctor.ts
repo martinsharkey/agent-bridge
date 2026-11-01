@@ -50,6 +50,12 @@ import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
+// #119 follow-up (2026-11-01): the ONE shared predicate that decides whether a
+// hook command is an agent-bridge CLI call — used by this checker and by the
+// CLI's writeHostHooks writer alike, so what FAILs here is exactly what the
+// repair replaces (hook-command.ts).
+import { isAgentBridgeHookCommand } from "./hook-command.js";
+export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -386,8 +392,9 @@ export function checkHooksRuntime(ws: string, root?: string): CheckResult {
     for (const ev of Object.keys(cfg.hooks ?? {})) {
       for (const g of cfg.hooks[ev] ?? []) {
         for (const h of g?.hooks ?? []) {
-          if (typeof h?.command !== "string" || !h.command.includes("agent-bridge")) continue;
-          if (!/agent-bridge(?:\.mjs)?\s+\w/.test(h.command) && !h.command.includes("agent-bridge.mjs")) continue;
+          // The shared predicate (hook-command.ts): quoted paths and any
+          // home-variable form count as ours; everything else is skipped.
+          if (!isAgentBridgeHookCommand(h?.command)) continue;
           checked++;
           if (target && !h.command.includes(`.agent-bridge/runtime/${target}/cli/agent-bridge.mjs`)) {
             stale.push(`${host.hooksPath}: "${h.command}" does not run the workspace runtime CLI (${cliVar}/.agent-bridge/runtime/${target}/cli/agent-bridge.mjs)`);
