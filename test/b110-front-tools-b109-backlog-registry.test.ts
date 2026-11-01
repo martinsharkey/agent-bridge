@@ -38,7 +38,7 @@ const { BRIDGE_TOOLS, toolsList } = require(path.join(root, "server", "build", "
 const { checkAlwaysAllow } = require(path.join(root, "server", "build", "doctor.js"));
 
 // The same fake npm the #95 tests use (never the network).
-const fakeNpmInstallModule = path.join(root, "test", "fixtures", "v073-fake-npm.mjs");
+const fakeNpmInstallModule = path.join(root, "test", "fixtures", "v073-fake-npm.cjs");
 
 const runCli = (ws: string, args: string[], env: Record<string, string> = {}) => {
   const { execFileSync } = require("node:child_process") as typeof import("node:child_process");

@@ -1,13 +1,15 @@
-// #95 test fixture: the injectable npm install. The CLI honours
+// #95 test fixture: the injectable npm install. CommonJS, because
+// integrations.js loads it with require(), and Node 20.12.2 cannot require()
+// an ES module (seen failing in the v0.7.4 Node 20 gate). The CLI honours
 // AGENT_BRIDGE_NPM_INSTALL (a module path) so tests never hit the network:
-// it imports this module and calls its install(prefix, spec). The fake lays
+// it require()s this module and calls its install(prefix, spec). The fake lays
 // out the package exactly where a real `npm install --prefix` puts it, and
 // records every spec it was asked for in AB_V073_INSTALLS (newline-separated),
 // so a test can assert the pin.
-import * as fs from "node:fs";
-import * as path from "node:path";
+const fs = require("node:fs");
+const path = require("node:path");
 
-export async function install(prefix, spec) {
+async function install(prefix, spec) {
   const m = /^([^@]+)@(\d+\.\d+\.\d+)$/.exec(spec);
   if (!m) throw new Error(`fake npm: expected a pinned spec, got ${spec}`);
   const [, id, version] = m;
@@ -22,3 +24,5 @@ export async function install(prefix, spec) {
     process.env.AB_V073_INSTALLS = lines.join("\n");
   }
 }
+
+module.exports = { install };

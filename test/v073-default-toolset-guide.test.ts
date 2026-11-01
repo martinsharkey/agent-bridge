@@ -40,7 +40,7 @@ const PIN = "1.55.3"; // registry/tools.json pin, asserted below too
 /** The fake npm install from profile-setup.test.ts: records the pin, lays out
  *  the CLI where a real install puts it. Injected through env so the CLI's own
  *  default installer is never reached. */
-const fakeNpmInstallModule = path.join(root, "test", "fixtures", "v073-fake-npm.mjs");
+const fakeNpmInstallModule = path.join(root, "test", "fixtures", "v073-fake-npm.cjs");
 
 const runCli = (ws: string, args: string[], env: Record<string, string> = {}) => {
   try {
