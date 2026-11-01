@@ -13,7 +13,7 @@
       "file": "worker-commands.md",
       "title": "Worker command rules (agent-bridge)",
       "origin": "copied verbatim from rules/worker-commands.md (owner-approved by sha)",
-      "sha256": "a5a7fa6aef1102150e311eb6d61b75c2e6d7e97da5fbd0bfabdd966e7aa6aada"
+      "sha256": "56ec04b33db8f18480af42a17d74644e5478a55bfdd1a335dab845ba923145cd"
     },
     {
       "id": "adlc",
