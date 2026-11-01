@@ -194,6 +194,7 @@ function startIdleWatch(context, { mb, hostsMod, warnOwner }) {
     out.appendLine(`workspace configured while idle: attaching to ${ws} (rank ${choice.rank}); no reload needed`);
     try { vscode.window.showInformationMessage("Agent Bridge: this workspace is now configured; attaching (no reload needed)."); } catch { /* message UI varies by host */ }
     const handover = await doorbell.stop();
+    disposeIdlePalette(); // #130: the attached doorbell owns the palette ids
     activeCtx = { ws, context };
     const candidates = resolveReleaseDirs(ws);
     let started = false;
@@ -217,12 +218,54 @@ function startIdleWatch(context, { mb, hostsMod, warnOwner }) {
     }
     if (!started) {
       out.appendLine(`attaching after idle failed: ${lastErr && lastErr.message ? lastErr.message : lastErr}; staying idle and watching`);
+      registerIdlePalette(context);
       releaseDir = __dirname;
       doorbell = await loadDoorbell(releaseDir);
       await doorbell.start({ vscode, ws: null, context, out, handover });
       startIdleWatch(context, { mb, hostsMod, warnOwner });
     }
   }
+}
+
+/** #130: the shim's own palette commands, registered only while idle. */
+let idlePalette = [];
+
+/**
+ * #86 (owner, 2026-10-31: "I have no console or ui way of checking agent
+ * bridge updates or configuration"): "Agent Bridge: Check for updates" and
+ * "Show status" must work in an idle window too, not fail with "command not
+ * found". #130: they are registered only on the idle paths (ambiguous or
+ * unconfigured), because an attached doorbell registers the same ids and
+ * VS Code's registerCommand throws on a duplicate id; registering them first
+ * made every attached doorbell's start() throw.
+ */
+function registerIdlePalette(context) {
+  if (idlePalette.length) return;
+  const reg = (id, fn) => {
+    try {
+      const d = vscode.commands.registerCommand(id, fn);
+      idlePalette.push(d);
+      context?.subscriptions?.push(d);
+    } catch { /* the idle doorbell already holds this id */ }
+  };
+  reg("agentBridge.checkForUpdates", async () => {
+    try {
+      const upd = require(path.join(__dirname, "updater.js"));
+      const r = await new upd.Updater({ home: __dirname, log: (m) => out.appendLine(m) }).check();
+      vscode.window.showInformationMessage(`Agent Bridge: update check — ${r.status}${r.latest ? ` (latest ${r.latest})` : ""}`);
+    } catch (e) {
+      vscode.window.showWarningMessage(`Agent Bridge: update check failed (${e && e.message ? e.message : e})`);
+    }
+  });
+  reg("agentBridge.status", async () => {
+    vscode.window.showInformationMessage("Agent Bridge: no workspace configured; idle. Run `agent-bridge init` to enable.");
+  });
+}
+
+/** #130: hand the palette ids back before an attached doorbell starts. */
+function disposeIdlePalette() {
+  for (const d of idlePalette) { try { d.dispose(); } catch { /* already gone */ } }
+  idlePalette = [];
 }
 
 /** #84: tear the idle watch down (the doorbell attached, or the window dies). */
@@ -281,27 +324,8 @@ async function activate(context) {
   for (const stray of choice.strays) {
     warnOwner(`Agent Bridge: ${path.join(stray, ".agent-bridge")} was never initialised (no init marker and no host config naming agent-bridge); it is ignored. Remove it, or run \`agent-bridge init\` in ${stray} if that folder should be a bridge workspace.`);
   }
-  // #86 (owner, 2026-10-31: "I have no console or ui way of checking agent
-  // bridge updates or configuration"): the palette commands are registered
-  // BEFORE any idle return (ambiguous or unconfigured), so "Agent Bridge:
-  // Check for updates" and "Show status" work in an idle window instead of
-  // failing with "command not found". The doorbell's start(ws:null) runs its
-  // own registration; these are the shim's, available whatever it does.
-  try {
-    context.subscriptions.push(vscode.commands.registerCommand("agentBridge.checkForUpdates", async () => {
-      try {
-        const upd = require(path.join(__dirname, "updater.js"));
-        const r = await new upd.Updater({ home: __dirname, log: (m) => out.appendLine(m) }).check();
-        vscode.window.showInformationMessage(`Agent Bridge: update check — ${r.status}${r.latest ? ` (latest ${r.latest})` : ""}`);
-      } catch (e) {
-        vscode.window.showWarningMessage(`Agent Bridge: update check failed (${e && e.message ? e.message : e})`);
-      }
-    }));
-    context.subscriptions.push(vscode.commands.registerCommand("agentBridge.status", async () => {
-      vscode.window.showInformationMessage("Agent Bridge: no workspace configured; idle. Run `agent-bridge init` to enable.");
-    }));
-  } catch { /* registration is best-effort; the doorbell may have won the id */ }
   if (choice.ambiguous.length) {
+    registerIdlePalette(context);
     const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
     warnOwner(text);
     for (const tied of choice.ambiguous) {
@@ -317,6 +341,7 @@ async function activate(context) {
   if (!ws) {
     const text = "agent-bridge not configured in any workspace folder (no init marker and no registered host config); idle. Run `agent-bridge init` to enable.";
     out.appendLine(text);
+    registerIdlePalette(context);
     releaseDir = __dirname;
     doorbell = await loadDoorbell(releaseDir);
     out.appendLine(`doorbell loaded from ${path.join(releaseDir, "doorbell.js")}`);

@@ -61,20 +61,25 @@ describe("#86: the status report over the bridge; commands registered before the
     assert.ok(out.serverVersion, "the CLI status prints the report");
   });
 
-  it("extension.js registers the palette commands BEFORE the idle return", () => {
+  // #130: the palette commands are registered on the idle paths only (an
+  // attached doorbell registers the same ids). That they exist in an idle
+  // window, and never stop an attached doorbell starting, is checked by
+  // behaviour in test/v130-shim-command-clash.test.ts; this checks the wiring.
+  it("extension.js registers the palette commands on every idle path, before the idle doorbell starts", () => {
     const src = fs.readFileSync(path.join(root, "extension", "extension.js"), "utf8");
-    const regCheck = src.indexOf('"agentBridge.checkForUpdates"');
-    const regStatus = src.indexOf('"agentBridge.status"');
-    // The idle branches: the two `doorbell.start({ vscode, ws: null ... })`
-    // calls that follow the ambiguous/unconfigured attach notes (line 222's
-    // start is the _swapDoorbell handover, a different context).
-    const idleStarts = [...src.matchAll(/await doorbell\.start\(\{ vscode, ws: null[^\n]*\n/g)].map((m) => m.index ?? -1).filter((i) => i > regCheck);
-    assert.ok(idleStarts.length > 0, "the idle branches exist");
-    const idleStart = Math.min(...idleStarts);
-    assert.ok(regCheck > -1, "checkForUpdates is registered in extension.js");
-    assert.ok(regStatus > -1, "status is registered in extension.js");
-    assert.ok(idleStart > -1, "the idle branch exists");
-    assert.ok(regCheck < idleStart, `checkForUpdates is registered before the idle return (at ${regCheck} < ${idleStart})`);
-    assert.ok(regStatus < idleStart, `status is registered before the idle return (at ${regStatus} < ${idleStart})`);
+    assert.ok(src.includes('"agentBridge.checkForUpdates"'), "checkForUpdates is registered in extension.js");
+    assert.ok(src.includes('"agentBridge.status"'), "status is registered in extension.js");
+    // Each idle doorbell start (ambiguous, unconfigured, attach-failed) is
+    // preceded, within its branch, by registerIdlePalette(context).
+    const idleStarts = [...src.matchAll(/await doorbell\.start\(\{ vscode, ws: null[^\n]*\n/g)].map((m) => m.index ?? -1);
+    assert.strictEqual(idleStarts.length, 3, "the three idle starts exist");
+    for (const at of idleStarts) {
+      const branch = src.slice(Math.max(0, at - 1200), at);
+      assert.ok(branch.includes("registerIdlePalette(context)"), `the idle start at ${at} registers the palette first`);
+    }
+    // And never before the workspace branch in activate(): the #130 cause.
+    const act = src.indexOf("async function activate(context)");
+    const branch = src.indexOf("if (choice.ambiguous.length)", act);
+    assert.ok(!src.slice(act, branch).includes("registerCommand("), "activate() registers no command before the workspace branch");
   });
 });
