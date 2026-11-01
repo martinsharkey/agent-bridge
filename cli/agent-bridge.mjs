@@ -110,7 +110,7 @@ const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/
 
 // v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
 // installs for a host with a hooksPath, and the one writer that installs
-// them — used by BOTH init (owner-run) and doctor --fix --hooks, so the two
+// them — used by BOTH init --hooks (owner-run) and doctor --fix --hooks, so the two
 // can never drift again (the Part-4 review found --hooks restoring only
 // SessionStart while init wrote all four). Claude Code's hooks substitute
 // ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593); bob hooks
@@ -234,6 +234,29 @@ async function init(ws, opts = {}) {
   if (!fs.existsSync(path.join(ws, ".agent-bridge"))) {
     const runtimeHome = await installRuntimeFromRelease(ws);
     if (!runtimeHome) process.exit(1);
+  } else {
+    // #111 (also #102): an EXISTING workspace whose runtime is missing must
+    // not get configs pointing at a runtime that is not there — init never
+    // prints success in that case. Repair it through the same release-install
+    // path a fresh init uses (installRuntimeFromRelease, defined above), and
+    // exit non-zero with a named reason when no release is reachable, before
+    // any config is written. The runtime folder existing but empty (a broken
+    // or partial state) is treated as missing: the seeded copy is unusable.
+    const hasUsableRuntime = (() => {
+      try {
+        return fs.readdirSync(path.join(ws, ".agent-bridge", "runtime"))
+          .some((d) => d !== "staging" && d !== "previous" && fs.existsSync(path.join(ws, ".agent-bridge", "runtime", d, "package.json")));
+      } catch {
+        return false;
+      }
+    })();
+    if (!hasUsableRuntime) {
+      const runtimeHome = await installRuntimeFromRelease(ws);
+      if (!runtimeHome) {
+        console.error(`agent-bridge: init: the workspace runtime is missing and no release is reachable to install it; nothing was written (see the message above for the reason, #102/#111)`);
+        process.exit(1);
+      }
+    }
   }
   const hosts = opts.hosts; // resolved HostEntry[]
   for (const host of hosts) {
@@ -297,13 +320,36 @@ async function init(ws, opts = {}) {
       });
     }
   }
-  // SessionStart hook (claude-code-hooks api): report bridge state and re-arm
-  // the watcher after any restart. Written for each selected host that has one.
-  // v0.7.0 Task 3 (#31): init is owner-run, so it also arms the journal hooks
-  // (PostToolUse, UserPromptSubmit, Stop → journal-hook). doctor --fix — which
-  // agents run through session-start — still needs --hooks for these (§9).
+  // Hooks (claude-code-hooks api): SessionStart reports bridge state and re-arms
+  // the watcher after any restart, for each selected host that has a hooksPath.
+  // #111 (owner ruling, 2026-10-31): init NEVER writes hooks by default — the
+  // host (Claude Code's auto mode) refuses a lead's own session rewriting its
+  // hook file as self-modification, so an init that wrote hooks always ended
+  // with an owner step. Hooks are the owner's action: `--hooks` here, the same
+  // as doctor's "only the owner restores hooks" (rules §9). Without it, init
+  // writes the MCP configs and policy only, and prints one owner line per
+  // hooks host naming what to run.
   const hookHosts = hosts.filter((h) => h.hooksPath);
-  for (const host of hookHosts) writeHostHooks(ws, host);
+  if (opts.hooks) {
+    for (const host of hookHosts) writeHostHooks(ws, host);
+  } else {
+    // The mailbox module is imported here (not at the top): the `mb` import
+    // below in the file is only reached by the non-init commands, and init
+    // exits before it. The try/catch keeps the console line above.
+    let mbMod = null;
+    try {
+      mbMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
+    } catch { /* mailbox unreadable: the console line above still names it */ }
+    for (const host of hookHosts) {
+      const line = `hooks: unchanged (owner runs agent-bridge doctor --fix --hooks to arm ${HOOK_EVENTS.length} hooks)`;
+      console.log(`agent-bridge: ${host.displayName}: ${line}`);
+      // #111: the same line goes to the owner channel (#55): a broadcast the
+      // doorbell raises as an owner-level editor notification, once.
+      try {
+        mbMod?.sendMessage(ws, "agent-bridge", "*", `BRIDGE INIT ${line} for ${host.displayName} (${host.hooksPath})`, { subject: "bridge-init" });
+      } catch { /* mailbox may not exist yet — the console line above still names it */ }
+    }
+  }
   // roo-family fallback listener (only needed if the VS Code extension is not installed).
   for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
     const dir = path.dirname(path.join(ws, ...host.mcpConfig.path.split("/")));
@@ -390,7 +436,7 @@ async function init(ws, opts = {}) {
   });
   console.log(`agent-bridge initialised in ${ws}
  ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
- ${hookHosts.map((h) => `  ${h.hooksPath}  SessionStart hook (${h.displayName})`).join("\n")}
+ ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.hooks ? "armed" : "UNCHANGED — owner runs agent-bridge doctor --fix --hooks"} (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 #84: editor windows already open in this folder attach automatically (no window reload needed).
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
@@ -457,7 +503,7 @@ if (cmd === "init") {
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
-    } else if (a === "--hooks") opts.hooks = true; // v0.7.0: owner-only; arms SessionStart + journal hooks
+    } else if (a === "--hooks") opts.hooks = true; // #111: owner-only; arms SessionStart + journal hooks (init never writes hooks without it)
     // #89: set the policy lead and the worker modes, validated by validatePolicy.
     else if (a === "--lead") opts.lead = argv[++i];
     else if (a === "--workers-git") opts.workersGit = argv[++i];
@@ -1015,6 +1061,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
   process.exit(64);
 }

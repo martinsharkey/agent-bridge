@@ -92,7 +92,8 @@ describe("journal-hook: host events journal through the CLI (Task 3)", () => {
 
   it("init (owner-run) writes the SessionStart and journal hooks", () => {
     const w = ws();
-    execFileSync(process.execPath, [cli, "init", w, "--hosts", "claude-code"], { encoding: "utf8" });
+    // #111: --hooks is the owner's action; a plain init leaves the file alone.
+    execFileSync(process.execPath, [cli, "init", w, "--hosts", "claude-code", "--hooks"], { encoding: "utf8" });
     const settings = JSON.parse(fs.readFileSync(path.join(w, ".claude", "settings.json"), "utf8"));
     assert.ok(settings.hooks.SessionStart?.length >= 1, "SessionStart hook written");
     for (const ev of ["PostToolUse", "UserPromptSubmit", "Stop"]) {

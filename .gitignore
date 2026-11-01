@@ -10,6 +10,8 @@ extension/policy.mjs
 extension/hosts.mjs
 extension/workspace.mjs
 extension/registry.json
+extension/rules/worker-commands.json
+extension/node_modules/
 .client-terms
 tmp/
 # any local python venv stays out of the tree; harmless while session-memory is

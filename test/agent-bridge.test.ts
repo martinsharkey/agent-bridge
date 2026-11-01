@@ -491,8 +491,10 @@ describe("agent-bridge init", () => {
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
-    execFileSync(process.execPath, [cli, "init", ws]);
-    execFileSync(process.execPath, [cli, "init", ws]); // idempotent
+    // #111: hooks are the owner's action — the test passes --hooks, the way
+    // the owner's install does now.
+    execFileSync(process.execPath, [cli, "init", ws, "--hooks"]);
+    execFileSync(process.execPath, [cli, "init", ws, "--hooks"]); // idempotent
     const claude = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf8"));
     assert.ok(claude.mcpServers.other, "existing server kept");
     assert.ok(!claude.mcpServers["agent-bridge"].args.includes("--agent"), "no hardcoded seat: identity comes from the handshake");
@@ -511,7 +513,8 @@ describe("agent-bridge init", () => {
     seedRuntime(ws);
     const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
-    execFileSync(process.execPath, [cli, "init", ws]);
+    // #111: --hooks, the owner's install action — the hook path is asserted below.
+    execFileSync(process.execPath, [cli, "init", ws, "--hooks"]);
     const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(ws, ...p), "utf8"));
     const claudeArg: string = read(".mcp.json").mcpServers["agent-bridge"].args[0];
     const zooArg: string = read(".roo", "mcp.json").mcpServers["agent-bridge"].args[0];
