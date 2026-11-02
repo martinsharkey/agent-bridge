@@ -17,7 +17,7 @@
 // below-normal priority through os.setPriority, under the time cap, a
 // failure never reads as a pass, and a priority that cannot be set is logged
 // and the run carries on.
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
@@ -32,6 +32,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireCjs = createRequire(import.meta.url);
 const updater = requireCjs(path.join(root, "extension", "updater.js")) as {
   Updater: new (o: Record<string, unknown>) => any;
+};
+// #142 round 4: the real policy loader, the same one the doorbell hands the updater.
+const policyMod = (await import(pathToFileURL(path.join(root, "extension", "policy.mjs")).href)) as {
+  loadPolicy: (ws: string) => { present: boolean; policy?: any; error?: string };
 };
 
 function git(cwd: string, ...args: string[]) {
@@ -229,6 +233,59 @@ describe("#142: staging runs no tests, honours policy, caps retries, respects th
     const st = JSON.parse(fs.readFileSync(u.stateFile, "utf8"));
     assert.strictEqual(st.status, "updates-paused", "the state names the pause");
     assert.ok(!fs.existsSync(u.staging), "nothing was staged");
+  }, 60000);
+
+  // #142 round 4 (review, HIGH): the doorbell builds the Updater once, so a
+  // policy read at construction made updates.paused take effect only after a
+  // window reload. The Updater now takes a policy getter (the doorbell passes
+  // the workspace's loadPolicy) and re-reads it at the start of every check.
+  const policyUpdater = (f: { home: string }, ws: string, extra: Record<string, unknown> = {}) => {
+    let ran = false;
+    const u = new updater.Updater({
+      home: f.home,
+      policyGetter: () => policyMod.loadPolicy(ws),
+      runOverride: async () => { ran = true; return ""; },
+      log: () => {}, isIdle: () => true, installVsix: async () => {}, promptReload: async () => {},
+      announce: () => {}, broadcast: () => {}, intervalMs: 10_000_000, ...extra,
+    });
+    return { u, ran: () => ran };
+  };
+  const writePolicy = (ws: string, text: string) => {
+    fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), text);
+  };
+
+  it("updates.paused set AFTER the Updater is built pauses the next check: nothing is fetched", async () => {
+    const f = fixture();
+    const ws = path.join(f.base, "ws");
+    const { u, ran } = policyUpdater(f, ws);
+    // No policy at construction; the owner pauses updates afterwards.
+    writePolicy(ws, JSON.stringify({ updates: { paused: true } }));
+    const originMainBefore = fs.existsSync(path.join(f.home, ".git", "refs", "remotes", "origin", "main"));
+    const r = await u.check();
+    assert.strictEqual(r.status, "updates-paused", JSON.stringify(r));
+    assert.strictEqual(ran(), false, "no staged step ran");
+    assert.ok(!fs.existsSync(u.staging), "nothing was staged");
+    assert.strictEqual(fs.existsSync(path.join(f.home, ".git", "refs", "remotes", "origin", "main")), originMainBefore, "no fetch touched origin/main");
+  }, 60000);
+
+  it("an invalid policy.json (\"paused\": \"true\", a string) pauses the check with a reason naming the invalid policy, told once", async () => {
+    const f = fixture();
+    const ws = path.join(f.base, "ws");
+    writePolicy(ws, JSON.stringify({ updates: { paused: "true" } }));
+    const broadcasts: string[] = [];
+    const { u, ran } = policyUpdater(f, ws, { broadcast: (t: string) => broadcasts.push(t) });
+    const r = await u.check();
+    assert.strictEqual(r.status, "updates-paused", JSON.stringify(r));
+    assert.strictEqual(ran(), false, "no staged step ran");
+    assert.ok(!fs.existsSync(u.staging), "nothing was staged");
+    const st = JSON.parse(fs.readFileSync(u.stateFile, "utf8"));
+    assert.strictEqual(st.status, "updates-paused");
+    assert.match(st.reason, /policy\.json is invalid/, `the state names the invalid policy: ${st.reason}`);
+    assert.match(st.reason, /updates\.paused must be true or false/, "and the validation error");
+    const r2 = await u.check();
+    assert.strictEqual(r2.status, "updates-paused", "still paused on the next check");
+    assert.strictEqual(broadcasts.filter((b) => /policy\.json is invalid/.test(b)).length, 1, `told once: ${JSON.stringify(broadcasts)}`);
   }, 60000);
 
   it("the staged integrity check: a build that produces none of the expected outputs fails the staging", async () => {

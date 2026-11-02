@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 // #113 round 3: mkdtempIn plants a TRACKED folder under a specific (short)
 // parent — the real OS temp root — instead of the inherited TMPDIR.
 import { mkdtempIn } from "./helpers/temp-dir.js";
-import { runTestFiles, perRunTmpDir } from "../scripts/run-tests.mjs";
+import { runTestFiles, perRunTmpDir, restoreWriteAndRemove } from "../scripts/run-tests.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -191,7 +191,7 @@ test("a FAILING run still removes its per-run folder (cleanup runs pass or fail)
   assert.ok(!fs.existsSync(r.tmpDir), "the per-run folder is removed even when the run fails");
 });
 
-// The real entry point (`npm test` / node scripts/run-tests.mjs) goes through
+// The real entry point (`npm run test:full` / node scripts/run-tests.mjs) goes through
 // the same runTestFiles finally, so its per-run folder is covered above; this
 // also keeps the runner honest when invoked the way the lead's gate runs it.
 // #113 round 2: the child runs as a TOP-LEVEL run (nested marker and TMPDIR
@@ -265,7 +265,8 @@ test("a fixture leaving scratch OUTSIDE the per-run TMPDIR fails the run with th
 
 // #113 round 2 (brief bb6d6dbe): the NESTED contract. A runner invoked by a
 // test under an outer runner (the in-process runTestFiles call below, which
-// under the #113 runner inherits AGENT_BRIDGE_NESTED_RUNNER=1) checks ONLY
+// under the #113 runner inherits AGENT_BRIDGE_TEST_DEPTH=1 — #142 round 4: no
+// longer AGENT_BRIDGE_NESTED_RUNNER, which children do not inherit) checks ONLY
 // its own per-run folder and skips the global diff. A scratch folder planted
 // in the OUTER run's space (this test's own TMPDIR, i.e. the outer per-run
 // folder under the runner) must NOT fail the nested run — it is not the
@@ -289,5 +290,29 @@ test("a NESTED runner checks only its own per-run folder: outer-run scratch does
     assert.ok(!fs.existsSync(r.tmpDir), "the nested run's own per-run folder is removed");
   } finally {
     fs.rmSync(outerScratch, { recursive: true, force: true });
+  }
+});
+
+// #142 round 4 (review, LOW): restoreWriteAndRemove restores u+w on every
+// entry before removing the folder. statSync/chmodSync FOLLOW symlinks, so a
+// symlink inside the folder pointing at a read-only file OUTSIDE it made the
+// cleanup chmod that outside file writable. Symlinks are now skipped (lstat):
+// removing the folder removes the link, never touching its target.
+test("restoreWriteAndRemove never follows a symlink: a read-only file outside the folder keeps its mode", { skip: process.platform === "win32" ? "symlinks need privileges on Windows" : false }, () => {
+  const parent = shortBase("ab-113-symlink-");
+  const outside = path.join(parent, "outside.txt");
+  fs.writeFileSync(outside, "read-only target");
+  fs.chmodSync(outside, 0o444);
+  const doomed = path.join(parent, "doomed");
+  fs.mkdirSync(path.join(doomed, "sub"), { recursive: true });
+  fs.symlinkSync(outside, path.join(doomed, "sub", "link-to-outside"));
+  fs.symlinkSync(outside, path.join(doomed, "top-link"));
+  try {
+    restoreWriteAndRemove(doomed);
+    assert.ok(!fs.existsSync(doomed), "the folder is removed");
+    assert.ok(fs.existsSync(outside), "the link's target survives");
+    assert.equal(fs.statSync(outside).mode & 0o777, 0o444, "the target's mode is unchanged");
+  } finally {
+    fs.chmodSync(outside, 0o644);
   }
 });

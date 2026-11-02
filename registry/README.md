@@ -43,7 +43,7 @@ None. `session-memory` (agent session-memory vector store) is **withdrawn from t
 1. Create `registry/<id>/` with `manifest.json`, the server source, a self-test, and a README.
 2. The manifest must include `id`, `version`, `description`, `toolCount`, `runtime`, `source`, `dataPath`, `startArgs`, and `tools`.
 3. The self-test must use a temporary workspace directory — never write into the agent-bridge install.
-4. Open a PR. The entry is not published until it passes `npm test` and owner review.
+4. Open a PR. The entry is not published until it passes `npm run test:full` and owner review.
 
 ## Relationship to `hosts/registry.json`
 
