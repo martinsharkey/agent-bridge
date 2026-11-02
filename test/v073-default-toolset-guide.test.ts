@@ -86,6 +86,8 @@ const hermeticRepo = (): string => {
   fs.cpSync(path.join(root, "server", "package.json"), path.join(repo, "server", "package.json"));
   fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
   fs.cpSync(path.join(root, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
+  // v0.7.7 round 8: updater.js requires its shared tree kill.
+  fs.cpSync(path.join(root, "extension", "kill-tree.js"), path.join(repo, "extension", "kill-tree.js"));
   fs.cpSync(path.join(root, "extension", "integrations.js"), path.join(repo, "extension", "integrations.js"));
   fs.cpSync(path.join(root, "registry"), path.join(repo, "registry"), { recursive: true });
   fs.cpSync(path.join(root, "node_modules", "yaml"), path.join(repo, "node_modules", "yaml"), { recursive: true });

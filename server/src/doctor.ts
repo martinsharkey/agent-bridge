@@ -681,8 +681,8 @@ export function checkPolicy(ws: string): CheckResult {
  * v0.7.7 round 6 (#62): every doorbell start marks that record
  * appliedThisStart: false (extension/doorbell.js, the appliedCommandsHash
  * comment cites the Zoo evidence); such a record is not yet applied until the
- * next task re-applies the list. A record without the flag (an older
- * doorbell's) counts by its hash alone.
+ * next task re-applies the list — round 7: reported as information, not a
+ * WARN. Only a recorded hash that differs from the effective list WARNs.
  */
 export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   const pr = loadPolicy(ws);
@@ -708,13 +708,19 @@ export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   let reg: Registry;
   try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
   const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
-  const pending = seats.filter((seat) => {
-    try {
-      const rec = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8"));
-      return rec.hash !== effHash || rec.appliedThisStart === false;
-    } catch { return true; }
-  });
-  if (pending.length === 0) return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
+  const recorded = (seat: string) => {
+    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")); } catch { return null; }
+  };
+  const pending = seats.filter((seat) => recorded(seat)?.hash !== effHash);
+  // v0.7.7 round 7: right hash, not yet re-applied since this doorbell start —
+  // normal until the worker's first task (or when a second window starts a
+  // doorbell for the same seat). Information only; doctor has no INFO level,
+  // so it is an OK with an "info:" note.
+  const sinceStart = seats.filter((seat) => !pending.includes(seat) && recorded(seat)?.appliedThisStart === false);
+  if (pending.length === 0) {
+    const note = sinceStart.length ? `; info: not yet applied to ${sinceStart.join(", ")} since the doorbell started (normal until the worker's next task)` : "";
+    return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}${note}`);
+  }
   return warn("command-policy", `effective list ${effHash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
 }
 

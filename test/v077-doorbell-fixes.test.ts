@@ -180,7 +180,9 @@ describe("v0.7.7: doorbell fixes", () => {
 
   // v0.7.7 round 6 (review, LOW, #62): the applied-commands record outlived
   // the reload, so doctor said "applied" between a reload and the next task.
-  it("#62: after a doorbell start the record says the list needs re-applying, and doctor WARNs until the next task applies it", async () => {
+  // Round 7: that state is normal until the worker's first task, so doctor
+  // notes it as information (OK with an "info:" note), never a WARN.
+  it("#62: after a doorbell start the record says the list needs re-applying, and doctor notes it (info, not WARN) until the next task applies it", async () => {
     const s = setup();
     writePolicy(s.ws, { workers: { commands: { allow: ["node scripts/x.js"], deny: ["terraform apply"] } } });
     const mb = await import(pathToFileURL(mailboxPath).href);
@@ -204,12 +206,14 @@ describe("v0.7.7: doorbell fixes", () => {
       const rec = JSON.parse(fs.readFileSync(recordFile, "utf8"));
       assert.strictEqual(rec.appliedThisStart, false, `the record is marked for re-applying: ${JSON.stringify(rec)}`);
       const between = checkCommandPolicy(s.ws, root);
-      assert.strictEqual(between.status, "WARN", `doctor is truthful between the reload and the next task: ${between.detail}`);
-      assert.match(between.detail, /not yet applied to zoo/);
+      assert.strictEqual(between.status, "OK", `normal between the reload and the next task: ${between.detail}`);
+      assert.match(between.detail, /info: not yet applied to zoo since the doorbell started/, "doctor is truthful about it");
       mb.sendMessage(s.ws, "claude", "zoo", "second");
       await until(() => s.zoo.tasks.length === 2);
       await until(() => JSON.parse(fs.readFileSync(recordFile, "utf8")).appliedThisStart === true);
-      assert.strictEqual(checkCommandPolicy(s.ws, root).status, "OK", "applied again with the next task");
+      const after = checkCommandPolicy(s.ws, root);
+      assert.strictEqual(after.status, "OK", "applied again with the next task");
+      assert.doesNotMatch(after.detail, /info:/, "the note is gone once applied");
     } finally { ext.deactivate(); }
   });
 
