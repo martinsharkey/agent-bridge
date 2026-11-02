@@ -573,6 +573,11 @@ async function start(ctx) {
       }
       return decideProvided;
     }
+    // #62 (v0.7.7): the effective command list's hash applied to the worker
+    // during THIS doorbell's lifetime. In memory on purpose: a window reload
+    // drops the worker's in-memory list, so every doorbell start applies it
+    // again; within one lifetime an unchanged hash is skipped.
+    let appliedCommandsHash = null;
 
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
@@ -1318,20 +1323,23 @@ async function start(ctx) {
         // this workspace's own policy additions — through startNewTask's
         // configuration, never setConfiguration (which re-saves the provider
         // profile; corpora/vendor/zoo-code/observed/command-policy-3.91.md).
-        // Only in a workspace whose bridge provides decide (rulebook §1), and
-        // only when the policy's hash changed since the last application.
+        // Only in a workspace whose bridge provides decide (rulebook §1) and
+        // whose policy has command lists. v0.7.7 (#62): ONE hash — the
+        // effective list's — is both recorded (applied-commands-<seat>.json,
+        // which doctor compares against the same effective hash) and compared
+        // (appliedCommandsHash, this doorbell lifetime's). Before, the skip
+        // compared the POLICY hash with the recorded EFFECTIVE hash (never
+        // equal), and the record on disk outlived the reload that drops the
+        // worker's in-memory list, so a reloaded worker never got it back.
         const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
-        let appliedHash;
-        try { appliedHash = JSON.parse(fs.readFileSync(appliedFile, "utf8")).hash; } catch {}
         let cmdHash;
         let configuration = {};
-        const policyHash = mb.commandsHash(pol);
-        if (policyHash && workspaceHasDecide() && policyHash !== appliedHash) {
+        if (mb.commandsHash(pol) && workspaceHasDecide()) {
           try {
             const shared = mb.loadApprovedCommands(__dirname);
             const eff = mb.effectiveCommands(shared, pol.workers.commands);
             cmdHash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
-            if (cmdHash !== appliedHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
+            if (cmdHash !== appliedCommandsHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
           } catch (e) { log(`approved worker commands not applied: ${e && e.message ? e.message : e}`); }
         }
         current.taskId = await api.startNewTask({ configuration, text });
@@ -1339,6 +1347,7 @@ async function start(ctx) {
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
         if (configuration.allowedCommands) {
+          appliedCommandsHash = cmdHash;
           try {
             fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
             mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
@@ -1761,6 +1770,7 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
         "disk-floor": `Update ${r.latest} not staged: free disk is below the floor. Free space and try again.`,
         "updates-paused": "Updates are paused by policy (updates.paused); nothing is fetched or staged.",
         "pinned": `Newest release ${r.latest} is above the policy runtime.pin ${r.pin}; staying on ${r.current}.`,
+        "pin-missing": `The policy runtime.pin ${r.pin} names no release tag; nothing staged, staying on ${r.current}.`,
         "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
       if (msg) vscode.window.showInformationMessage(msg);
     }
