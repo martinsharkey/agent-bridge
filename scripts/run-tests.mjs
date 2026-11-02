@@ -591,7 +591,8 @@ const LEAK_GRACE_MS = 3000;
  * platform has) the runner sends the tree SIGINT (for
  * SIGINT) or SIGTERM (Windows: killTree's forced tree kill); a second signal, or
  * KILL_AFTER_MS after the first, sends SIGKILL. After the child's 'close' it
- * waits for the tree's group to empty (process.kill(-pid, 0) throws ESRCH),
+ * waits until testTreeGone() — POSIX: the tree's group is empty
+ * (process.kill(-pid, 0) throws ESRCH); win32 (no groups): the root has exited —
  * THEN removes the run folder, releases the lock and exits 128 + the signal
  * number. If a process outlives the SIGKILL grace (GROUP_GONE_GRACE_MS), the
  * cleanup runs anyway — acceptable ONLY because the folder belongs to this
