@@ -664,6 +664,11 @@ async function installWorkspaceTools(ws, opts = {}) {
     // With no loadable validator the policy items are reported skipped, not
     // degraded silently (fix 1): run installBundle anyway so the bundle's
     // other sections still install, and so its actions report the skips.
+    // EVERY skipped policy action is collected, whatever skipped it (fix 12,
+    // #79 lead round 2): a key the REAL validator rejects is just as much a
+    // skip as a no-validator one, and the CLI prints both the same way. The
+    // old `if (!policyMod)` guard kept validator-rejected keys out of
+    // skippedPolicy, so the caller never saw them.
     const r = installBundle({
       ws, bundleDir, host,
       notify: notifyOwner,
@@ -676,12 +681,10 @@ async function installWorkspaceTools(ws, opts = {}) {
           }
         : undefined,
     });
-    if (!policyMod) {
-      // Surface the skip in the return value so no caller misses it.
-      skippedPolicy = skippedPolicy.concat(
-        (r.actions ?? []).filter((a) => a.result === "skipped").map((a) => ({ host, item: a.item, error: a.error ?? "no validator" })),
-      );
-    }
+    // Surface every skip in the return value so no caller misses it.
+    skippedPolicy = skippedPolicy.concat(
+      (r.actions ?? []).filter((a) => a.result === "skipped").map((a) => ({ host, item: a.item, error: a.error ?? "no validator" })),
+    );
     bundles.push(host);
   }
   return { tools: installed, bundles, skippedPolicy };

@@ -53,16 +53,28 @@ describe("cw stage 1 part 3: system registry entries (spec tests 10, 10a)", () =
 
   it("installWorkspaceTools never installs a system tool", async () => {
     const ws = scratch("cw10-ws");
-    // The profile asks for the system tools; the injected npm installer
-    // records any attempt so we can prove none is made.
+    // The set of system-tool ids comes FROM THE REGISTRY, so this test stays
+    // true when the registry changes and names no tool itself. The registry's
+    // DEFAULT tools (#95) do install with no profile asking — backlog.md@<version>
+    // is a legitimate attempt — so the assertion is that no attempt's spec
+    // names a system tool, not that there are zero attempts.
+    const systemIds = shipped().filter((t: any) => t.install === "system").map((t: any) => t.id);
+    assert.ok(systemIds.length > 0, "no install:\"system\" entries in registry/tools.json: this test cannot prove anything");
+    const wsTools = shipped().filter((t: any) => t.install !== "system").map((t: any) => t.id);
+    const asksFor = systemIds.concat(wsTools);
     const attempts: string[] = [];
-    fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: ["pandoc", "python3"] }));
+    fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: asksFor }));
     const r = await integ.installWorkspaceTools(ws, {
       bundlesRoot: path.join(root, "integrations"),
       npmInstall: async (prefix: string, spec: string) => { attempts.push(spec); return null; },
     } as any);
-    assert.strictEqual(attempts.length, 0, `a system tool was npm-installed: ${attempts.join(", ")}`);
-    assert.ok(!r.tools.some((t: any) => t.id === "pandoc" || t.id === "python3"), "a system tool appears in the installed tools list");
+    // An npm spec's package name: strip an optional @scope/ prefix, then @version.
+    const nameOf = (spec: string) => spec.replace(/^@[^/@]+\//, "").split("@")[0];
+    const system = attempts.filter((spec) => systemIds.includes(nameOf(spec)));
+    assert.strictEqual(system.length, 0, `a system tool was npm-installed: ${system.join(", ")} (registry system ids: ${systemIds.join(", ")})`);
+    const installedIds = r.tools.map((t: any) => t.id);
+    const leaked = installedIds.filter((id: string) => systemIds.includes(id));
+    assert.strictEqual(leaked.length, 0, `a system tool appears in the installed tools list: ${leaked.join(", ")} (registry system ids: ${systemIds.join(", ")})`);
   });
 
   it("systemToolVersion reads the first major.minor[.patch] on the first line, and null when there is none (test 10a)", async () => {
@@ -102,10 +114,18 @@ describe("cw stage 1 part 3: system registry entries (spec tests 10, 10a)", () =
 
   it("runDoctor checks ONLY the system tools the workspace opted into, through the injected runner (no real binary)", async () => {
     const doctor = await import("../server/src/doctor.js");
+    // runDoctor refuses a never-initialised workspace (#57: every mailbox
+    // check needs the init marker), so the fixtures carry it the way
+    // test/doctor.test.ts:34 does: .agent-bridge/init.json with hosts: [].
+    const init = (ws: string) => {
+      fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+      fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
+    };
     // A workspace with no profile: NO system-tool check at all (fix 11, spec
     // §3.4 — no OK "no system tools pinned" row), and the injected runner is
     // never called.
     const bare = scratch("cw10-bare");
+    init(bare);
     let called = 0;
     const never = () => { called++; return "invented 9.9.9"; };
     const rBare = doctor.runDoctor(bare, { repo: root, workspaceFolders: [bare], runVersion: never });
@@ -114,6 +134,7 @@ describe("cw stage 1 part 3: system registry entries (spec tests 10, 10a)", () =
     assert.strictEqual(called, 0, "a workspace with no profile ran a --version command");
     // A workspace whose profile lists only pandoc: python3 is never run.
     const ws = scratch("cw10-opt");
+    init(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: ["pandoc"] }));
     let sawPython = false;
     const runVersion = (command: string): string | null => {
