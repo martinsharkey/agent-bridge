@@ -678,6 +678,11 @@ export function checkPolicy(ws: string): CheckResult {
 /**
  * #62: has the owner's approved command policy reached each roo-family seat?
  * The doorbell records the hash it applied in .agent-bridge/applied-commands-<seat>.json.
+ * v0.7.7 round 6 (#62): every doorbell start marks that record
+ * appliedThisStart: false (extension/doorbell.js, the appliedCommandsHash
+ * comment cites the Zoo evidence); such a record is not yet applied until the
+ * next task re-applies the list. A record without the flag (an older
+ * doorbell's) counts by its hash alone.
  */
 export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   const pr = loadPolicy(ws);
@@ -704,7 +709,10 @@ export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
   const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
   const pending = seats.filter((seat) => {
-    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== effHash; } catch { return true; }
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8"));
+      return rec.hash !== effHash || rec.appliedThisStart === false;
+    } catch { return true; }
   });
   if (pending.length === 0) return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
   return warn("command-policy", `effective list ${effHash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");

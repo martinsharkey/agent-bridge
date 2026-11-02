@@ -17,7 +17,8 @@
 // Written first and seen failing against the round-4 runner.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -66,14 +67,14 @@ test("(1) the per-run base is <repo root>/tmp/abt, git-ignored, never the repo's
 
 test("(2) a per-run folder too long for tsx's pipe throws naming AGENT_BRIDGE_TEST_TMP, creating nothing and never falling back to the OS temp folder", () => {
   const parent = shortDir("long");
-  const fakeOsTmp = shortDir("ost");
   const long = path.join(parent, "x".repeat(90));
   assert.throws(
-    () => mod.perRunTmpDir({ root, env: { AGENT_BRIDGE_TEST_TMP: long }, tmpdir: () => fakeOsTmp }),
+    () => mod.perRunTmpDir({ root, env: { AGENT_BRIDGE_TEST_TMP: long } }),
     /AGENT_BRIDGE_TEST_TMP/,
   );
   assert.ok(!fs.existsSync(long), "the too-long base was not created");
-  assert.deepEqual(fs.readdirSync(fakeOsTmp), [], "nothing was planted in the OS temp folder");
+  // perRunTmpDir has no OS-temp parameter and no fallback path: the CLI test
+  // below proves nothing is planted in the OS temp folder.
 });
 
 test("(2) the CLI refuses a too-long per-run folder before starting anything: one line, nothing run, nothing written", { timeout: 60000 }, () => {
@@ -171,4 +172,135 @@ test("(4) under a live runner, a runner started with a rebuilt env on the same b
   assert.equal(r.status, 1, `must exit 1 (got ${r.status}); out:\n${r.stdout}\n${r.stderr}`);
   assert.match(r.stderr, /refusing to start/);
   assert.ok(!fs.existsSync(marker), "the fixture never ran");
+});
+
+// ---- v0.7.7 round 6 (review findings; owner ruling 2026-11-02: "these all
+// need to be fixed and tested properly"). Every test below uses its own
+// isolated base (shortDir), never the worktree's real tmp/abt.
+
+const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid as number;
+const lockLines = (pid: number, startedAt: number, host: string) => `${pid}\n${startedAt}\n${host}\nfixture-token\n`;
+
+test("(r6-1) a stale-lock takeover reclaims the dead run's numeric per-run folders before the snapshot, and says so", { timeout: 120000 }, () => {
+  const base = shortDir("rc");
+  fs.writeFileSync(path.join(base, "run.lock"), String(deadPid()));
+  // What a SIGKILLed run leaves: its per-run folder (with a read-only
+  // subfolder, as the journal fixtures make) plus a nested run's folder.
+  fs.mkdirSync(path.join(base, "1", "ro"), { recursive: true });
+  fs.writeFileSync(path.join(base, "1", "ro", "f.txt"), "x");
+  fs.chmodSync(path.join(base, "1", "ro"), 0o555);
+  fs.mkdirSync(path.join(base, "2"));
+  fs.mkdirSync(path.join(base, "keep")); // not numeric: never the runner's to reclaim
+  const dir = shortDir("fx");
+  const { marker, fixture } = markerFixture(dir);
+  const r = spawnSync(process.execPath, [runner, fixture], { cwd: root, encoding: "utf8", timeout: 110000, env: cleanEnv({ AGENT_BRIDGE_TEST_TMP: base }) });
+  assert.equal(r.status, 0, `the run proceeds (got ${r.status}); out:\n${r.stdout}\n${r.stderr}`);
+  assert.ok(fs.existsSync(marker), "the fixture ran");
+  assert.ok(!fs.existsSync(path.join(base, "1")), "the dead run's per-run folder (read-only inside) was reclaimed");
+  assert.ok(!fs.existsSync(path.join(base, "2")), "every numeric folder of the dead run was reclaimed");
+  assert.ok(fs.existsSync(path.join(base, "keep")), "a non-numeric entry is left alone");
+  assert.equal(r.stderr.split("\n").filter((l) => /reclaimed/.test(l)).length, 1, `one reclaim line: ${r.stderr}`);
+  assert.match(r.stderr, /reclaimed 2 .*\b1\b.*\b2\b/);
+  assert.match(r.stdout, /temp check: 0 left behind/);
+  assert.ok(!fs.existsSync(path.join(base, "run.lock")), "the lock is released");
+});
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGALRM"] as const) {
+  test(`(r6-1) ${signal} to a top-level runner kills its children, removes its run folder, releases the lock and exits non-zero`, {
+    timeout: 120000,
+    skip: process.platform === "win32" ? "POSIX signals" : false,
+  }, async () => {
+    const base = shortDir("sg");
+    const dir = shortDir("fx");
+    const pidFile = path.join(dir, "leaf.pid");
+    const fixture = path.join(dir, "hang.test.ts");
+    fs.writeFileSync(fixture, `import { test } from "node:test";\nimport * as fs from "node:fs";\ntest("hangs", async () => { fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); await new Promise(() => setInterval(() => {}, 1000)); });\n`);
+    const child = spawn(process.execPath, [runner, fixture], { cwd: root, env: cleanEnv({ AGENT_BRIDGE_TEST_TMP: base }), stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    const exited = new Promise<{ code: number | null; sig: string | null }>((resolve) => child.on("exit", (code, sig) => resolve({ code, sig })));
+    let leaf = 0;
+    try {
+      for (let i = 0; i < 600 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 100));
+      assert.ok(fs.existsSync(pidFile), `the hanging fixture started; out:\n${out}`);
+      leaf = Number(fs.readFileSync(pidFile, "utf8"));
+      child.kill(signal);
+      const { code, sig } = await exited;
+      assert.equal(sig, null, `the runner handled ${signal} itself instead of dying from it; out:\n${out}`);
+      assert.ok(code !== 0 && code !== null, `exits non-zero (got ${code})`);
+      await new Promise((r) => setTimeout(r, 300));
+      let leafAlive = true;
+      try { process.kill(leaf, 0); } catch { leafAlive = false; }
+      assert.equal(leafAlive, false, "the test-file process was killed");
+      assert.ok(!fs.existsSync(base), `the run folder, the lock and the empty base are gone (left: ${fs.existsSync(base) ? fs.readdirSync(base).join(", ") : ""})`);
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+      if (leaf) { try { process.kill(leaf, "SIGKILL"); } catch { /* gone */ } }
+    }
+  });
+}
+
+test("(r6-2) pid reuse: a lock naming a LIVE but unrelated pid is stale when it is too old or from another host; a fresh one on this host is live", () => {
+  const live = process.ppid; // alive, and not a test runner of this base
+  const old = shortDir("pr");
+  fs.writeFileSync(path.join(old, "run.lock"), lockLines(live, Date.now() - mod.LOCK_MAX_AGE_MS - 60000, os.hostname()));
+  assert.equal(mod.liveLockHolder(old), null, "older than the maximum age: stale even though the pid is alive");
+  const got = mod.acquireRunLock(old);
+  assert.ok(got.release, `taken over: ${got.refusal}`);
+  got.release();
+  assert.ok(!fs.existsSync(path.join(old, "run.lock")), "released");
+
+  const other = shortDir("pr");
+  fs.writeFileSync(path.join(other, "run.lock"), lockLines(live, Date.now(), `${os.hostname()}-elsewhere`));
+  assert.equal(mod.liveLockHolder(other), null, "another host's lock: its pid means nothing here");
+
+  const fresh = shortDir("pr");
+  fs.writeFileSync(path.join(fresh, "run.lock"), lockLines(live, Date.now(), os.hostname()));
+  assert.equal(mod.liveLockHolder(fresh), live, "a fresh lock on this host with a live pid is live");
+  assert.match(mod.acquireRunLock(fresh).refusal ?? "", new RegExp(`pid ${live}`));
+});
+
+test("(r6-2) the runner's own lock records its pid, start time and hostname", () => {
+  const base = shortDir("pr");
+  const before = Date.now();
+  const got = mod.acquireRunLock(base);
+  try {
+    const [pid, startedAt, host] = fs.readFileSync(path.join(base, "run.lock"), "utf8").split("\n");
+    assert.equal(Number(pid), process.pid);
+    assert.ok(Number(startedAt) >= before && Number(startedAt) <= Date.now(), `start time recorded (${startedAt})`);
+    assert.equal(host, os.hostname());
+  } finally {
+    got.release?.();
+  }
+});
+
+test("(r6-3) two takeovers of one stale lock, interleaved: exactly one wins, and the loser never removes the winner's lock", () => {
+  const base = shortDir("rc");
+  const lock = path.join(base, "run.lock");
+  fs.writeFileSync(lock, String(deadPid()));
+  // Both runs judge the same dead lock stale. The rival (a live pid) then
+  // completes its takeover BEFORE this run acts on its own stale verdict —
+  // the interleaving that let both unlink and both "win".
+  const rivalPid = process.ppid;
+  let rival: { release?: () => void; refusal?: string } | null = null;
+  const ours = mod.acquireRunLock(base, { onStale: () => { rival ??= mod.acquireRunLock(base, { pid: rivalPid }); } });
+  try {
+    assert.ok(rival?.release, `the rival's takeover won: ${rival?.refusal}`);
+    assert.ok(ours.refusal, "this run refused instead of taking the rival's fresh lock");
+    assert.match(ours.refusal, new RegExp(`pid ${rivalPid}`));
+    assert.equal(fs.readFileSync(lock, "utf8").split("\n")[0], String(rivalPid), "the rival's lock is in place");
+    assert.deepEqual(fs.readdirSync(base), ["run.lock"], "no set-aside copy is left behind");
+  } finally {
+    rival?.release?.();
+    ours.release?.();
+  }
+});
+
+test("(r6-4) the socket-path budget counts BYTES, so a non-ASCII folder is measured as the kernel sees it", () => {
+  const dir = path.join(path.sep, "é".repeat(45)); // 46 characters, 91 bytes: 67 characters but 112 bytes with the pipe name
+  const b = mod.tsxPipeBudget(dir, { platform: "darwin", euid: 501 });
+  const expected = Buffer.byteLength(path.join(dir, "tsx-501", "9999999.pipe"));
+  assert.equal(b.length, expected, "the length is the UTF-8 byte count");
+  assert.equal(b.ok, false, `${expected} bytes is over macOS's 103`);
 });

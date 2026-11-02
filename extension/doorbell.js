@@ -59,6 +59,24 @@ function classifyUpdateBroadcast(text) {
   return null;
 }
 
+/**
+ * The palette line for a manual update check's result, or undefined for a
+ * status that shows none. v0.7.7 round 6 (review, LOW): "above-pin" (the
+ * install is newer than runtime.pin) has its own line; it used to share
+ * "pinned"'s, which said the newest RELEASE was above the pin.
+ */
+function updateCheckMessage(r, home) {
+  return { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
+    "staging-failed": `Update ${r.latest} failed its staged build (attempt ${r.attempts ?? "?"}); staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+    "staging-capped": `Update ${r.latest} failed its staging ${r.attempts} times; not retried until a newer tag appears or you ask again.`,
+    "disk-floor": `Update ${r.latest} not staged: free disk is below the floor. Free space and try again.`,
+    "updates-paused": "Updates are paused by policy (updates.paused); nothing is fetched or staged.",
+    "pinned": `Newest release ${r.latest} is above the policy runtime.pin ${r.pin}; staying on ${r.current}.`,
+    "above-pin": `The installed ${r.current} is above the policy runtime.pin ${r.pin}; nothing is staged and the updater never downgrades. Set the pin to ${r.current} or remove it.`,
+    "pin-missing": `The policy runtime.pin ${r.pin} names no release tag; nothing staged, staying on ${r.current}.`,
+    "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+}
+
 /** #55: one editor notification per owner-level event, with one action each.
  * Grounded in corpora/vendor/vscode/vscode-api.d.ts.md:11288-11306
  * (showInformationMessage(message, ...items) -> Thenable<item|undefined> on
@@ -574,10 +592,34 @@ async function start(ctx) {
       return decideProvided;
     }
     // #62 (v0.7.7): the effective command list's hash applied to the worker
-    // during THIS doorbell's lifetime. In memory on purpose: a window reload
-    // drops the worker's in-memory list, so every doorbell start applies it
-    // again; within one lifetime an unchanged hash is skipped.
+    // during THIS doorbell's lifetime. In memory on purpose: every doorbell
+    // start applies the list again; within one lifetime an unchanged hash is
+    // skipped.
+    // v0.7.7 round 6 (review, LOW): does Zoo keep a startNewTask
+    // configuration for later tasks? Per the vendor notes, yes — it is not
+    // per-task. createTask passes it to contextProxy.setValues and writes
+    // allowedCommands/deniedCommands to the editor's GLOBAL setting
+    // (corpora/vendor/zoo-code/observed/command-policy-3.91.md:30, setValues
+    // at :42); extension-api-3.91.md:14 records the configuration as
+    // "persisted into the user's settings". At activation Zoo copies that
+    // setting into its global state only when the state's list is empty
+    // (command-policy-3.91.md:12). The notes do NOT show that the list in
+    // force after a reload is the one this doorbell last applied (the owner
+    // or another window can change Zoo's lists in between), so the record on
+    // disk — written when a task applied the list — is not proof after a
+    // restart. On every doorbell start it is marked appliedThisStart: false;
+    // doctor (server/src/doctor.ts checkCommandPolicy) reports the list as
+    // not yet applied until the next task applies it and sets it true.
     let appliedCommandsHash = null;
+    {
+      const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
+      try {
+        const rec = JSON.parse(fs.readFileSync(appliedFile, "utf8"));
+        if (rec && rec.appliedThisStart !== false) {
+          fs.writeFileSync(appliedFile, JSON.stringify({ ...rec, appliedThisStart: false }) + "\n");
+        }
+      } catch { /* no record (nothing applied yet) or unreadable: doctor already reports not applied */ }
+    }
 
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
@@ -1349,7 +1391,7 @@ async function start(ctx) {
         if (configuration.allowedCommands) {
           appliedCommandsHash = cmdHash;
           try {
-            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
+            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString(), appliedThisStart: true }) + "\n");
             mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
             mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (effective list ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
             log(`applied the effective command list ${cmdHash.slice(0, 8)} to ${product}`);
@@ -1764,14 +1806,7 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
     const r = await updater.check();
     out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
     if (manual) {
-      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
-        "staging-failed": `Update ${r.latest} failed its staged build (attempt ${r.attempts ?? "?"}); staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
-        "staging-capped": `Update ${r.latest} failed its staging ${r.attempts} times; not retried until a newer tag appears or you ask again.`,
-        "disk-floor": `Update ${r.latest} not staged: free disk is below the floor. Free space and try again.`,
-        "updates-paused": "Updates are paused by policy (updates.paused); nothing is fetched or staged.",
-        "pinned": `Newest release ${r.latest} is above the policy runtime.pin ${r.pin}; staying on ${r.current}.`,
-        "pin-missing": `The policy runtime.pin ${r.pin} names no release tag; nothing staged, staying on ${r.current}.`,
-        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+      const msg = updateCheckMessage(r, home);
       if (msg) vscode.window.showInformationMessage(msg);
     }
     return r;
@@ -1911,4 +1946,5 @@ module.exports = {
   _notifyOwner: notifyOwner,
   _ownerNotified: ownerNotified,
   _classifyUpdateBroadcast: classifyUpdateBroadcast,
+  _updateCheckMessage: updateCheckMessage,
 };

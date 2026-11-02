@@ -407,7 +407,8 @@ const STATUS_REASON = {
   "staging-capped": "the version failed its staging the maximum number of times; not retried until a newer tag appears or the owner asks (#142)",
   "disk-floor": "free disk is below the floor; staging refused until space is freed (#142)",
   "updates-paused": "policy.json updates.paused is true: the updater fetches and stages nothing until it is cleared (#142)",
-  "pinned": "the workspace is at (or above) the policy runtime.pin; nothing is staged past the pin (#142)",
+  "pinned": "the workspace is at the policy runtime.pin; nothing is staged past the pin (#142)",
+  "above-pin": "the installed version is above the policy runtime.pin (installed before the pin was set); nothing is staged and the updater never downgrades — set the pin to the installed version or remove it (v0.7.7)",
   "pin-missing": "the policy runtime.pin names no release tag on the remote; nothing is staged until it does (v0.7.7)",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
@@ -915,10 +916,16 @@ class Updater {
       if (pin) {
         const pinTag = `v${String(pin).replace(/^v/, "")}`;
         const vsPin = compareVersions(current, pinTag);
-        if (vsPin >= 0) {
-          if (vsPin > 0) this.log(`installed ${current} is above the policy pin ${pin}; the updater never downgrades (runtime.pin)`);
-          else if (compareVersions(latest, pinTag) > 0) this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
-          if (vsPin === 0 && compareVersions(latest, pinTag) <= 0) return { status: "up-to-date", current, latest, pin };
+        // v0.7.7 round 6 (review, LOW): above the pin is its own status —
+        // "pinned" (and its palette line, "Newest release X is above the
+        // pin") describes a workspace AT the pin with newer tags out.
+        if (vsPin > 0) {
+          this.log(`installed ${current} is above the policy pin ${pin}; the updater never downgrades (runtime.pin)`);
+          return { status: "above-pin", current, latest, pin };
+        }
+        if (vsPin === 0) {
+          if (compareVersions(latest, pinTag) <= 0) return { status: "up-to-date", current, latest, pin };
+          this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
           return { status: "pinned", current, latest, pin };
         }
         if (!tags.map((t) => t.trim()).includes(pinTag)) {

@@ -21,6 +21,7 @@ import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { loadApprovedCommands, effectiveCommands } from "../server/src/policy.js";
+import { checkCommandPolicy } from "../server/src/doctor.js";
 
 const require = createRequire(import.meta.url);
 const Module = require("node:module");
@@ -175,5 +176,53 @@ describe("v0.7.7: doorbell fixes", () => {
       await until(() => s.zoo.tasks.length === 4);
       assert.deepStrictEqual(s.zoo.configs[3], {}, "skipped again within the new lifetime");
     } finally { ext.deactivate(); }
+  });
+
+  // v0.7.7 round 6 (review, LOW, #62): the applied-commands record outlived
+  // the reload, so doctor said "applied" between a reload and the next task.
+  it("#62: after a doorbell start the record says the list needs re-applying, and doctor WARNs until the next task applies it", async () => {
+    const s = setup();
+    writePolicy(s.ws, { workers: { commands: { allow: ["node scripts/x.js"], deny: ["terraform apply"] } } });
+    const mb = await import(pathToFileURL(mailboxPath).href);
+    const recordFile = path.join(s.ws, ".agent-bridge", "applied-commands-zoo.json");
+    const finish = (n: number) => {
+      s.zoo.say(`task-${n}`, "completion_result", "done");
+      s.zoo.ask(`task-${n}`, "completion_result");
+      s.zoo.stack = [];
+      s.zoo.emit("taskCompleted", `task-${n}`);
+    };
+    let ext = await activate(s);
+    try {
+      mb.sendMessage(s.ws, "claude", "zoo", "first");
+      await until(() => s.zoo.tasks.length === 1);
+      await until(() => fs.existsSync(recordFile));
+      assert.strictEqual(checkCommandPolicy(s.ws, root).status, "OK", "applied in this doorbell's lifetime");
+      finish(1);
+    } finally { ext.deactivate(); }
+    ext = await activate(s); // a window reload: a new doorbell lifetime
+    try {
+      const rec = JSON.parse(fs.readFileSync(recordFile, "utf8"));
+      assert.strictEqual(rec.appliedThisStart, false, `the record is marked for re-applying: ${JSON.stringify(rec)}`);
+      const between = checkCommandPolicy(s.ws, root);
+      assert.strictEqual(between.status, "WARN", `doctor is truthful between the reload and the next task: ${between.detail}`);
+      assert.match(between.detail, /not yet applied to zoo/);
+      mb.sendMessage(s.ws, "claude", "zoo", "second");
+      await until(() => s.zoo.tasks.length === 2);
+      await until(() => JSON.parse(fs.readFileSync(recordFile, "utf8")).appliedThisStart === true);
+      assert.strictEqual(checkCommandPolicy(s.ws, root).status, "OK", "applied again with the next task");
+    } finally { ext.deactivate(); }
+  });
+
+  // v0.7.7 round 6 (review, LOW): the palette message for an install above
+  // the pin said the newest RELEASE was above the pin.
+  it("the update-check palette message for above-pin names the installed version and what to do", () => {
+    current = setup();
+    const doorbell = require(path.join(root, "extension", "doorbell.js"));
+    const msg = doorbell._updateCheckMessage?.({ status: "above-pin", current: "0.3.0", latest: "v0.3.0", pin: "0.2.0" }, "/home");
+    assert.ok(msg, "above-pin has its own message");
+    assert.match(msg, /installed 0\.3\.0 is above the policy runtime\.pin 0\.2\.0/i);
+    assert.match(msg, /nothing (is )?staged/i);
+    assert.match(msg, /set the pin to 0\.3\.0 or remove it/i);
+    assert.doesNotMatch(msg, /Newest release/);
   });
 });

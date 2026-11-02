@@ -25,12 +25,13 @@
 // git-ignored) or AGENT_BRIDGE_TEST_TMP; the per-run folder is <base>/<n>, and
 // every child gets it as TMPDIR/TMP/TEMP. A folder too long for tsx's IPC pipe
 // FAILS the run before anything starts — there is no fallback. A top-level run
-// holds <base>/run.lock (its pid) for its lifetime, so a second top-level run on
+// holds <base>/run.lock (round 6: pid, start time, host) for its lifetime, so a second top-level run on
 // the same base refuses even when its env was rebuilt (2026-11-02: ~70
 // concurrent suites). The leftover check judges only this run's per-run folder
 // and base; new scratch in the OS temp folder is a warning line, never a failure.
 import * as fs from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -97,7 +98,9 @@ export function testTmpBase({ root = packageRoot, env = process.env } = {}) {
  * and 103 bytes on macOS."
  */
 export function tsxPipeBudget(dir, { platform = process.platform, euid = typeof process.geteuid === "function" ? process.geteuid() : 0 } = {}) {
-  const length = path.join(dir, `tsx-${euid}`, `${"9".repeat(7)}.pipe`).length;
+  // v0.7.7 round 6: the limit is in BYTES (sun_path is a byte array), so a
+  // non-ASCII folder is measured as UTF-8 bytes, not JavaScript characters.
+  const length = Buffer.byteLength(path.join(dir, `tsx-${euid}`, `${"9".repeat(7)}.pipe`));
   const limit = platform === "win32" ? Infinity : platform === "darwin" ? 103 : 107;
   return { length, limit, ok: length <= limit };
 }
@@ -145,48 +148,134 @@ export function perRunTmpDir({ root = packageRoot, env = process.env } = {}) {
 }
 
 /**
+ * v0.7.7 round 6 (review, MEDIUM — pid reuse): the longest a run.lock counts
+ * as live, whatever its pid says. The runner enforces no overall run timeout
+ * (only the per-test --test-timeout, testTimeoutMs below), so this is a fixed,
+ * generous ceiling: far longer than any full suite, short enough that a dead
+ * run's lock whose pid was reused does not block the base for ever.
+ */
+export const LOCK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * v0.7.7 round 6: the run.lock contents — one value per line: pid, start time
+ * (ms since the epoch), hostname, and a random token so two locks never read
+ * the same. The pid comes first, so a lock written by an older runner (just
+ * the pid) still parses.
+ */
+function lockContents(pid, startedAt, host) {
+  return `${pid}\n${startedAt}\n${host}\n${randomUUID()}\n`;
+}
+
+/** v0.7.7 round 6: <base>/run.lock parsed, or null when there is none. Unparseable contents give pid NaN (stale). */
+function readLock(base) {
+  let raw;
+  try { raw = fs.readFileSync(path.join(base, LOCK_NAME), "utf8"); } catch { return null; }
+  const [pid, startedAt, host] = raw.split("\n").map((l) => l.trim());
+  return { raw, pid: Number.parseInt(pid, 10), startedAt: startedAt ? Number(startedAt) : null, host: host || null };
+}
+
+/**
+ * v0.7.7 round 6: whether a parsed lock belongs to a live run. Stale when the
+ * pid is not a positive integer, the lock names another host (its pid means
+ * nothing here), it is older than maxAgeMs (a reused pid), or the pid is dead.
+ * Liveness: Node docs (https://nodejs.org/api/process.html, Signal events,
+ * read 2026-11-02): "0 can be sent to test for the existence of a process, it
+ * has no effect if the process exists, but will throw an error if the process
+ * does not exist" — EPERM means it exists but is not ours.
+ */
+function lockIsLive(held, { host = os.hostname(), now = Date.now(), maxAgeMs = LOCK_MAX_AGE_MS } = {}) {
+  if (!held || !Number.isInteger(held.pid) || held.pid <= 0) return false;
+  if (held.host !== null && held.host !== host) return false;
+  if (held.startedAt !== null && !(now - held.startedAt <= maxAgeMs)) return false;
+  try { process.kill(held.pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+/**
  * v0.7.7 (the recursion of 2026-11-02): take <base>/run.lock for a top-level
- * run. Returns { release } or { refusal }: a lock held by a LIVE pid other
- * than ours refuses; a lock from a dead pid (or unreadable) is taken over.
- * Independent of env vars, so a runner started with a rebuilt env on the same
- * base still refuses.
+ * run. Returns { release, tookOverFrom } or { refusal }: a lock held by a LIVE
+ * run other than ours refuses; a stale lock (lockIsLive above) is taken over,
+ * and tookOverFrom names the dead holder's pid so the caller can reclaim what
+ * that run left. Independent of env vars, so a runner started with a rebuilt
+ * env on the same base still refuses.
  * Hand-rolled, justified per the owner rules §3: what was checked — Node's fs
  * (corpora/vendor/nodejs/fs.md) has no lock API; its exclusive-create flag
  * "'wx': Like 'w' but fails if the path exists" (fs.md:9264) is the atomic
- * primitive used here. Liveness: Node docs (https://nodejs.org/api/process.html,
- * Signal events, read 2026-11-02): "0 can be sent to test for the existence of
- * a process, it has no effect if the process exists, but will throw an error
- * if the process does not exist" — EPERM means it exists but is not ours.
+ * primitive used here.
+ * v0.7.7 round 6 (review, LOW — takeover race): two runs that both judged the
+ * same lock stale both unlinked it, so the second unlinked the FIRST run's
+ * fresh lock and both ran. A takeover now renames the lock to a name only this
+ * call uses (a rename is atomic: of two renames of one file, one gets ENOENT),
+ * then checks the moved file is the very lock it judged stale. If another run
+ * re-created the lock in between, the moved file is that run's live lock: it
+ * is linked back (fs.linkSync fails with EEXIST rather than overwrite) and the
+ * lock is judged again, so this run refuses. `onStale` is a test seam called
+ * between the stale verdict and the takeover, to force that interleaving.
  */
-export function acquireRunLock(base, { pid = process.pid } = {}) {
+export function acquireRunLock(base, { pid = process.pid, host = os.hostname(), maxAgeMs = LOCK_MAX_AGE_MS, onStale = null } = {}) {
   const lock = path.join(base, LOCK_NAME);
   fs.mkdirSync(base, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const mine = lockContents(pid, Date.now(), host);
+  let tookOverFrom = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      fs.writeFileSync(lock, String(pid), { flag: "wx" });
+      fs.writeFileSync(lock, mine, { flag: "wx" });
       const release = () => {
-        try { if (fs.readFileSync(lock, "utf8").trim() === String(pid)) fs.unlinkSync(lock); } catch { /* already gone */ }
+        try { if (fs.readFileSync(lock, "utf8") === mine) fs.unlinkSync(lock); } catch { /* already gone */ }
       };
-      return { release };
+      return { release, tookOverFrom };
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
     }
-    const holder = liveLockHolder(base);
-    if (holder !== null && holder !== pid) {
-      return { refusal: `agent-bridge run-tests: refusing to start: another test run (pid ${holder}) holds ${lock}; one top-level run per base — wait for it, or set AGENT_BRIDGE_TEST_TMP to another folder inside the workspace\n` };
+    const held = readLock(base);
+    if (held === null) continue; // released between our create and our read: create again
+    if (held.pid !== pid && lockIsLive(held, { host, maxAgeMs })) {
+      return { refusal: `agent-bridge run-tests: refusing to start: another test run (pid ${held.pid}) holds ${lock}; one top-level run per base — wait for it, or set AGENT_BRIDGE_TEST_TMP to another folder inside the workspace\n` };
     }
-    // Stale (dead pid, unreadable) or our own: take it over.
-    try { fs.unlinkSync(lock); } catch { /* raced away */ }
+    // Stale (dead or reused pid, too old, another host, unreadable) or our own: take it over.
+    onStale?.();
+    const aside = `${lock}.${pid}-${randomUUID()}`;
+    try {
+      fs.renameSync(lock, aside);
+    } catch (e) {
+      if (e.code === "ENOENT") continue; // another run moved it first: judge again
+      throw e;
+    }
+    let moved = null;
+    try { moved = fs.readFileSync(aside, "utf8"); } catch { /* vanished */ }
+    if (moved !== held.raw) {
+      // Not the lock we judged: another run's fresh lock. Put it back, judge again.
+      try { fs.linkSync(aside, lock); } catch { /* a newer lock is already in place */ }
+    } else if (held.pid !== pid) {
+      tookOverFrom = held.pid;
+    }
+    try { fs.unlinkSync(aside); } catch { /* gone */ }
   }
   return { refusal: `agent-bridge run-tests: refusing to start: could not take ${lock}\n` };
 }
 
-/** v0.7.7: the live pid holding <base>/run.lock, or null (no lock, unreadable, or a dead pid). */
-export function liveLockHolder(base) {
-  let holder = NaN;
-  try { holder = Number.parseInt(fs.readFileSync(path.join(base, LOCK_NAME), "utf8").trim(), 10); } catch { return null; }
-  if (!Number.isInteger(holder) || holder <= 0) return null;
-  try { process.kill(holder, 0); return holder; } catch (e) { return e.code === "EPERM" ? holder : null; }
+/** v0.7.7: the live pid holding <base>/run.lock, or null (no lock, unreadable, or stale — round 6: see lockIsLive). */
+export function liveLockHolder(base, opts = {}) {
+  const held = readLock(base);
+  return lockIsLive(held, opts) ? held.pid : null;
+}
+
+/**
+ * v0.7.7 round 6 (review, MEDIUM): after a stale-lock takeover, remove the
+ * per-run folders the dead run left (an interrupted run skips its cleanup).
+ * Only real directories with all-digit names — the names perRunTmpDir makes —
+ * are removed (a symlink is never followed); while the lock was stale no live
+ * run used this base, so every such folder is the dead run's. Uses the
+ * permission-restoring removal (restoreWriteAndRemove). Returns the names.
+ */
+export function reclaimDeadRunFolders(base) {
+  const names = [];
+  for (const name of listDir(base)) {
+    if (!/^\d+$/.test(name)) continue;
+    try { if (!fs.lstatSync(path.join(base, name)).isDirectory()) continue; } catch { continue; }
+    restoreWriteAndRemove(path.join(base, name));
+    names.push(name);
+  }
+  return names;
 }
 
 /** v0.7.7: a folder's entry names, minus the lock file; [] when it does not exist. */
@@ -340,13 +429,101 @@ export function summaryLines(output) {
 // check: N left behind: ..."). New scratch-named entries in the OS temp folder
 // get a "temp warning:" line only: other processes share that folder.
 export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process.cwd(), stdio = "inherit", log = null, nested = null } = {}) {
+  const run = prepareRun(files, { timeoutMs, cwd, nested });
+  if (run.refusedResult) return run.refusedResult;
+  let r = null;
+  let output = null;
+  let result;
+  try {
+    if (log) {
+      r = spawnSync(run.command, run.args, { ...run.opts, stdio: ["inherit", "pipe", "pipe"], encoding: "buffer" });
+      output = `${r.stdout?.toString() ?? ""}${r.stderr?.toString() ?? ""}`;
+    } else {
+      r = spawnSync(run.command, run.args, { ...run.opts, stdio });
+    }
+  } finally {
+    // Pass or fail (#113): the run's scratch folder never outlives the run.
+    result = finishRun(run, { status: r?.status ?? null, output, log });
+  }
+  return result;
+}
+
+/**
+ * v0.7.7 round 6 (review, MEDIUM): the CLI entry point's run. The same
+ * prepare/finish as runTestFiles, but the child is spawned asynchronously so
+ * this process can act on SIGINT/SIGTERM: spawnSync blocks the event loop, and
+ * Node runs a signal listener only on the event loop, so a Ctrl-C (or a kill)
+ * used to end the runner by the signal's default action — skipping its
+ * cleanup and leaving tmp/abt/run.lock and the per-run folder behind. Node
+ * docs (https://nodejs.org/api/process.html, Signal events, read 2026-11-02):
+ * "'SIGTERM' and 'SIGINT' have default handlers on non-Windows platforms that
+ * reset the terminal mode before exiting with code 128 + signal number. If one
+ * of these signals has a listener installed, its default behavior will be
+ * removed (Node.js will no longer exit)." On a signal the listener kills the
+ * child's whole process group (POSIX: the child leads its own group, so the
+ * npx -> tsx -> node --test -> test-file chain dies together), waits for it to
+ * exit, removes the run folder and releases the lock (finishRun), then exits
+ * with 128 + the signal number. A second signal while cleaning up is ignored.
+ */
+export function runTestFilesWithSignals(files, { timeoutMs = testTimeoutMs(), cwd = process.cwd(), log = null } = {}) {
+  const run = prepareRun(files, { timeoutMs, cwd, nested: null });
+  if (run.refusedResult) return Promise.resolve(run.refusedResult);
+  const group = process.platform !== "win32";
+  return new Promise((resolve) => {
+    const child = spawn(run.command, run.args, { ...run.opts, stdio: log ? ["inherit", "pipe", "pipe"] : "inherit", detached: group });
+    const chunks = [];
+    if (log) {
+      child.stdout.on("data", (d) => chunks.push(d));
+      child.stderr.on("data", (d) => chunks.push(d));
+    }
+    let caught = null;
+    const killTree = (sig) => {
+      try { if (group) process.kill(-child.pid, sig); else child.kill(sig); } catch { /* already gone */ }
+    };
+    const onSignal = (sig) => {
+      if (caught) return;
+      caught = sig;
+      process.stderr.write(`agent-bridge run-tests: ${sig} received: stopping the test run and removing its scratch\n`);
+      killTree(sig);
+      // A child that ignores the signal is killed outright after 5 s.
+      setTimeout(() => killTree("SIGKILL"), 5000).unref();
+    };
+    // SIGALRM too: a time cap such as `perl -e 'alarm N; exec ...'` stops the run with it.
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGALRM"].filter((s) => s in os.constants.signals);
+    for (const sig of signals) process.on(sig, onSignal);
+    let done = false;
+    const finish = (status) => {
+      if (done) return;
+      done = true;
+      const output = log ? Buffer.concat(chunks).toString() : null;
+      const result = finishRun(run, { status, output, log });
+      for (const sig of signals) process.off(sig, onSignal);
+      if (caught) result.status = 128 + (os.constants.signals[caught] ?? 1);
+      resolve(result);
+    };
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      // The leader may exit before the rest of its group: make sure none of it outlives the run.
+      if (caught) killTree("SIGKILL");
+      finish(code);
+    });
+  });
+}
+
+/**
+ * v0.7.7 round 6: everything runTestFiles did before spawning — the depth
+ * guard, the base's lock (reclaiming a dead run's folders on a stale-lock
+ * takeover), the snapshots and the per-run folder. Returns { refusedResult }
+ * when the run must not start, else what finishRun needs plus the command.
+ */
+function prepareRun(files, { timeoutMs, cwd, nested }) {
   // #142 round 4: too deep in a runner tree — refuse before making or
   // spawning anything (the same guard as the CLI entry point, for a caller
   // that imports this function).
   const depth = testDepth();
   const refused = (line) => {
     process.stderr.write(line.endsWith("\n") ? line : `${line}\n`);
-    return { status: 1, timeoutMs, tmpDir: null, tmpBase: null, tempCheck: "not-run", refused: true };
+    return { refusedResult: { status: 1, timeoutMs, tmpDir: null, tmpBase: null, tempCheck: "not-run", refused: true } };
   };
   if (depth >= MAX_TEST_DEPTH) return refused(depthRefusal(depth));
   const npx = process.platform === "win32" ? "npx.cmd" : "npx";
@@ -383,6 +560,16 @@ export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process
     const got = acquireRunLock(baseDir);
     if (got.refusal) return refused(got.refusal);
     lock = got;
+    // v0.7.7 round 6 (review, MEDIUM): a run killed before its cleanup left
+    // its per-run folder(s) here. Taking over its stale lock, reclaim them
+    // BEFORE the snapshot — otherwise they count as pre-existing, are never
+    // judged or removed, and keep the base from ever being removed.
+    if (got.tookOverFrom !== null) {
+      const reclaimed = reclaimDeadRunFolders(baseDir);
+      if (reclaimed.length > 0) {
+        process.stderr.write(`per-run tmp: reclaimed ${reclaimed.length} folder${reclaimed.length === 1 ? "" : "s"} left by a dead run (pid ${got.tookOverFrom}) in ${baseDir}: ${reclaimed.join(", ")}\n`);
+      }
+    }
     baseBefore = new Set(listDir(baseDir));
     osBefore = snapshotScratch(osTmp);
   }
@@ -405,58 +592,60 @@ export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process
     shell: process.platform === "win32",
     env: { ...env, AGENT_BRIDGE_TEST_RUN: "1", AGENT_BRIDGE_TEST_DEPTH: String(depth + 1), AGENT_BRIDGE_TEST_TIMEOUT_MS: String(timeoutMs), AGENT_BRIDGE_REAL_TMPDIR: osTmp, TMPDIR: tmp.dir, TMP: tmp.dir, TEMP: tmp.dir },
   };
-  let r;
-  let tempFailure = false;
-  try {
-    if (log) {
-      r = spawnSync(npx, ["--yes", "tsx", "--test", `--test-timeout=${timeoutMs}`, ...files], { ...opts, stdio: ["inherit", "pipe", "pipe"], encoding: "buffer" });
-      const full = `${r.stdout?.toString() ?? ""}${r.stderr?.toString() ?? ""}`;
-      try { fs.writeFileSync(log, full); } catch { /* the log is best-effort; the run's exit code is the gate */ }
-      for (const line of summaryLines(full)) process.stdout.write(`${line}\n`);
-    } else {
-      r = spawnSync(npx, ["--yes", "tsx", "--test", `--test-timeout=${timeoutMs}`, ...files], { ...opts, stdio });
+  const args = ["--yes", "tsx", "--test", `--test-timeout=${timeoutMs}`, ...files];
+  return { command: npx, args, opts, timeoutMs, tmp, isNested, lock, baseDir, baseBefore, osBefore, osTmp, env };
+}
+
+/**
+ * The cleanup and verification after the child exits (pass, fail or signal).
+ * `status` is the child's exit code (null when it died by a signal); with
+ * `log`, `output` is the child's captured output, written to the log with the
+ * summary lines re-printed to stdout.
+ */
+function finishRun(run, { status, output, log }) {
+  const { timeoutMs, tmp, isNested, lock, baseDir, baseBefore, osBefore, osTmp, env } = run;
+  if (log && output !== null) {
+    try { fs.writeFileSync(log, output); } catch { /* the log is best-effort; the run's exit code is the gate */ }
+    for (const line of summaryLines(output)) process.stdout.write(`${line}\n`);
+  }
+  const left = [];
+  // Pass or fail (#113): the run's scratch folder never outlives the run. Best
+  // effort by design — cleanup must never mask a test failure with a throw.
+  // #113 round 3: restoreWriteAndRemove — a read-only subfolder (a test's
+  // chmod 0444) must not let the whole tree survive the run.
+  restoreWriteAndRemove(tmp.dir);
+  if (fs.existsSync(tmp.dir)) left.push(`${tmp.dir} (still present after the run)`);
+  if (!isNested) {
+    // v0.7.7: the base is this run's alone while it holds the lock, so EVERY
+    // new entry in it (not just scratch-named ones) was made by this run's
+    // tree and is judged. The lock is released first; then the base is
+    // removed when empty (#113 round 2: an empty base was left behind on the
+    // owner's machine) — rmdir only, so pre-existing entries stay.
+    lock.release();
+    for (const name of listDir(baseDir)) {
+      if (baseBefore.has(name) || path.join(baseDir, name) === tmp.dir) continue;
+      left.push(path.join(baseDir, name));
     }
-  } finally {
-    const left = [];
-    // Pass or fail (#113): the run's scratch folder never outlives the run. Best
-    // effort by design — cleanup must never mask a test failure with a throw.
-    // #113 round 3: restoreWriteAndRemove — a read-only subfolder (a test's
-    // chmod 0444) must not let the whole tree survive the run.
-    restoreWriteAndRemove(tmp.dir);
-    if (fs.existsSync(tmp.dir)) left.push(`${tmp.dir} (still present after the run)`);
-    if (!isNested) {
-      // v0.7.7: the base is this run's alone while it holds the lock, so EVERY
-      // new entry in it (not just scratch-named ones) was made by this run's
-      // tree and is judged. The lock is released first; then the base is
-      // removed when empty (#113 round 2: an empty base was left behind on the
-      // owner's machine) — rmdir only, so pre-existing entries stay.
-      lock.release();
-      for (const name of listDir(baseDir)) {
-        if (baseBefore.has(name) || path.join(baseDir, name) === tmp.dir) continue;
-        left.push(path.join(baseDir, name));
-      }
-      try { fs.rmdirSync(baseDir); } catch { /* not empty: a pre-existing entry or a leftover stays */ }
-      // The default base's parent (<repo root>/tmp) too, when nothing else is in it.
-      if (!(env.AGENT_BRIDGE_TEST_TMP && env.AGENT_BRIDGE_TEST_TMP.trim())) {
-        try { fs.rmdirSync(path.dirname(baseDir)); } catch { /* holds other files (logs): stays */ }
-      }
-      // v0.7.7: the OS temp folder is shared with every other process (parallel
-      // runs in other workspaces, any tool), so new scratch-named entries there
-      // are only NAMED — a warning, never a failure.
-      const fresh = [...snapshotScratch(osTmp)].filter((n) => !osBefore.has(n)).map((n) => path.join(osTmp, n));
-      if (fresh.length > 0) {
-        process.stderr.write(`temp warning: ${fresh.length} new scratch-named entr${fresh.length === 1 ? "y" : "ies"} in the OS temp folder (shared with other processes, not judged): ${fresh.join(", ")}\n`);
-      }
+    try { fs.rmdirSync(baseDir); } catch { /* not empty: a pre-existing entry or a leftover stays */ }
+    // The default base's parent (<repo root>/tmp) too, when nothing else is in it.
+    if (!(env.AGENT_BRIDGE_TEST_TMP && env.AGENT_BRIDGE_TEST_TMP.trim())) {
+      try { fs.rmdirSync(path.dirname(baseDir)); } catch { /* holds other files (logs): stays */ }
     }
-    if (left.length > 0) {
-      tempFailure = true;
-      process.stderr.write(`temp check: ${left.length} left behind:\n${left.join("\n")}\n`);
-    } else {
-      process.stdout.write("temp check: 0 left behind\n");
+    // v0.7.7: the OS temp folder is shared with every other process (parallel
+    // runs in other workspaces, any tool), so new scratch-named entries there
+    // are only NAMED — a warning, never a failure.
+    const fresh = [...snapshotScratch(osTmp)].filter((n) => !osBefore.has(n)).map((n) => path.join(osTmp, n));
+    if (fresh.length > 0) {
+      process.stderr.write(`temp warning: ${fresh.length} new scratch-named entr${fresh.length === 1 ? "y" : "ies"} in the OS temp folder (shared with other processes, not judged): ${fresh.join(", ")}\n`);
     }
   }
-  const status = tempFailure ? 1 : r.status ?? 1;
-  return { status, timeoutMs, tmpDir: tmp.dir, tmpBase: tmp.base, tempCheck: tempFailure ? "left-behind" : "clean" };
+  const tempFailure = left.length > 0;
+  if (tempFailure) {
+    process.stderr.write(`temp check: ${left.length} left behind:\n${left.join("\n")}\n`);
+  } else {
+    process.stdout.write("temp check: 0 left behind\n");
+  }
+  return { status: tempFailure ? 1 : status ?? 1, timeoutMs, tmpDir: tmp.dir, tmpBase: tmp.base, tempCheck: tempFailure ? "left-behind" : "clean" };
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
@@ -513,5 +702,6 @@ if (invokedDirectly) {
     process.stderr.write("agent-bridge run-tests: refusing to start: a nested run must name specific files in AB_TEST_FILES; it never runs the whole suite\n");
     process.exit(1);
   }
-  process.exit(runTestFiles(files, { log }).status);
+  // v0.7.7 round 6: the async variant, so a Ctrl-C or kill still cleans up.
+  process.exit((await runTestFilesWithSignals(files, { log })).status);
 }
