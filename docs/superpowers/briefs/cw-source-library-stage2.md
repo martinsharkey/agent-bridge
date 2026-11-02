@@ -23,6 +23,10 @@ Port, don't paste: the port uses generic names, takes its roots and ledger path 
 - Registry entry: `registry/source-library/manifest.json` (id, version, description, toolCount, runtime `node`, source, dataPath `.agent-bridge/source-library`, startArgs `--workspace ${workspace}`, tools) and `registry/source-library/README.md`. Add a row to the "Current entries" table in `registry/README.md`.
 - Tests: `test/source-library-*.test.ts`, using a temporary workspace under the repo's git-ignored `tmp/`, as the cw tests do.
 
+Conditions from the bridge lead (2026-11-02):
+1. The server is optional at runtime. It is always built, but it is registered or started only when the workspace's profile (or policy) opts in with a `source-library` registry entry; it never joins the default tools list.
+2. Its self-test runs only in the bridge's dev-workspace gate, never as part of an install or update (the same rule as #142).
+
 ## Steps (one report per step; the lead validates each before the next)
 
 **Step A: the port (spec tests 18, 19, 20).**
