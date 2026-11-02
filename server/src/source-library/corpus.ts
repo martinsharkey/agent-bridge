@@ -2,15 +2,18 @@
  * agent-bridge server/src/source-library/corpus.ts
  *
  * Corpus chunk index for the source library: markdown chunking at headings,
- * corpus-root loading with roots from the workspace profile, and BM25 search.
+ * corpus-root loading with roots from the workspace profile, BM25 search
+ * over a Unicode tokenizer, and exact-phrase search.
  *
  * Ported (not copied) from the approved prior art (issue #79 stage 2, spec
  * §3.5): heading chunker with fence handling, slug-path chunk ids and
  * per-chunk sha256 (prior art corpus.ts:62-152); corpus-root loader with
  * sources.json array-or-{sources} shape, relative-paths-only, no `..`, no
  * symlink escapes, first duplicate id wins with a warning (prior art
- * corpus.ts:235-295); BM25 k1=1.5 b=0.75 with deterministic tie-break and the
- * ORIGINAL tokenizer (prior art corpus.ts:331-394). Product-specific parts
+ * corpus.ts:235-295); BM25 k1=1.5 b=0.75 with deterministic tie-break
+ * (prior art corpus.ts:331-394), whose ASCII tokenizer Step B replaces with
+ * the spec §3.5 item 1 Unicode tokenizer, plus the spec §3.5 item 2
+ * exact-phrase search. Product-specific parts
  * (plugin discovery, the customer vault, brand profiles) are not carried
  * over: corpus roots come from the workspace profile's `registry` array —
  * the entry `{ "id": "source-library", "roots": [...] }` in
@@ -350,20 +353,83 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
 }
 
 // ---------------------------------------------------------------------------
-// BM25 search (k1 = 1.5, b = 0.75); ties broken by sourceId, then chunkId.
+// Unicode tokenizer (spec §3.5 item 1), then BM25 (k1 = 1.5, b = 0.75;
+// ties broken by sourceId, then chunkId), then exact-phrase search.
 // ---------------------------------------------------------------------------
 
 const BM25_K1 = 1.5;
 const BM25_B = 0.75;
 
 /**
- * The ORIGINAL tokenizer, kept for stage 2 Step A exactly as the prior art
- * had it (`text.toLowerCase().match(/[a-z0-9]+/g)`). Step B replaces it with
- * a Unicode tokenizer (Intl.Segmenter word segmentation plus NFC and folded
- * forms) per spec §3.5 item 1; that change is deliberately not made here.
+ * Hand-rolled-code justification (owner rules §3, required in writing):
+ *
+ * What was checked: the platform's own word segmentation and normalisation.
+ * The spec (§3.5 item 1) says: "Words come from `Intl.Segmenter` with
+ * `{ granularity: "word" }`, keeping segments where `isWordLike` is true",
+ * "Normalisation uses `String.prototype.normalize` (NFC for the stored form,
+ * NFKD for the folded form)", "Each word is indexed in both its NFC form and
+ * its folded form", and the only custom code is "Folding: NFKD, then
+ * removing `\p{M}` combining marks, then lower-casing" — "Why it is needed:
+ * neither `Intl.Segmenter` nor `normalize` removes diacritics. Native
+ * alternative considered: `Intl.Collator` with `sensitivity: "base"`
+ * compares strings without diacritics but produces no index key, so it
+ * cannot drive BM25 term lookup."
+ *
+ * Why the old ASCII tokenizer falls short: the prior art's
+ * `text.toLowerCase().match(/[a-z0-9]+/g)` (spec: "The problem: `tokenize`
+ * … keeps only `[a-z0-9]`. A heading such as "naïve-café" is indexed as
+ * `na ve caf`, and Chinese or Coptic text yields no tokens at all.").
+ *
+ * What this extends rather than reimplements: word BREAKS come entirely from
+ * the platform's `Intl.Segmenter` (native first, owner rules §3); only the
+ * diacritic fold — a four-step string transform — is written here, because
+ * the spec measured and found no platform API that produces a foldable
+ * index key. This is retrieval only and drives no decision. No new
+ * dependency: `Intl.Segmenter` is built into Node (measured on the gate's
+ * Node 24.21.0 and Node 20.12.2, spec §3.5 item 1).
  */
-function tokenize(text: string): string[] {
-  return text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+
+/** One reusable segmenter: word granularity, root locale (locale-neutral). */
+const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "word" });
+
+/** Segments text into word-like segments, per Intl.Segmenter. */
+export function segmentWords(text: string): string[] {
+  const words: string[] = [];
+  for (const seg of WORD_SEGMENTER.segment(text)) {
+    if (seg.isWordLike) words.push(seg.segment);
+  }
+  return words;
+}
+
+/**
+ * Fold a word to its accent-less key form (spec §3.5 item 1, the only
+ * custom code): NFKD, remove \p{M} combining marks, lower-case.
+ */
+export function foldWord(word: string): string {
+  return word.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+/**
+ * Tokenize text into index keys: every word-like segment in BOTH its NFC
+ * form (lower-cased, as the prior art's ASCII tokenizer did) and its folded
+ * form (spec §3.5 item 1: "Each word is indexed in both its NFC form and its
+ * folded form"), so "cafe", "Café" and "café" all find the same chunk. Each
+ * ASCII word yields exactly one token, exactly as in the original BM25
+ * tokenizer. Query tokenization uses the same function, so an accented
+ * query term matches its unaccented index key and vice versa.
+ */
+export function tokenize(text: string): string[] {
+  const tokens: string[] = [];
+  for (const word of segmentWords(text)) {
+    const nfc = word.normalize("NFC").toLowerCase();
+    tokens.push(nfc);
+    const folded = foldWord(nfc);
+    // The folded form of an already-bare ASCII word equals its lower-cased
+    // NFC form; indexing it twice would double its term frequency and skew
+    // BM25. The folded form is added only when it really differs (diacritics).
+    if (folded !== nfc) tokens.push(folded);
+  }
+  return tokens;
 }
 
 export function searchCorpus(index: CorpusIndex, query: string, limit: number): Chunk[] {
@@ -376,7 +442,12 @@ export function searchCorpus(index: CorpusIndex, query: string, limit: number): 
   }
   if (allChunks.length === 0) return [];
 
-  // Precompute per-chunk term frequencies and document lengths.
+  // Precompute per-chunk term frequencies and document lengths. Only the
+  // chunk body (`chunk.text`) is indexed, as in the original BM25 (spec test
+  // 16: "ASCII results are unchanged from the original BM25") — indexing the
+  // heading too would change term frequencies and document lengths for every
+  // chunk. A heading-only word is found by `searchText` instead, which
+  // matches the heading and the body as separate haystacks.
   const tfs: Array<Map<string, number>> = allChunks.map((c) => {
     const tf = new Map<string, number>();
     for (const token of tokenize(c.text)) tf.set(token, (tf.get(token) ?? 0) + 1);
@@ -422,4 +493,71 @@ export function searchCorpus(index: CorpusIndex, query: string, limit: number): 
   });
 
   return scored.slice(0, Math.max(0, limit)).map((s) => s.chunk);
+}
+
+// ---------------------------------------------------------------------------
+// Exact-phrase search (spec §3.5 item 2, tests 15 and 17).
+// ---------------------------------------------------------------------------
+
+export interface TextHit {
+  sourceId: string;
+  chunkId: string;
+  heading: string;
+  excerpt: string;
+  sha256: string;
+  citation: string;
+  licence: string;
+  attribution: string;
+}
+
+/**
+ * Exact-phrase search over the index (spec §3.5 item 2: "A new tool,
+ * `search_text(phrase, limit)`: case-insensitive, NFC-normalised, a literal
+ * substring over chunk text, also matched against the folded form. Every
+ * hit returns its citation and catalogue entry."). A literal substring
+ * match — never a regex, no wildcards. Matching happens per chunk, so a
+ * phrase can never match across a chunk boundary. The heading and the body
+ * are matched as separate haystacks, so a phrase never spans the heading
+ * line and the body (a heading-only word — spec test 16: 'a heading "Café"
+ * is found by "cafe"' — is still found, through the heading haystack). Each
+ * haystack is tested in its NFC form (lower-cased) and in its folded form;
+ * the phrase is folded the same way for the second pass, so "cafe" finds
+ * "Café" and vice versa. Hits are ordered by sourceId then chunkId
+ * (deterministic, like BM25's tie-break).
+ */
+export function searchText(index: CorpusIndex, phrase: string, limit: number): TextHit[] {
+  const trimmed = phrase.trim();
+  if (trimmed === "") return [];
+  const needleNfc = trimmed.normalize("NFC").toLowerCase();
+  const needleFolded = foldWord(trimmed);
+
+  const haystackMatch = (haystackRaw: string): boolean => {
+    const haystackNfc = haystackRaw.normalize("NFC").toLowerCase();
+    return haystackNfc.includes(needleNfc) || (needleFolded !== "" && foldWord(haystackNfc).includes(needleFolded));
+  };
+
+  const hits: TextHit[] = [];
+  const sourceIds = Object.keys(index.sources).sort();
+  for (const sourceId of sourceIds) {
+    const source = index.sources[sourceId];
+    const chunkIds = Object.keys(source.chunks).sort();
+    for (const chunkId of chunkIds) {
+      const chunk = source.chunks[chunkId];
+      // Headings are matched by search_text as a separate haystack (never across the heading/body boundary); BM25 stays on chunk.text so ASCII ranking is unchanged — lead ruling 2026-11-02, pending owner approval (spec §3.5 item 2 says "chunk text"; spec test 16 needs a heading found by "cafe").
+      const matched = haystackMatch(chunk.heading) || haystackMatch(chunk.text);
+      if (!matched) continue;
+      hits.push({
+        sourceId: chunk.sourceId,
+        chunkId: chunk.chunkId,
+        heading: chunk.heading,
+        excerpt: chunk.text,
+        sha256: chunk.sha256,
+        citation: `[S:${chunk.sourceId}#${chunk.chunkId}@${chunk.sha256.slice(0, 8)}]`,
+        licence: source.meta.licence,
+        attribution: source.meta.attribution,
+      });
+      if (hits.length >= Math.max(0, limit)) return hits;
+    }
+  }
+  return hits;
 }

@@ -41,6 +41,7 @@ Conditions from the bridge lead (2026-11-02):
 **Step B: Unicode tokenizer and exact-phrase search (spec tests 16, 17).**
 - Replace the tokenizer with `Intl.Segmenter` word segmentation plus NFC and folded (NFKD, `\p{M}` removed, lower-case) forms, exactly as spec §3.5 item 1. The written justification goes in the code comment.
 - `search_text(phrase, limit)`: a literal, case-insensitive, NFC substring over chunk text, also matched against the folded form; never across chunk boundaries. Every hit returns its citation and catalogue entry.
+- Clarification (lead ruling 2026-11-02, pending owner approval): headings are matched by `search_text` as a separate haystack, never across the heading/body boundary; BM25 stays on `chunk.text`, so ASCII ranking is unchanged (spec test 16). The spec gets the same line when this branch is rebased onto stage 1.
 
 **Step C: catalogue, read logs, meaning gap, registry (spec tests 12, 13, 14, 15, 21).**
 - `sources.json` fields `edition`, `version`, `url`, `retrieved`, `sha256`, `lastLine`, `form` (`full-text` | `read-log`). A sha256 mismatch is a warning in the index; `doctor` reports it as FAIL.

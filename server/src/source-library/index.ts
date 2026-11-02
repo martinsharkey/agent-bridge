@@ -31,7 +31,7 @@ import { z } from "zod";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
-import { loadCorpusIndex, searchCorpus, type CorpusIndex } from "./corpus.js";
+import { loadCorpusIndex, searchCorpus, searchText, type CorpusIndex } from "./corpus.js";
 import { validateText } from "./validator.js";
 import { appendEntry, verifyLedger, type LedgerEntry } from "./ledger.js";
 
@@ -163,7 +163,53 @@ export async function startSourceLibraryServer(opts: {
     }
   );
 
-  // --- Tool 2: validate_handback ---
+  // --- Tool 2: search_text ---
+  server.registerTool(
+    "search_text",
+    {
+      description:
+        "Exact-phrase search over the source-library index: a literal, case-insensitive, NFC-normalised substring over chunk text, also matched against the folded (accent-less) form; never across chunk boundaries. Every hit returns its citation string and the source's catalogue entry (licence, attribution).",
+      inputSchema: z.object({
+        phrase: z.string().describe("Exact phrase to find (literal substring, case-insensitive, diacritic-folded)"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .default(5)
+          .describe("Maximum number of hits to return (default 5)"),
+      }),
+    },
+    async ({ phrase, limit }) => {
+      try {
+        const index: CorpusIndex = loadCorpusIndex(workspaceRoot);
+        const hits = searchText(index, phrase, limit);
+        // Retrieval ledger entry, like query_corpus: the summary carries no
+        // query text — the phrase itself stays payload-only.
+        appendEntry(workspaceRoot, {
+          sessionId,
+          mode: MODE,
+          event: "retrieval",
+          summary: `search_text → ${hits.length} hit(s)`,
+          payload: {
+            phrase,
+            chunks: hits.map((h) => ({
+              sourceId: h.sourceId,
+              chunkId: h.chunkId,
+              sha256: h.sha256,
+            })),
+          },
+        }, ledgerOptions);
+        return ok({
+          hits,
+          warnings: index.warnings ?? [],
+        });
+      } catch (err) {
+        return fail(`search_text error: ${String(err)}`);
+      }
+    }
+  );
+
+  // --- Tool 3: validate_handback ---
   server.registerTool(
     "validate_handback",
     {
