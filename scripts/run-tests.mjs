@@ -218,6 +218,19 @@ function groupAlive(pgid) {
   try { process.kill(-pgid, 0); return true; } catch (e) { return e.code !== "ESRCH"; }
 }
 
+/**
+ * Whether a run's test tree is gone, so it must not be signalled again (its
+ * pid or group id may since have been reused). POSIX: the tests' process
+ * group is empty. win32 has no groups: the root has exited, or 'close' fired
+ * — 'close' can lag 'exit' while a grandchild holds the pipe, and a tree
+ * kill (killTree) on the exited root's pid could end an unrelated tree.
+ */
+export function testTreeGone(child, { platform = process.platform, closed = false, groupAlive: alive = groupAlive } = {}) {
+  if (child.pid === undefined) return true;
+  if (platform !== "win32") return !alive(child.pid);
+  return closed || child.exitCode != null || child.signalCode != null;
+}
+
 /** The pid on the first line of a lock or owner file, or NaN when empty or unparseable. */
 function firstLinePid(raw) {
   const first = String(raw).split("\n")[0].trim();
@@ -578,7 +591,8 @@ const LEAK_GRACE_MS = 3000;
  * platform has) the runner sends the tree SIGINT (for
  * SIGINT) or SIGTERM (Windows: killTree's forced tree kill); a second signal, or
  * KILL_AFTER_MS after the first, sends SIGKILL. After the child's 'close' it
- * waits for the tree's group to empty (process.kill(-pid, 0) throws ESRCH),
+ * waits until testTreeGone() — POSIX: the tree's group is empty
+ * (process.kill(-pid, 0) throws ESRCH); win32 (no groups): the root has exited —
  * THEN removes the run folder, releases the lock and exits 128 + the signal
  * number. If a process outlives the SIGKILL grace (GROUP_GONE_GRACE_MS), the
  * cleanup runs anyway — acceptable ONLY because the folder belongs to this
@@ -614,7 +628,7 @@ export function runTestFilesWithSignals(files, { timeoutMs = testTimeoutMs(), cw
     let leaked = false;
     let closed = false;
     let cleaned = false;
-    const groupGone = () => child.pid === undefined || (posix ? !groupAlive(child.pid) : closed);
+    const groupGone = () => testTreeGone(child, { closed });
     // Round 10: every group signal is sent only after checking the group
     // still exists — a group that is gone may have had its id reused by an
     // unrelated group — and a group seen gone also clears the escalation.
