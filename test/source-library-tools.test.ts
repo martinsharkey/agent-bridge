@@ -83,7 +83,7 @@ describe("source library tools over InMemoryTransport", () => {
       assert.ok(parsed.chunks.length > 0, "no chunks found for the query");
       const citation = parsed.chunks[0].citation;
       // validate_handback (spec test 19 names this tool) on cited text.
-      const r = await s.call("validate_handback", { text: `A cited claim. ${citation}` });
+      const r = await s.call("validate_handback", { text: `A cited claim ${citation}.` });
       assert.ok(!r.isError, `validate_handback failed: ${r.content[0]?.text}`);
       const result = JSON.parse(r.content[0].text) as { ok: boolean; citations: Array<{ status: string }> };
       assert.strictEqual(result.ok, true, JSON.stringify(result, null, 2));
@@ -109,7 +109,7 @@ describe("source library tools over InMemoryTransport", () => {
       const parsed = JSON.parse(q.content[0].text) as { chunks: Array<{ citation: string }> };
       const stale = parsed.chunks[0].citation;
       fs.writeFileSync(path.join(ws, "corpus", "doc.md"), "# Heading\n\nChanged passage text.\n");
-      const text = `Summary: work done.\nOutcome: COMPLETED\n\nA claim. ${stale}`;
+      const text = `Summary: work done.\nOutcome: COMPLETED\n\nA claim ${stale}.`;
       const r = await s.call("record_handback", { taskId: "task-x", text });
       assert.strictEqual(r.isError, true, "record_handback did not refuse");
       assert.match(r.content[0].text, /refused/);
@@ -130,7 +130,7 @@ describe("source library tools over InMemoryTransport", () => {
       const q = await s.call("query_corpus", { query: "harbour lantern" });
       const parsed = JSON.parse(q.content[0].text) as { chunks: Array<{ citation: string }> };
       const citation = parsed.chunks[0].citation;
-      const text = `Summary: cited work.\nOutcome: COMPLETED\n\nA claim. ${citation}`;
+      const text = `Summary: cited work.\nOutcome: COMPLETED\n\nA claim ${citation}.`;
       const r = await s.call("record_handback", { taskId: "task-y", text });
       assert.ok(!r.isError, `record_handback failed: ${r.content[0]?.text}`);
       const recorded = JSON.parse(r.content[0].text) as { recorded: boolean; entry: { event: string; seq: number } };

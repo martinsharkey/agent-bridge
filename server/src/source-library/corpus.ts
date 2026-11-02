@@ -203,7 +203,8 @@ export function profileCorpusRoots(workspaceRoot: string): { roots: string[]; wa
     for (const raw of rawRoots) {
       if (typeof raw !== "string" || raw === "") continue;
       if (path.isAbsolute(raw)) {
-        warnings.push(`source-library: corpus root is absolute: ${raw} — skipped`);
+        // Do not echo the absolute path: warnings carry no machine paths.
+        warnings.push(`source-library: corpus root is an absolute path — only workspace-relative roots are allowed — skipped`);
         continue;
       }
       const resolved = path.resolve(workspaceRoot, raw);
@@ -293,13 +294,15 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
         continue;
       }
       const docPath = path.resolve(corpusDir, s.path);
-      if (!fs.existsSync(docPath)) continue;
-      // Containment on real paths: `sub/doc.md` under a symlinked `sub`
-      // that points outside the corpus root must be rejected.
-      if (!isInsideReal(docPath, realCorpusDir)) {
+      const rel = path.relative(corpusDir, docPath);
+      if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
         warn(`source-library: ${owner}: source ${JSON.stringify(s.id)} escapes the corpus directory — skipped`);
         continue;
       }
+      if (!fs.existsSync(docPath)) continue;
+      // A directly-symlinked file is rejected AS a symlink (not as an
+      // escape): the real-path containment check below would otherwise
+      // resolve through the link and mislabel it.
       try {
         if (fs.lstatSync(docPath).isSymbolicLink()) {
           warn(`source-library: ${owner}: source ${JSON.stringify(s.id)} is a symlink — skipped`);
@@ -307,6 +310,12 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
         }
       } catch {
         continue; // vanished between existsSync and lstat — skip
+      }
+      // Containment on real paths: `sub/doc.md` under a symlinked `sub`
+      // that points outside the corpus root must be rejected.
+      if (!isInsideReal(docPath, realCorpusDir)) {
+        warn(`source-library: ${owner}: source ${JSON.stringify(s.id)} escapes the corpus directory — skipped`);
+        continue;
       }
 
       // --- Duplicate source id across corpus roots ---

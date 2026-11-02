@@ -53,7 +53,7 @@ describe("source library test 19: citations and validation", () => {
     const index = loadCorpusIndex(ws);
     const chunk = index.sources["src-1"].chunks["heading"];
     assert.ok(chunk, "heading chunk missing");
-    const text = `The lantern flickered. [S:src-1#heading@${chunk.sha256.slice(0, 8)}]`;
+    const text = `The lantern flickered [S:src-1#heading@${chunk.sha256.slice(0, 8)}].`;
     const result = validateText(text, index);
     assert.strictEqual(result.ok, true, JSON.stringify(result, null, 2));
     assert.strictEqual(result.citations.length, 1);
@@ -72,7 +72,7 @@ describe("source library test 19: citations and validation", () => {
     // The source file changes after the citation was taken.
     fs.writeFileSync(path.join(ws, "corpus", "doc.md"), "# Heading\n\nChanged passage text.\n");
     const reloaded = loadCorpusIndex(ws);
-    const result = validateText(`A claim. ${cited}`, reloaded);
+    const result = validateText(`A claim ${cited}.`, reloaded);
     assert.strictEqual(result.citations[0].status, "stale_hash");
     assert.strictEqual(result.ok, false);
   });
@@ -82,7 +82,7 @@ describe("source library test 19: citations and validation", () => {
     const { validateText } = await import("../server/src/source-library/validator.js");
     const ws = seededWs("sl19-unknown", "# Heading\n\nPassage text.\n");
     const index = loadCorpusIndex(ws);
-    const result = validateText("A claim. [S:no-such-source#heading@0123456a]", index);
+    const result = validateText("A claim [S:no-such-source#heading@0123456a].", index);
     assert.strictEqual(result.citations[0].status, "unknown_source");
     assert.strictEqual(result.ok, false);
   });
@@ -92,7 +92,7 @@ describe("source library test 19: citations and validation", () => {
     const { validateText } = await import("../server/src/source-library/validator.js");
     const ws = seededWs("sl19-missing", "# Heading\n\nPassage text.\n");
     const index = loadCorpusIndex(ws);
-    const result = validateText("A claim. [S:src-1#no-such-chunk@0123456a]", index);
+    const result = validateText("A claim [S:src-1#no-such-chunk@0123456a].", index);
     assert.strictEqual(result.citations[0].status, "missing_chunk");
   });
 
@@ -103,7 +103,7 @@ describe("source library test 19: citations and validation", () => {
     const index = loadCorpusIndex(ws);
     const chunk = index.sources["src-1"].chunks["heading"];
     const text = [
-      "A cited claim. [S:src-1#heading@" + chunk.sha256.slice(0, 8) + "]",
+      "A cited claim [S:src-1#heading@" + chunk.sha256.slice(0, 8) + "].",
       "An uncited claim on purpose.",
       "An admitted gap [UNVERIFIED].",
       "Another admitted gap [UNVERIFIED].",
