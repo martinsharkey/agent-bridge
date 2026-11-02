@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -22,7 +24,7 @@ const extPath = path.join(root, "extension", "extension.js");
 const mailboxPath = path.join(root, "extension", "mailbox.mjs");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
 
-const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "ab-heal-"));
+const tmpWs = () => mkdtemp("ab-heal-");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 8000) {
   const t0 = Date.now();

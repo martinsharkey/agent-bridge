@@ -1656,8 +1656,14 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
       return busy;
     } catch { return []; }
   };
+  // #142 (owner ruling, 2026-11-01): the updater honours the workspace
+  // policy — runtime.pin stages nothing past the pin, updates.paused stops
+  // every check before any fetch, and the retry cap / disk floor defaults
+  // come from updates.maxStagingAttempts / updates.diskFloorGB when set.
+  const policyForUpdates = ws ? (() => { try { return policyFor(ws); } catch { return undefined; } })() : undefined;
   const updater = new Updater({
     home,
+    policy: policyForUpdates,
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => (ws ? [ws] : []),
@@ -1713,7 +1719,11 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
     out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
     if (manual) {
       const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
-        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+        "staging-failed": `Update ${r.latest} failed its staged build (attempt ${r.attempts ?? "?"}); staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+        "staging-capped": `Update ${r.latest} failed its staging ${r.attempts} times; not retried until a newer tag appears or you ask again.`,
+        "disk-floor": `Update ${r.latest} not staged: free disk is below the floor. Free space and try again.`,
+        "updates-paused": "Updates are paused by policy (updates.paused); nothing is fetched or staged.",
+        "pinned": `Newest release ${r.latest} is above the policy runtime.pin ${r.pin}; staying on ${r.current}.`,
         "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
       if (msg) vscode.window.showInformationMessage(msg);
     }

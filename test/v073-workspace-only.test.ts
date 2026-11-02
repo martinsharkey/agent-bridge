@@ -14,6 +14,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,7 +31,7 @@ function git(cwd: string, ...args: string[]) {
  * staged build/test path offline.
  */
 function releaseOrigin(...versions: string[]): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-origin-"));
+  const base = mkdtemp("ab-wso-origin-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -51,7 +53,7 @@ function releaseOrigin(...versions: string[]): string {
 
 /** A temp HOME holding a legacy v0.6.x install at ~/.agent-bridge. */
 function legacyHome(version = "0.6.7"): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-home-"));
+  const home = mkdtemp("ab-wso-home-");
   const bridge = path.join(home, ".agent-bridge");
   fs.mkdirSync(path.join(bridge, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(bridge, "cli"), { recursive: true });
@@ -63,7 +65,7 @@ function legacyHome(version = "0.6.7"): string {
 
 /** A workspace set up the v0.6.x way: init marker, hosts recorded, configs pointing at HOME. */
 function legacyWorkspace(home: string, extraPolicy: Record<string, unknown> = {}): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-ws-"));
+  const ws = mkdtemp("ab-wso-ws-");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.7", hosts: ["claude-code", "zoo"], at: new Date().toISOString(), via: "init" }));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "wso", initHosts: ["claude-code", "zoo"], ...extraPolicy }));
@@ -139,8 +141,8 @@ describe("#102 + #103: one bridge per workspace, nothing outside it", () => {
   }, 60000);
 
   it("init writes an explicit --workspace for every host, claude-code included", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-init-home-"));
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-init-ws-"));
+    const home = mkdtemp("ab-wso-init-home-");
+    const ws = mkdtemp("ab-wso-init-ws-");
     // Seed a runtime so init is not fresh and writes configs against it.
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
     const runtime = path.join(ws, ".agent-bridge", "runtime", version);
@@ -168,10 +170,10 @@ describe("#102 + #103: one bridge per workspace, nothing outside it", () => {
 
   it("doctor FAILs on a live seat whose server runs from outside the workspace (#93/#103)", async () => {
     const doctor = await import("../server/src/doctor.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-seat-"));
+    const ws = mkdtemp("ab-wso-seat-");
     fs.mkdirSync(path.join(ws, ".agent-bridge", "agents"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.7.2", hosts: [], at: new Date().toISOString(), via: "init" }));
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-out-"));
+    const outside = mkdtemp("ab-wso-out-");
     // A live seat (this test's own pid) whose recorded server script sits outside the workspace.
     fs.writeFileSync(
       path.join(ws, ".agent-bridge", "agents", "worker.json"),
@@ -191,8 +193,8 @@ describe("#102 + #103: one bridge per workspace, nothing outside it", () => {
 
   it("doctor FAILs on bridge update state or staging outside the workspace (#99/#103)", async () => {
     const doctor = await import("../server/src/doctor.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-state-"));
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-state-home-"));
+    const ws = mkdtemp("ab-wso-state-");
+    const home = mkdtemp("ab-wso-state-home-");
     const bridge = path.join(home, ".agent-bridge");
     // A legacy home layout with update scaffolding beside the live clone.
     fs.mkdirSync(bridge, { recursive: true });
@@ -214,7 +216,7 @@ describe("#102 + #103: one bridge per workspace, nothing outside it", () => {
     const r = doctor.checkLegacyHome({ HOME: home });
     assert.strictEqual(r.status, "WARN", JSON.stringify(r));
     assert.match(r.fix, /remove/i, `the fix tells the owner what to do: ${r.fix}`);
-    const clean = doctor.checkLegacyHome({ HOME: fs.mkdtempSync(path.join(os.tmpdir(), "ab-wso-clean-")) });
+    const clean = doctor.checkLegacyHome({ HOME: mkdtemp("ab-wso-clean-") });
     assert.strictEqual(clean.status, "OK", JSON.stringify(clean));
   });
 });

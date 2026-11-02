@@ -25,6 +25,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
@@ -46,7 +48,7 @@ async function until(cond: () => boolean, ms = 8000) {
 
 /** A real git repo at `main`, with one worktree at `main/wt-a` on branch wt-a. */
 function gitRepo(): { main: string; worktree: string; nativeMain: string; nativeWorktree: string } {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-wt98-"));
+  const base = mkdtemp("ab-wt98-");
   const main = path.join(base, "repo");
   fs.mkdirSync(main, { recursive: true });
   const git = (cwd: string, ...args: string[]) =>
@@ -122,7 +124,7 @@ describe("v0.7.1 #98: the doorbell pins and refuses the main checkout", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return current.fakeVscode;

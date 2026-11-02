@@ -16,6 +16,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -26,7 +28,7 @@ const guide = require(path.join(root, "extension", "guide.js"));
  *  fallback would need a copy; ensureLibrary reads <home>/library, so point
  *  home at the repo root). */
 const makeWs = () => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-128-"));
+  const ws = mkdtemp("ab-128-");
   fs.mkdirSync(path.join(ws, ".agent-bridge", "runtime"), { recursive: true });
   return ws;
 };

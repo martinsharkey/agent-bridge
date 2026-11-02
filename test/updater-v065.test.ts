@@ -6,6 +6,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -27,7 +29,7 @@ function release(work: string, version: string, extra: Record<string, string> = 
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function fixture() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-upd65-"));
+  const base = mkdtemp("ab-upd65-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);

@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,7 +23,7 @@ function git(cwd: string, ...args: string[]) {
 
 /** A local bare origin holding one release tag (no-op setup/test scripts). */
 function releaseOrigin(version = "0.7.2"): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-mig-origin-"));
+  const base = mkdtemp("ab-mig-origin-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -41,7 +43,7 @@ function releaseOrigin(version = "0.7.2"): string {
 
 /** A temp HOME holding a v0.6.x install at ~/.agent-bridge. */
 function legacyHome(version = "0.6.7"): { home: string; bridge: string } {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-mig-home-"));
+  const home = mkdtemp("ab-mig-home-");
   const bridge = path.join(home, ".agent-bridge");
   fs.mkdirSync(path.join(bridge, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(bridge, "cli"), { recursive: true });
@@ -55,7 +57,7 @@ function legacyHome(version = "0.6.7"): { home: string; bridge: string } {
 
 /** A workspace set up the v0.6.x way: init marker, hosts recorded, config pointing at ${HOME}. */
 function legacyWorkspace(home: string): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-mig-ws-"));
+  const ws = mkdtemp("ab-mig-ws-");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.7", hosts: ["claude-code", "zoo"], at: new Date().toISOString(), via: "init" }));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "mig", initHosts: ["claude-code", "zoo"] }));
@@ -124,7 +126,7 @@ describe("v0.7.3 #102: a workspace on the retired ~/.agent-bridge moves to its o
 
   it("with no reachable release tag, session-start exits 0 (a WARN, not a crash) and never falls back to the home copy", () => {
     const { home } = legacyHome("0.6.7");
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-mig-empty-"));
+    const base = mkdtemp("ab-mig-empty-");
     const emptyOrigin = path.join(base, "empty.git");
     git(base, "init", "-q", "--bare", "-b", "main", emptyOrigin);
     const ws = legacyWorkspace(home);

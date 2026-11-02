@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -51,7 +53,7 @@ class FakeZoo extends EventEmitter {
 }
 
 function setup() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-ar-"));
+  const ws = mkdtemp("ab-ar-");
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
@@ -74,7 +76,7 @@ describe("auto-resume: an interrupted request restarts from its summary (Task 6)
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
@@ -149,7 +151,7 @@ describe("auto-resume: an interrupted request restarts from its summary (Task 6)
   });
 
   it("session-start prints the seat's open goal from its journal", () => {
-    const w = fs.mkdtempSync(path.join(os.tmpdir(), "ab-ar-cli-"));
+    const w = mkdtemp("ab-ar-cli-");
     fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
     fs.writeFileSync(path.join(w, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "ar" }));

@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -30,7 +32,7 @@ function release(work: string, version: string) {
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function fixture() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-reuse-"));
+  const base = mkdtemp("ab-reuse-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -121,7 +123,7 @@ describe("updater reuse and aside bounding (#54, v0.7.0 Part 2)", () => {
   });
 
   it("asideFolders: lists a base's aside copies oldest-first by name", () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ab-asides-"));
+    const tmp = mkdtemp("ab-asides-");
     for (const stamp of ["2026-01-03", "2026-01-01", "2026-01-02"]) {
       fs.mkdirSync(path.join(tmp, `staging-aside-${stamp}T00-00-00-000Z`), { recursive: true });
     }
@@ -130,7 +132,7 @@ describe("updater reuse and aside bounding (#54, v0.7.0 Part 2)", () => {
     assert.deepEqual(names, ["staging-aside-2026-01-01T00-00-00-000Z", "staging-aside-2026-01-02T00-00-00-000Z", "staging-aside-2026-01-03T00-00-00-000Z"]);
   });
 
-  it("the aside folders stay within N (default 3): oldest swept first, one log line per surviving failure", async () => {
+  it("the aside folders stay within N (#142 (8): the staging default is now 1): oldest swept first, one log line per surviving failure", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
     // Five existing aside copies; rm always throws EPERM for two of them (the
@@ -148,9 +150,10 @@ describe("updater reuse and aside bounding (#54, v0.7.0 Part 2)", () => {
     const u = f.mk({ rm });
     await u.check();
     let asides = asideFolders(parent, "home-staging");
-    // The bound holds: at most N asides survive; the locked OLDEST is kept
-    // (its sweep failed with EPERM) and newer ones were swept instead.
-    assert.ok(asides.length <= 3, `at most N asides survive, got ${asides.length}`);
+    // #142 (8): the bound is 1 by default now (the Windows PC's evidence:
+    // keep at most one staging-aside folder). The locked OLDEST is kept (its
+    // sweep failed with EPERM) and newer ones were swept instead.
+    assert.ok(asides.length <= 1, `at most one aside survives (#142 (8)), got ${asides.length}`);
     assert.ok(fs.existsSync(path.join(parent, asideNames[0])), "the locked oldest aside is kept");
     // The EPERM log line appears once per folder: path and error code.
     const lines = f.logs.filter((m) => /aside-2026-01-01.*EPERM|EPERM.*aside-2026-01-01/.test(m));
@@ -160,7 +163,7 @@ describe("updater reuse and aside bounding (#54, v0.7.0 Part 2)", () => {
     await u.check();
     assert.strictEqual(f.logs.filter((m) => /EPERM/.test(m)).length, 0, `no repeated EPERM log on the next check, got ${JSON.stringify(f.logs)}`);
     asides = asideFolders(parent, "home-staging");
-    assert.ok(asides.length <= 3, "still bounded after the second check");
+    assert.ok(asides.length <= 1, "still bounded after the second check");
   });
 
   it("doctor WARNs with the count of aside folders", async () => {
