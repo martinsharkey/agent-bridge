@@ -273,5 +273,13 @@ describe("agent-bridge doctor CLI", () => {
     const hash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
     fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash }));
     assert.strictEqual(checkCommandPolicy(ws).status, "OK");
+    // v0.7.7 round 6 (#62): a doorbell start marks the record for re-applying
+    // (a reload); until the next task applies the list, doctor WARNs.
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash, appliedThisStart: false }));
+    const reloaded = checkCommandPolicy(ws);
+    assert.strictEqual(reloaded.status, "WARN");
+    assert.match(reloaded.detail, /not yet applied to zoo/);
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash, appliedThisStart: true }));
+    assert.strictEqual(checkCommandPolicy(ws).status, "OK");
   });
 });

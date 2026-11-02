@@ -491,8 +491,11 @@ scratch-named entries in the system temp folder only get a `temp warning:` line,
 processes share that folder. No scratch goes to the system temp folder. If the clone is so deep
 that the folder is too long for tsx's IPC pipe (103 bytes on macOS), the run stops before starting
 and asks you to set `AGENT_BRIDGE_TEST_TMP` to a shorter folder inside the workspace. One run at a
-time per base: a run holds `run.lock` (its pid) in the base, and a second run on the same base
-refuses while the first is alive; a lock left by a dead run is taken over.
+time per base: a run holds `run.lock` (its pid, start time and host name) in the base, and a
+second run on the same base refuses while the first is alive. A lock whose pid is dead, that names
+another host, or that is more than six hours old is taken over, and the folders the dead run left
+in the base are removed first (one `reclaimed` line says which). Ctrl-C or a kill signal stops the
+tests, removes the run's folder and releases the lock before the runner exits.
 
 ### Keeping a test log without a redirect
 

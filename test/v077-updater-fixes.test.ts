@@ -147,6 +147,23 @@ describe("v0.7.7: runtime.pin holds the workspace at exactly the pinned version"
     assert.match(JSON.parse(fs.readFileSync(stateFile, "utf8")).reason, /runtime\.pin 0\.5\.0/);
   }, 60000);
 
+  // v0.7.7 round 6 (review, LOW): installed ABOVE the pin (installed before
+  // the pin was set) had the status "pinned", whose palette message ("Newest
+  // release X is above the pin") is wrong for that case.
+  it("installed above the pin: its own status (above-pin), nothing staged, never downgraded", async () => {
+    const f = fixture();
+    git(f.home, "reset", "-q", "--hard", "v0.3.0");
+    let ran = 0;
+    const stateFile = path.join(f.base, "state-above.json");
+    const { u } = mk(f.home, { stateFile, policy: { runtime: { pin: "0.2.0" }, updates: {} }, runOverride: async () => { ran++; return ""; } });
+    const r = await u.check();
+    assert.strictEqual(r.status, "above-pin", JSON.stringify(r));
+    assert.strictEqual(r.current, "0.3.0");
+    assert.strictEqual(r.pin, "0.2.0");
+    assert.strictEqual(ran, 0, "nothing staged");
+    assert.strictEqual(version(f.home), "0.3.0", "never downgraded");
+  }, 60000);
+
   it("a forced check (the owner asking) retries a capped tag without resetting its count", async () => {
     const f = fixture(["0.1.0", "0.2.0"]);
     let runs = 0;
