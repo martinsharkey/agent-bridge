@@ -12,6 +12,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { loadRegistry, toolsList } from "../server/src/hosts.js";
 import { findInstalledVsix } from "../server/src/doctor.js";
@@ -23,7 +25,7 @@ const cli = path.join(root, "cli", "agent-bridge.mjs");
 const require = createRequire(import.meta.url);
 // The updater's own compareVersions, reused (never a new one).
 const { compareVersions } = require(path.join(root, "extension", "updater.js"));
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 
 describe("H (#42): init writes the shared tool list into every alwaysAllow host", () => {
   const reg = loadRegistry(root);

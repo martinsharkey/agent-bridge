@@ -9,6 +9,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,7 +22,7 @@ function git(cwd: string, ...args: string[]) {
 
 /** A workspace whose .mcp.json is committed with a ${HOME} agent-bridge path. */
 function trackedWorkspace(): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-m5-"));
+  const ws = mkdtemp("ab-m5-");
   git(ws, "init", "-q", "-b", "main");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.6", hosts: ["claude-code"], at: new Date().toISOString(), via: "init" }));
@@ -54,7 +56,7 @@ describe("v0.6.8 Part 5 (M5): committed host configs with home paths", () => {
   it("doctor --fix regenerates the file with no home path, git-ignores it, and removes it from the index without deleting it", () => {
     // #102: the regenerated config points at the workspace runtime, which the
     // fix installs from a release tag on a local origin (never a home copy).
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-m5-origin-"));
+    const base = mkdtemp("ab-m5-origin-");
     const origin = path.join(base, "origin.git");
     const work = path.join(base, "work");
     git(base, "init", "-q", "--bare", "-b", "main", origin);

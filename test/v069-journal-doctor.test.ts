@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const journalMod = await import(pathToFileURL(path.join(root, "server", "src", "journal.ts")).href);
@@ -18,7 +20,7 @@ const doctorMod = await import(pathToFileURL(path.join(root, "server", "src", "d
 const { checkJournals } = doctorMod as any;
 
 const ws = () => {
-  const w = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v069-jd-"));
+  const w = mkdtemp("ab-v069-jd-");
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
   return w;

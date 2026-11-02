@@ -14,6 +14,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 
@@ -147,7 +149,7 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return current.fakeVscode;
@@ -170,7 +172,7 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   }
 
   it("a window that activated with no marker attaches the doorbell when the init marker appears, with no reload", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-idle-"));
+    const ws = mkdtemp("ab-idle-");
     const { workspace, zoo, ext, mb, lines } = await activateIdle([ws]);
     try {
       assert.ok(lines.some((l) => /not configured in any workspace folder/.test(l)), "activation must report idle first");
@@ -187,7 +189,7 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   });
 
   it("a host config appearing (registry path, no marker yet) also attaches the doorbell", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-idle2-"));
+    const ws = mkdtemp("ab-idle2-");
     const { workspace, zoo, ext, mb } = await activateIdle([ws]);
     try {
       zooConfig(ws); // .roo/mcp.json naming agent-bridge: rank 1 for a roo-family host
@@ -199,12 +201,12 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   });
 
   it("adding a workspace folder that holds a marker attaches the doorbell (onDidChangeWorkspaceFolders)", { timeout: 20000 }, async () => {
-    const stray = fs.mkdtempSync(path.join(os.tmpdir(), "ab-idle3-"));
+    const stray = mkdtemp("ab-idle3-");
     const { workspace, zoo, ext, mb } = await activateIdle([stray]);
     try {
       // The owner opens a second folder into this window: one that is already
       // initialised (init marker + zoo config).
-      const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), "ab-idle3-ws-"));
+      const ws2 = mkdtemp("ab-idle3-ws-");
       writeInitMarker(ws2);
       zooConfig(ws2);
       workspace.folders.push({ uri: { fsPath: ws2 } });
@@ -217,7 +219,7 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   });
 
   it("a stray folder, never initialised, still never attaches", { timeout: 20000 }, async () => {
-    const stray = fs.mkdtempSync(path.join(os.tmpdir(), "ab-stray-"));
+    const stray = mkdtemp("ab-stray-");
     fs.mkdirSync(path.join(stray, ".agent-bridge"), { recursive: true }); // a bare .agent-bridge/, no marker, no host config
     const { workspace, ext, mb, lines } = await activateIdle([stray]);
     try {
@@ -238,7 +240,7 @@ describe("#84: the shim re-checks while idle (no reload needed)", () => {
   });
 
   it("while attached, the watcher is disposed (no re-detection churn on an active workspace)", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-attached-"));
+    const ws = mkdtemp("ab-attached-");
     writeInitMarker(ws);
     zooConfig(ws);
     const { workspace, ext } = await activateIdle([ws]);

@@ -12,13 +12,15 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { sendMessage, readInbox } from "../server/src/mailbox.js";
 import { outsideWorkspacePath, workerInstructions, validatePolicy } from "../server/src/policy.js";
 
 const ws0 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function mkWs(): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab78-"));
+  const ws = mkdtemp("ab78-");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.7.1", hosts: [], at: new Date().toISOString(), via: "init" }));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ lead: "claude", workers: { files: "workspace-only" } }));

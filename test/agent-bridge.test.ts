@@ -4,6 +4,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {
   sendMessage,
@@ -26,7 +28,7 @@ import {
 import { appRootOf, readExtension, readIde, extensionDirOf, attributeClient, codexModel, lastModelInTranscript } from "../server/src/host.js";
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
-const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
+const tmpWs = () => (() => { const ws = mkdtemp("agent-bridge-"); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 
 describe("agent-bridge mailbox (direct import)", () => {
   it("delivers a direct message only to its recipient, once", () => {
@@ -354,7 +356,7 @@ describe("agent-bridge addressing and identity", () => {
   });
 
   it("finds the IDE and the extension from evidence on disk", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ab-host-"));
+    const root = mkdtemp("ab-host-");
     const app = path.join(root, "Some Editor.app");
     const resources = path.join(app, "Contents", "Resources", "app");
     fs.mkdirSync(path.join(resources, "extensions"), { recursive: true });
@@ -379,7 +381,7 @@ describe("agent-bridge addressing and identity", () => {
   });
 
   it("attributes a client name to the one installed extension that declares it, and refuses to guess", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ab-attr-"));
+    const root = mkdtemp("ab-attr-");
     const make = (dir: string, displayName: string, code: string) => {
       fs.mkdirSync(path.join(root, "ext", dir, "dist"), { recursive: true });
       fs.writeFileSync(path.join(root, "ext", dir, "package.json"),
@@ -402,7 +404,7 @@ describe("agent-bridge addressing and identity", () => {
   });
 
   it("reads Codex's model from its newest session log", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-codex-"));
+    const home = mkdtemp("ab-codex-");
     const day = path.join(home, "sessions", "2026", "10", "23");
     fs.mkdirSync(day, { recursive: true });
     fs.mkdirSync(path.join(home, "sessions", "2026", "09", "01"), { recursive: true });
@@ -454,7 +456,7 @@ describe("agent-bridge addressing and identity", () => {
 
   it("over MCP: reports the detected Claude Code model and marks a broadcast as not for the reader", async () => {
     const ws = tmpWs();
-    const config = fs.mkdtempSync(path.join(os.tmpdir(), "ab-claude-config-"));
+    const config = mkdtemp("ab-claude-config-");
     const session = "0f0e0d0c-1111-2222-3333-444455556666";
     fs.mkdirSync(path.join(config, "projects", "-some-project"), { recursive: true });
     fs.writeFileSync(path.join(config, "projects", "-some-project", `${session}.jsonl`),

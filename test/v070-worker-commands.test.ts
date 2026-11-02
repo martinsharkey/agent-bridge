@@ -12,6 +12,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256 } from "../server/src/policy.js";
@@ -23,7 +25,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const extPath = path.join(root, "extension", "extension.js");
 const mailboxPath = path.join(root, "extension", "mailbox.mjs");
 
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 
 // --- 1: the machine-readable list cannot drift from the approved rulebook ---
 
@@ -155,7 +157,7 @@ describe("#62 v070: the doorbell applies the effective list", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return current.fakeVscode;

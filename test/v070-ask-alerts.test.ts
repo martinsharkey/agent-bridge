@@ -14,6 +14,8 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,7 +26,7 @@ const mb: any = await import(src("server/src/mailbox.ts"));
 const hosts: any = await import(src("server/src/hosts.ts"));
 
 const tmpWs = () => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-49-"));
+  const ws = mkdtemp("ab-49-");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
   return ws;

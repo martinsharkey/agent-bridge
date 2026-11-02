@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -30,7 +32,7 @@ function release(work: string, version: string) {
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function fixture() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v067m-"));
+  const base = mkdtemp("ab-v067m-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -68,7 +70,7 @@ describe("v0.6.7 vrag data migration", () => {
   it("moves workspace vrag/data and vrag/.chroma into .agent-bridge/session-memory/, verified, audited", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v067ws-"));
+    const ws = mkdtemp("ab-v067ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), "{}");
     // Old-layout data in the workspace.
@@ -101,7 +103,7 @@ describe("v0.6.7 vrag data migration", () => {
   it("keeps the source when the copy cannot be verified (a file blocks the destination directory)", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v067ws-"));
+    const ws = mkdtemp("ab-v067ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge", "vrag", "data"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "vrag", "data", "doc1.json"), "hello world");
     // A plain FILE where the destination directory must go: cpSync cannot
@@ -117,7 +119,7 @@ describe("v0.6.7 vrag data migration", () => {
   it("moves install-level vrag data into each workspace's session-memory too", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v067ws-"));
+    const ws = mkdtemp("ab-v067ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), "{}");
     // Old-layout data at the install root (pre-registry vrag, VRAG-SPEC).
@@ -135,7 +137,7 @@ describe("v0.6.7 vrag data migration", () => {
   it("no vrag data anywhere: nothing happens, no audit line", async () => {
     const f = fixture();
     release(f.work, "0.2.0");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v067ws-"));
+    const ws = mkdtemp("ab-v067ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), "{}");
     const u = mk(f.home, () => [ws]);

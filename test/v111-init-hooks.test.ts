@@ -17,6 +17,8 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
@@ -24,8 +26,8 @@ const ownVersion = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "
 
 /** A temp workspace with a seeded runtime and HOME, ready for init. */
 function makeWs() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-111-"));
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-111-home-"));
+  const ws = mkdtemp("ab-111-");
+  const home = mkdtemp("ab-111-home-");
   const runtime = path.join(ws, ".agent-bridge", "runtime", ownVersion);
   fs.mkdirSync(path.join(runtime, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(runtime, "cli"), { recursive: true });

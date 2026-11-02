@@ -20,6 +20,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { Client } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
@@ -58,7 +60,7 @@ function installRelease(ws: string, version: string, opts: { exitOnStart?: boole
 describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migration", () => {
   it("a version bump in the workspace runtime triggers exactly one swap", { timeout: 60000 }, async () => {
     const { startFront, newestRuntimeRelease } = await import("../server/src/front.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-trig-"));
+    const ws = mkdtemp("ab-front-trig-");
     installRelease(ws, "0.7.0");
     const [agentSide, frontSide] = InMemoryTransport.createLinkedPair();
     let swaps = 0;
@@ -105,7 +107,7 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
     const { startFront, newestRuntimeRelease } = await import("../server/src/front.js");
     const { checkFront } = await import("../server/src/doctor.js");
     const mb = await import("../server/src/mailbox.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-fail-"));
+    const ws = mkdtemp("ab-front-fail-");
     installRelease(ws, "0.7.0");
     // The mailbox requires an initialised workspace (init marker) before any
     // send or read; the front's broadcast skips silently without one.
@@ -149,9 +151,9 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
     // #102: the workspace's runtime installs from a release tag on the origin
     // (never a copy of the retired home install), and the fix rewrites a
     // config that still points at the core's index.js to the front.
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-home-"));
+    const home = mkdtemp("ab-front-mig-home-");
     const origin = (() => {
-      const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-origin-"));
+      const base = mkdtemp("ab-front-mig-origin-");
       const origin = path.join(base, "origin.git");
       const work = path.join(base, "work");
       execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin], { cwd: base });
@@ -171,7 +173,7 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
     const bridge = path.join(home, ".agent-bridge");
     fs.mkdirSync(bridge, { recursive: true });
     fs.writeFileSync(path.join(bridge, "package.json"), JSON.stringify({ name: "agent-bridge", version: "0.6.9" }));
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-mig-ws-"));
+    const ws = mkdtemp("ab-front-mig-ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.9", hosts: ["claude-code", "zoo"], at: new Date().toISOString(), via: "init" }));
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "mig", initHosts: ["claude-code", "zoo"] }));
@@ -205,7 +207,7 @@ describe("v0.7.0 Task 12: swap triggers, failure reporting and the front.js migr
 
   it("a front version mismatch is a doctor WARN; matching versions are OK", async () => {
     const { checkFront } = await import("../server/src/doctor.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-front-ver-"));
+    const ws = mkdtemp("ab-front-ver-");
     installRelease(ws, "0.7.0");
     const mismatch = checkFront(ws, "0.6.9");
     assert.strictEqual(mismatch.status, "WARN", JSON.stringify(mismatch));

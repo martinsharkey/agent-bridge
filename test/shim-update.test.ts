@@ -11,6 +11,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -51,7 +53,7 @@ function release(work: string, version: string, shimJs = SHIM_JS) {
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function originWith(first: string) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-shimupd-"));
+  const base = mkdtemp("ab-shimupd-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -60,7 +62,7 @@ function originWith(first: string) {
   return { base, origin, work };
 }
 function workspace(originDir: string, version: string) {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-shimupd-ws-"));
+  const ws = mkdtemp("ab-shimupd-ws-");
   const home = runtimeHome(ws, version);
   fs.mkdirSync(path.dirname(home), { recursive: true });
   git(ws, "clone", "-q", "--branch", `v${version}`, originDir, home);
@@ -91,8 +93,8 @@ function mkUpdater(home: string, ws: string, over: any = {}) {
 
 describe("v0.7.0 Task 14: swap on update (updater level)", () => {
   it("shimFingerprint: identical shims match; a changed extension.js or contributes does not", () => {
-    const a = fs.mkdtempSync(path.join(os.tmpdir(), "ab-fp-"));
-    const b = fs.mkdtempSync(path.join(os.tmpdir(), "ab-fp-"));
+    const a = mkdtemp("ab-fp-");
+    const b = mkdtemp("ab-fp-");
     for (const d of [a, b]) {
       fs.mkdirSync(d, { recursive: true });
       fs.writeFileSync(path.join(d, "extension.js"), SHIM_JS);
@@ -201,7 +203,7 @@ describe("v0.7.0 Task 14: the shim rolls a failed swap back", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
       if (req === "vscode") return current.fakeVscode;
@@ -214,7 +216,7 @@ describe("v0.7.0 Task 14: the shim rolls a failed swap back", () => {
   });
 
   async function start() {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-shimupd-ext-"));
+    const ws = mkdtemp("ab-shimupd-ext-");
     fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: [] } } }));
     const zoo = new FakeZoo();
@@ -248,7 +250,7 @@ describe("v0.7.0 Task 14: the shim rolls a failed swap back", () => {
       await until(() => s.zoo.tasks.length === 1);
       await until(() => fs.existsSync(path.join(s.ws, ".agent-bridge", "inflight-zoo.json")));
       // A new release whose doorbell.js is broken.
-      const bad = fs.mkdtempSync(path.join(os.tmpdir(), "ab-bad-rel-"));
+      const bad = mkdtemp("ab-bad-rel-");
       fs.writeFileSync(path.join(bad, "doorbell.js"), 'throw new Error("broken doorbell");\n');
       const r = await s.ext._swapDoorbell(bad);
       assert.strictEqual(r.ok, false, "the swap reports failure");

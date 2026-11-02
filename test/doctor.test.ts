@@ -7,6 +7,8 @@ import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import {
   checkEnvironment,
@@ -29,7 +31,7 @@ import { loadApprovedCommands, effectiveCommands } from "../server/src/policy.js
 const bridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
-const tmp = (prefix: string) => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
+const tmp = (prefix: string) => (() => { const ws = mkdtemp(prefix); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli/agent-bridge.mjs");
 
 describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () => {

@@ -12,6 +12,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 
@@ -63,7 +65,7 @@ class FakeZoo extends EventEmitter {
 }
 
 function setup() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-shim-"));
+  const ws = mkdtemp("ab-shim-");
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
@@ -93,7 +95,7 @@ describe("v0.7.0 Task 13: shim + hot-swappable doorbell", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first (copies mailbox.mjs into extension/)");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {

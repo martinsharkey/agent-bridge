@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Changes:
+- **#142: staging runs no tests, and the updater honours policy (owner, 2026-11-01: "Your release process is killing my machines" / "You shouldn't be running tests on other machines. These are live machines writing code and being used for business.").** The updater's staging fetches, builds (`npm run setup`), installs and checks integrity (tag on origin/main, expected build outputs, version matching the tag) — no test of any kind runs on the install target; the full suite runs once in the dev workspace before the tag and workspaces only install. New policy controls, each checked in the updater before any fetch: `updates.paused` (the pause switch), a retry cap `updates.maxStagingAttempts` (default 3, per version until a newer tag or the owner asks), a free-disk floor `updates.diskFloorGB` (default 10 GB, the lead/owner told once), `runtime.pin` stages nothing past the pin, and at most one staging-aside folder is kept (#100's smoke suite is withdrawn with this).
+- **#113: test runs keep all scratch in a per-run folder inside the workspace and remove it at the end; every test removes its own temp folders.** Test scratch had filled the owner's disk (165 GB in the OS temp folder). The runner now gives every run its own TMPDIR (outside the repo tree, so the #62 tool-list sweep never sees it) and removes it when the run ends, pass or fail; every test that makes a temp folder removes it in an after() hook.
+- **#113 follow-up: the per-run folder is short enough for tsx's IPC socket, and the runner verifies nothing is left behind.** The workspace base is now `<repo parent>/.abt/<pid>-<n>`; when the worst-case tsx pipe path (`<TMPDIR>/tsx-<uid>/<pid>.pipe`, ~104 bytes on macOS) would exceed 100 bytes the runner falls back to a short per-run folder under the OS temp folder instead — still per-run, still removed. After every run a verification step diffs the agent-bridge scratch entries in the OS temp folder and the per-run base: any NEW entry fails the run with a non-zero exit even when every test passed, printing `temp check: N left behind` with name and size; a clean run prints `temp check: 0 left behind` (owner ruling, 2026-11-01: "The testing should have a step that ensures temp files are removed once everything passes.").
+
 ## 0.7.7 (2026-11-01) — the lead decides every approval; the bridge repairs hooks itself
 
 Dogfooded: this release ran live in the lead's workspace before the tag (owner rule, 2026-11-01).

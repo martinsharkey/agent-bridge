@@ -15,6 +15,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { spawnSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,7 +24,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 describe("#86: the status report over the bridge; commands registered before the idle return", () => {
   it("bridgeStatus reads version, runtime, update state, seats and policy lead", async () => {
     const mb = await import("../server/src/mailbox.js");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-86-ws-"));
+    const ws = mkdtemp("ab-86-ws-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.7.2", hosts: [], at: new Date().toISOString(), via: "init" }));
     fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "s86", lead: "bob-briefcase", initHosts: [] }));
@@ -52,7 +54,7 @@ describe("#86: the status report over the bridge; commands registered before the
     const cli = fs.readFileSync(path.join(root, "cli", "agent-bridge.mjs"), "utf8");
     assert.match(cli, /cmd === "status"/, "the CLI dispatches status");
     // And it runs: an initialised temp workspace, a seat from env.
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-86-cli-"));
+    const ws = mkdtemp("ab-86-cli-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.7.2", hosts: [], at: new Date().toISOString(), via: "init" }));
     const r = spawnSync(process.execPath, [path.join(root, "cli", "agent-bridge.mjs"), "--workspace", ws, "status"], { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_NAME: "zoo" } });

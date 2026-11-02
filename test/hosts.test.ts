@@ -8,6 +8,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 import {
@@ -23,7 +25,7 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 
 describe("host registry (part R)", () => {
   it("ships a registry with evidence-backed entries for Claude Code, Zoo, Roo, IBM Bob and VS Code", () => {

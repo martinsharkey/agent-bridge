@@ -20,6 +20,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { Client } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
 
@@ -36,7 +38,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * release tool lists differ.
  */
 function makeRelease(name: string, opts: { exitOnStart?: boolean; extraTool?: boolean } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ab-front-${name}-`));
+  const dir = mkdtemp(`ab-front-${name}-`);
   const script = path.join(dir, "server", "build", "index.js");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   // ESM by package.json, as the real release is: the core script uses `import`,

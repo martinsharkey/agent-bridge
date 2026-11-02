@@ -24,6 +24,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -56,7 +58,7 @@ function release(work: string, version: string) {
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function originWith(first: string) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-p0-"));
+  const base = mkdtemp("ab-p0-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -65,7 +67,7 @@ function originWith(first: string) {
   return { base, origin, work };
 }
 function workspace(originDir: string, version: string) {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-p0-ws-"));
+  const ws = mkdtemp("ab-p0-ws-");
   const home = runtimeHome(ws, version);
   fs.mkdirSync(path.dirname(home), { recursive: true });
   git(ws, "clone", "-q", "--branch", `v${version}`, originDir, home);
@@ -143,7 +145,7 @@ describe("v0.7.0 Part 0: activate falls back when the newest release is broken",
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first (copies mailbox.mjs into extension/)");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
@@ -157,7 +159,7 @@ describe("v0.7.0 Part 0: activate falls back when the newest release is broken",
   });
 
   function setup() {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-p0-ext-"));
+    const ws = mkdtemp("ab-p0-ext-");
     fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: [] } } }));
     const lines: string[] = [];
@@ -237,7 +239,7 @@ describe("v0.7.0 Part 0: activate falls back when the newest release is broken",
     try {
       assert.strictEqual(read(good), "started\n");
       // A new release whose doorbell.js starts, then throws.
-      const badRel = fs.mkdtempSync(path.join(os.tmpdir(), "ab-p0-bad-"));
+      const badRel = mkdtemp("ab-p0-bad-");
       fs.writeFileSync(path.join(badRel, "doorbell.js"), fakeDoorbell(bad, true));
       const r = await ext._swapDoorbell(badRel);
       assert.strictEqual(r.ok, false, "the swap reports failure");

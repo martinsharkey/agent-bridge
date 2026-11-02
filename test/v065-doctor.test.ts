@@ -8,6 +8,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 import { loadRegistry, toolsList } from "../server/src/hosts.js";
@@ -18,7 +20,7 @@ const expandConfigPathForHost: (p: string, ws: string, host: any, env: NodeJS.Pr
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 const reg = loadRegistry(root);
 const host = (id: string) => {
   const h = reg.hosts.find((x) => x.id === id);
@@ -27,7 +29,7 @@ const host = (id: string) => {
 };
 
 // #57: a mailbox exists only where `init` ran; test workspaces carry the init marker.
-const ws = (prefix: string) => (() => { const w = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); seedRuntime(w); return w; })(); // #100: seeded, so no real release install
+const ws = (prefix: string) => (() => { const w = mkdtemp(prefix); fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); seedRuntime(w); return w; })(); // #100: seeded, so no real release install
 
 describe("#50: the MCP home variable resolves on Windows (USERPROFILE)", () => {
   it("expandConfigPathForHost resolves ${HOME} with USERPROFILE when HOME is unset (Windows rules)", () => {

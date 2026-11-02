@@ -12,6 +12,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 
@@ -121,7 +123,7 @@ describe("#130: palette commands never stop the doorbell starting", () => {
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first (copies mailbox.mjs into extension/)");
     origLoad = Module._load;
     Module._load = function (req: string, ...rest: unknown[]) {
@@ -146,7 +148,7 @@ describe("#130: palette commands never stop the doorbell starting", () => {
   }
 
   it("in a configured workspace the doorbell starts and the worker takes a request", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-130-cfg-"));
+    const ws = mkdtemp("ab-130-cfg-");
     configure(ws);
     const s = await activate([ws]);
     try {
@@ -161,7 +163,7 @@ describe("#130: palette commands never stop the doorbell starting", () => {
   });
 
   it("in an idle window activation succeeds and the palette commands exist", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-130-idle-"));
+    const ws = mkdtemp("ab-130-idle-");
     const s = await activate([ws]);
     try {
       assert.ok(s.lines.some((l: string) => /not configured in any workspace folder/.test(l)), "activation reports idle");
@@ -171,7 +173,7 @@ describe("#130: palette commands never stop the doorbell starting", () => {
   });
 
   it("an idle window that becomes configured attaches, and Show status is then the doorbell's", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-130-attach-"));
+    const ws = mkdtemp("ab-130-attach-");
     const s = await activate([ws]);
     try {
       configure(ws);
@@ -186,7 +188,7 @@ describe("#130: palette commands never stop the doorbell starting", () => {
   });
 
   it("the doorbell tolerates a command id that is already registered", { timeout: 20000 }, async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-130-tol-"));
+    const ws = mkdtemp("ab-130-tol-");
     configure(ws);
     // Something else already holds an id the doorbell registers.
     const s = await activate([ws], (st) => { st.fakeVscode.commands.registerCommand("agentBridge.rollback", () => {}); });
