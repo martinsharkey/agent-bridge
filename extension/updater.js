@@ -44,6 +44,7 @@ const crypto = require("node:crypto");
 
 const { execFile, execFileSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
+const { killTree } = require("./kill-tree.js");
 
 // v0.7.7: staged output that reaches a broadcast, the state file or the saved
 // staging log goes through the journal's OWN redact() (server/src/journal.ts,
@@ -277,19 +278,7 @@ function lowerPriority(child, { setPriority = os.setPriority, log = () => {} } =
   }
 }
 
-function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
-  if (!child || typeof child.pid !== "number") return false;
-  try {
-    if (platform === "win32") {
-      // The vendor's own tree kill; a non-zero exit (already-gone pid) is a
-      // best-effort miss, not a throw.
-      try { exec("taskkill", ["/PID", String(child.pid), "/T", "/F"]); return true; } catch { return false; }
-    }
-    try { process.kill(-child.pid, "SIGTERM"); return true; } catch {}
-    try { child.kill("SIGTERM"); return true; } catch {}
-  } catch {}
-  return false;
-}
+// v0.7.7 round 8: the one tree kill, shared with the test runner (extension/kill-tree.js).
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }

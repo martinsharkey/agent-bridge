@@ -16,6 +16,7 @@ const FILES = [
   "extension/extension.js",
   "extension/doorbell.js",
   "extension/updater.js",
+  "extension/kill-tree.js",
   "scripts/setup.mjs",
   "scripts/run-tests.mjs",
   "server/src/doctor.ts",

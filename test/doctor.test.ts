@@ -220,6 +220,8 @@ describe("agent-bridge doctor CLI", () => {
     // findInstalledVsix (#43) loads the updater's compareVersions from
     // extension/updater.js relative to the build dir, so the temp repo needs it.
     fs.cpSync(path.join(realRepo, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
+    // v0.7.7 round 8: updater.js requires its shared tree kill.
+    fs.cpSync(path.join(realRepo, "extension", "kill-tree.js"), path.join(repo, "extension", "kill-tree.js"));
     fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
     fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ version: "0.6.0" }));
     // Keep "type": "module" from the copied file; only the version is changed.
@@ -273,12 +275,19 @@ describe("agent-bridge doctor CLI", () => {
     const hash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
     fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash }));
     assert.strictEqual(checkCommandPolicy(ws).status, "OK");
-    // v0.7.7 round 6 (#62): a doorbell start marks the record for re-applying
-    // (a reload); until the next task applies the list, doctor WARNs.
+    // v0.7.7 round 7 (#62): a doorbell start marks the record for re-applying
+    // (a reload, or a second window's doorbell for the same seat). Until the
+    // worker's first task applies the list again that is normal: information
+    // (OK with the note), never a WARN.
     fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash, appliedThisStart: false }));
     const reloaded = checkCommandPolicy(ws);
-    assert.strictEqual(reloaded.status, "WARN");
-    assert.match(reloaded.detail, /not yet applied to zoo/);
+    assert.strictEqual(reloaded.status, "OK");
+    assert.match(reloaded.detail, /info: .*not yet applied to zoo since the doorbell started/);
+    // A recorded hash that differs from the current effective list still WARNs, flag or not.
+    fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash: "0".repeat(64), appliedThisStart: false }));
+    const stale = checkCommandPolicy(ws);
+    assert.strictEqual(stale.status, "WARN");
+    assert.match(stale.detail, /not yet applied to zoo/);
     fs.writeFileSync(path.join(ws, ".agent-bridge", "applied-commands-zoo.json"), JSON.stringify({ hash, appliedThisStart: true }));
     assert.strictEqual(checkCommandPolicy(ws).status, "OK");
   });

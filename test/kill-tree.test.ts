@@ -7,6 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -72,4 +73,35 @@ test("on POSIX: a killable group or child is killed and reported true", () => {
 test("no child or a pid-less child is a plain false", () => {
   assert.equal(killTree(null), false);
   assert.equal(killTree({}), false);
+});
+
+// v0.7.7 round 8 (#113 review, item 5): ONE killTree, in extension/kill-tree.js
+// (packaged in the VSIX: extension/ has no .vscodeignore or files list, so vsce
+// packs every file there), used by both the updater and the test runner.
+// Seen failing first: the module did not exist and the runner had its own
+// taskkill command.
+test("one shared killTree: the updater re-exports it and the runner imports it, with no taskkill of its own", () => {
+  const shared = require(path.join(root, "extension", "kill-tree.js"));
+  assert.equal(typeof shared.killTree, "function");
+  assert.equal(killTree, shared.killTree, "the updater's killTree IS the shared one");
+  const runnerSrc = fs.readFileSync(path.join(root, "scripts", "run-tests.mjs"), "utf8");
+  assert.ok(runnerSrc.includes('import { killTree } from "../extension/kill-tree.js";'), "the runner imports the shared killTree");
+  assert.ok(!runnerSrc.includes("taskkill"), "the runner builds no taskkill command itself");
+  const updaterSrc = fs.readFileSync(path.join(root, "extension", "updater.js"), "utf8");
+  assert.ok(!updaterSrc.includes("function killTree"), "the updater no longer defines its own");
+});
+
+test("the shared killTree passes the asked signal on POSIX (the runner's SIGKILL escalation) and always uses taskkill /T /F on win32", () => {
+  const calls: string[] = [];
+  const realKill = process.kill.bind(process);
+  (process as any).kill = (pid: number, sig?: string) => { calls.push(`${pid} ${sig}`); return true as any; };
+  try {
+    assert.equal(killTree({ pid: 4242, kill: () => true }, { platform: "darwin", signal: "SIGKILL" }), true);
+  } finally {
+    (process as any).kill = realKill;
+  }
+  assert.deepEqual(calls, ["-4242 SIGKILL"]);
+  const win: string[][] = [];
+  assert.equal(killTree({ pid: 4242 }, { platform: "win32", signal: "SIGINT", exec: (cmd: string, args: string[]) => { win.push([cmd, ...args]); } }), true);
+  assert.deepEqual(win, [["taskkill", "/PID", "4242", "/T", "/F"]]);
 });

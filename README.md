@@ -490,12 +490,40 @@ to every test as its temp folder, and removes it at the end, pass or fail. The r
 scratch-named entries in the system temp folder only get a `temp warning:` line, because other
 processes share that folder. No scratch goes to the system temp folder. If the clone is so deep
 that the folder is too long for tsx's IPC pipe (103 bytes on macOS), the run stops before starting
-and asks you to set `AGENT_BRIDGE_TEST_TMP` to a shorter folder inside the workspace. One run at a
-time per base: a run holds `run.lock` (its pid, start time and host name) in the base, and a
-second run on the same base refuses while the first is alive. A lock whose pid is dead, that names
-another host, or that is more than six hours old is taken over, and the folders the dead run left
-in the base are removed first (one `reclaimed` line says which). Ctrl-C or a kill signal stops the
-tests, removes the run's folder and releases the lock before the runner exits.
+and asks you to set `AGENT_BRIDGE_TEST_TMP` to a shorter folder inside the workspace.
+
+Each run owns its folder (a `.agent-bridge-run` file inside names the runner's pid, its start time
+and, on macOS and Linux, its tests' process group) and deletes only that folder, never another
+run's. The tests run in a process group of their own: Ctrl-C or a kill signal sent to the runner
+(including SIGUSR1 and SIGUSR2) is passed on to all of them, a second signal (or 5 seconds) kills
+any that ignore it, and the runner then removes its folder, releases the lock and exits with 128 +
+the signal number. If the runner itself crashes (an uncaught error) or exits early, it kills its
+tests, removes its folder, releases the lock and exits non-zero.
+
+A SIGKILL to the runner cannot be caught, so its tests run on and its folder stays. The next run
+checks each such leftover: on macOS and Linux, if neither the runner's pid nor its tests' process
+group is running, the folder is deleted at once with one `WARNING:` line; while either runs, it is
+kept. On Windows, which has no process groups, a leftover is kept with a `WARNING:` line until its
+runner's pid is dead and it is over 24 hours old, then deleted. A folder that still looks in use
+after 24 hours gets a `WARNING:` line saying the pid may have been reused: it is never deleted
+automatically, so if no test run is active, delete it by hand. The warnings never fail the run.
+This happens only in a base the runner created (it carries a `.agent-bridge-test-base` marker); a
+folder you name in `AGENT_BRIDGE_TEST_TMP` that the runner did not create is never cleaned.
+
+When the tests end, the runner checks that nothing they started is still running in their process
+group (macOS and Linux). A process a test left behind is stopped the same way as on a signal
+(SIGTERM, then SIGKILL after 5 seconds) before the run's folder is removed, one line says the run
+left processes behind, and the run fails.
+
+Tests must end every process they start, and must not detach their own children (`detached: true`
+or `setsid`). A detached process leaves the tests' process group, so the runner cannot see it: it is
+neither stopped at the end of the run nor counted by a later run's leftover check, which may then
+delete the folder it is still using.
+
+As a guard against runaway runs, a run holds `run.lock` (its pid and start time) in the base, and a
+second run on the same base refuses while that pid is alive, naming the lock file; a lock whose
+pid is dead is replaced. If the pid was reused by another process, remove the lock yourself or set
+`AGENT_BRIDGE_TEST_TMP`.
 
 ### Keeping a test log without a redirect
 
