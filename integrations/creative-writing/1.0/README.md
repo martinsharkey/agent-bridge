@@ -10,7 +10,43 @@ workspace's `.workspace-profile.json` lists it under `bundles`.
 | Item | Where | Notes |
 |---|---|---|
 | Workspace notes | `.agent-bridge/bundles/creative-writing.md` | a short reminder of the seat split and the source-checking rule; edit or delete freely |
-| Starter policy keys (stage 1, part 2) | `policyKeys` merge into `.agent-bridge/policy.json` | `workers.git` `commit-only`; `workers.shell` `plain-only`; read-only `allow` list plus a destructive/outward `deny` list; `approvals.ownerOnly` empty. Per-key merge: `lead`, `handles`, `workspace` and every other key stay the workspace's own |
+| Starter policy keys (stage 1, part 2) | `policyKeys` merge into `.agent-bridge/policy.json` | `workers.git` `commit-only`; `workers.shell` `plain-only`; a read-only `allow` list plus a destructive/outward `deny` list; `approvals.ownerOnly` empty. Per-key merge: `lead`, `handles`, `workspace` and every other key stay the workspace's own |
+
+### The owned policy keys (stage 1, part 2)
+
+The bundle owns exactly five keys, each on its own:
+
+| Key | Shipped value | Loosening (held for the owner) |
+|---|---|---|
+| `workers.git` | `commit-only` | moving to `full` (`none` is tightening) |
+| `workers.shell` | `plain-only` | moving to `any` |
+| `workers.commands.allow` | a read-only command list | adding any command |
+| `workers.commands.deny` | a destructive/outward command list | removing any command |
+| `approvals.ownerOnly` | `[]` | removing an entry |
+
+The two command lists are owned separately, so a `deny` addition applies even
+when an `allow` addition in the same update is held. Every other key — `lead`,
+`handles`, `workspace`, `owner`, `hosts`, `initHosts`, `interruptibleBy`,
+`lease` — is never written: seats come from the handshake and names from
+`init`.
+
+Outcomes per key: `installed`, `up-to-date`, `updated`, `owner-edited` (the
+owner changed it: left alone), `deleted` (we wrote it, the owner removed it:
+stays removed), `held-for-owner` (a loosening: announced once per held value,
+through `notify` and one bridge message to the policy lead), `skipped` (no
+validator injected, or the merged policy fails `validatePolicy`: nothing is
+written).
+
+### System tools (stage 1, part 3)
+
+The registry pins the two tools a manuscript build needs — `pandoc` (floor
+3.12, GPL-2.0-or-later, https://github.com/jgm/pandoc) and `python3` (floor
+3.9, PSF-2.0, https://www.python.org) — with `install: "system"`: the bridge
+never installs, bundles or redistributes either. `doctor` checks them only in
+a workspace whose `.workspace-profile.json` lists them under
+`workspace_tools`, running `<command> --version` and comparing with the
+existing `compareVersions`: OK at or above the floor, WARN below it or when
+the tool is missing (with the pin's source URL in the fix).
 
 ## What it never ships
 

@@ -370,6 +370,11 @@ async function init(ws, opts = {}) {
     // from the catalog pin, not from what landed on disk.
     try {
       tools = await integ.installWorkspaceTools(wsDir, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+      // #79 fix 6: policy keys skipped for want of a validator are printed
+      // to stderr, one line per item, so the owner sees them.
+      for (const s of tools.skippedPolicy ?? []) {
+        console.error(`agent-bridge: skipped ${s.item} (${s.host}): ${s.error}`);
+      }
     } catch (e) {
       console.error(`agent-bridge: workspace tool install failed: ${e && e.message ? e.message : e}`);
     }
@@ -739,6 +744,11 @@ const runFix = async (wsDir, _opts = {}) => {
   let toolsetNote = "";
   try {
     const tools = await integ.installWorkspaceTools(wsDir, { bundlesRoot: path.join(HOME_DIR, "integrations") });
+    // #79 fix 6: policy keys skipped for want of a validator are printed to
+    // stderr, one line per item, so the owner sees them.
+    for (const s of tools.skippedPolicy ?? []) {
+      console.error(`agent-bridge: skipped ${s.item} (${s.host}): ${s.error}`);
+    }
     guide.ensureLibrary(wsDir, { home: HOME_DIR });
     guide.writeGuide(wsDir, { installed: tools, home: HOME_DIR });
     toolsetNote = tools.tools.length > 0 ? ` Default toolset ensured: ${tools.tools.map((t) => `${t.id}@${t.version}`).join(", ")}.` : "";

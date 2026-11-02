@@ -59,7 +59,7 @@ describe("cw stage 1 part 1: workspace-kind bundles (spec test 1)", () => {
 });
 
 describe("cw stage 1 part 1: doctor lists the workspace bundle's items (spec test 9)", () => {
-  it("doctor's bundle check reports the opted-in workspace bundle and WARNs on a deleted item", async () => {
+  it("doctor's bundle check reports the opted-in workspace bundle; no-validator skips are informational, not WARN (fix 3); a deleted item WARNs; policy.json is never written", async () => {
     const doctor = await import("../server/src/doctor.js");
     const dir = shippedBundle();
     assert.ok(dir);
@@ -67,11 +67,16 @@ describe("cw stage 1 part 1: doctor lists the workspace bundle's items (spec tes
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ bundles: [CW] }));
     const r = integ.installBundle({ ws, bundleDir: dir, host: CW });
     assert.ok(r.actions.length > 0, "the workspace bundle installed nothing");
-    // Healthy: OK, and the detail names the bundle.
+    // #79 fix 2: doctor injects no validator, so (fix 1) the policy keys are
+    // reported skipped and nothing is written — policy.json is NEVER written
+    // by doctor. Fix 3: those no-validator skips are EXPECTED on the doctor
+    // path, so the healthy install is OK with an informational note.
+    assert.ok(!fs.existsSync(path.join(ws, ".agent-bridge", "policy.json")), "installBundle without a validator wrote policy.json");
     const healthy = doctor.checkBundles(ws, path.join(root, "extension"));
     assert.strictEqual(healthy.status, "OK", healthy.detail);
-    assert.match(healthy.detail, new RegExp(CW));
-    // A deleted item: WARN, and nothing reinstalled.
+    assert.match(healthy.detail, /policy\.json/, "the informational note does not name the policy keys");
+    assert.ok(!fs.existsSync(path.join(ws, ".agent-bridge", "policy.json")), "doctor wrote policy.json");
+    // A deleted item: WARN names it, and nothing is reinstalled.
     const deletedItem = r.actions.find((a: any) => a.result === "installed" && !a.item.includes("#"));
     assert.ok(deletedItem, "no installed file item to delete for the WARN check");
     const p = path.join(ws, deletedItem.item);
