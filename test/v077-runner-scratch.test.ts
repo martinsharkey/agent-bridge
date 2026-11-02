@@ -850,3 +850,19 @@ for (const depth of [0, 1]) {
     assert.ok(!fs.existsSync(base), `the base is gone either way (left: ${fs.existsSync(base) ? fs.readdirSync(base).join(", ") : ""})`);
   });
 }
+
+// Final review of 22deb64: on win32 (no process groups) the test tree counts
+// as gone once its root has exited — a later taskkill /T on that pid could hit
+// an unrelated tree that reused it — even while 'close' is still pending.
+test("(final) testTreeGone: win32 counts an exited root as gone before 'close'; POSIX asks the group", () => {
+  assert.equal(typeof mod.testTreeGone, "function", "the runner exports testTreeGone");
+  const alive = () => true;
+  const dead = () => false;
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: null, signalCode: null }, { platform: "win32", closed: false, groupAlive: alive }), false, "win32, running");
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: 0, signalCode: null }, { platform: "win32", closed: false, groupAlive: alive }), true, "win32, exited but not closed");
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: null, signalCode: "SIGTERM" }, { platform: "win32", closed: false, groupAlive: alive }), true, "win32, killed but not closed");
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: null, signalCode: null }, { platform: "win32", closed: true, groupAlive: alive }), true, "win32, closed");
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: 0, signalCode: null }, { platform: "darwin", closed: true, groupAlive: alive }), false, "POSIX: an exited leader with a live group is not gone");
+  assert.equal(mod.testTreeGone({ pid: 42, exitCode: null, signalCode: null }, { platform: "darwin", closed: false, groupAlive: dead }), true, "POSIX: an empty group is gone");
+  assert.equal(mod.testTreeGone({ pid: undefined }, { platform: "darwin", closed: false, groupAlive: alive }), true, "never spawned");
+});
