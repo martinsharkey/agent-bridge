@@ -56,6 +56,11 @@ import { configuredHosts, isStray } from "./workspace.js";
 // repair replaces (hook-command.ts).
 import { isAgentBridgeHookCommand } from "./hook-command.js";
 export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command.js";
+// #79 stage 2 (spec test 14): the source-library corpus loader, for the
+// catalogue sha256 check. corpus.ts uses only node: crypto/fs/path (no SDK),
+// so doctor still loads in a tree without server/node_modules.
+import { loadCorpusIndex, profileCorpusRoots, profileHasSourceLibrary } from "./source-library/corpus.js";
+export { profileCorpusRoots, profileHasSourceLibrary };
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -1155,6 +1160,45 @@ export function checkToolset(ws: string, repo?: string): CheckResult {
   return ok("toolset", `installed: ${present.join(", ") || "none"}${guideNote}${guide ? "; GUIDE.md present" : ""}`);
 }
 
+// --- #79 stage 2: source-library catalogue sha256 (spec §4 test 14) ----------
+
+/**
+ * The source library's catalogue integrity for this workspace (spec §3.5
+ * item 4 / §4 test 14): only when the workspace profile has the
+ * `source-library` registry entry (the same opt-in that registers the
+ * server — profileHasSourceLibrary), load the index and report FAIL for
+ * each structured integrity record (a source file that no longer matches
+ * its catalogue entry), with the fix. A workspace without the entry
+ * changes nothing. `loadIndex` is injected so tests need no real profile
+ * (the same injection pattern as the other checks' runners) and returns
+ * the index's structured `integrity` list — doctor never parses warning
+ * text (owner rules §3). Any load failure is a WARN, never a crash.
+ */
+export function checkSourceLibrary(ws: string, loadIndex?: (ws: string) => { integrity?: Array<{ sourceId: string; expected: string; actual: string }> }): CheckResult {
+  // The opt-in is the profile's registry entry itself; its roots may still
+  // be absent or skipped — that is the corpus check's business, not a FAIL.
+  if (!profileHasSourceLibrary(ws)) {
+    return ok("source-library", "no source-library registry entry in this workspace's profile; nothing to check");
+  }
+  let index: { integrity?: Array<{ sourceId: string; expected: string; actual: string }> } | undefined;
+  try {
+    const loader = loadIndex ?? loadCorpusIndex;
+    index = loader(ws);
+  } catch (err) {
+    return warn("source-library", `the source library index failed to load: ${String(err)}`, "fix the load error the source-library server reports (see its warnings), then re-run doctor");
+  }
+  const mismatches = index?.integrity ?? [];
+  if (mismatches.length > 0) {
+    const ids = mismatches.map((m) => m.sourceId).join(", ");
+    return fail(
+      "source-library",
+      `${mismatches.length} catalogue sha256 mismatch(es): ${ids}`,
+      "a source file no longer matches the sha256 in its sources.json catalogue entry: re-verify the file against the edition it was retrieved from, then update its catalogue sha256 (or restore the original file) in the workspace's sources.json",
+    );
+  }
+  return ok("source-library", "source-library catalogue sha256 checks pass");
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   // #79 fix 4: the system-tools check runs only for the tools the workspace's
   // profile opted into (`workspace_tools`), through the injected
@@ -1190,6 +1234,12 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkVendoredCopy(ws, input.repo),
     checkToolset(ws, input.repo),
     ...(systemTools ? [systemTools] : []),
+    // #79 stage 2 (spec test 14): catalogue sha256 mismatches, only for
+    // workspaces that opted in with the source-library registry entry —
+    // a workspace without the entry gets NO source-library row at all
+    // (the bridge lead's condition 1, like stage 1's no-pins system-tools
+    // omission).
+    ...(profileHasSourceLibrary(ws) ? [checkSourceLibrary(ws)] : []),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
