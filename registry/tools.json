@@ -1,6 +1,24 @@
 {
   "tools": [
     {
+      "id": "pandoc",
+      "description": "Document converter for manuscript builds (checked, never installed)",
+      "install": "system",
+      "command": "pandoc",
+      "minVersion": "3.12",
+      "licence": "GPL-2.0-or-later",
+      "source": "https://github.com/jgm/pandoc"
+    },
+    {
+      "id": "python3",
+      "description": "Python 3 interpreter for build scripts (checked, never installed)",
+      "install": "system",
+      "command": "python3",
+      "minVersion": "3.9",
+      "licence": "PSF-2.0",
+      "source": "https://www.python.org"
+    },
+    {
       "id": "backlog.md",
       "version": "1.55.3",
       "description": "Backlog.md board CLI and MCP server",
