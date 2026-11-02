@@ -1,5 +1,7 @@
 # agent-bridge proposals, consolidated for consensus (round 1)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Status: CONSENSUS REACHED (2026-10-24).**
 - All four agents (bob-briefcase, agentic-squad, ws-a and opstrading) agree every item,
   F1-F22 and D1-D9, as amended in rounds 1 and 2. Nobody rejected any item.

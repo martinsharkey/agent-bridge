@@ -12,7 +12,8 @@
 //
 // Item 10: every staging step's log keeps the command's real output (stdout
 // and stderr, tail-capped, e.g. 200 lines), never just "Command failed".
-import { test, after } from "node:test";
+import { test } from "node:test";
+import { shortDir } from "./helpers/temp-dir.js";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -38,13 +39,12 @@ const { stagingIntegrityCheck } = testMjs as {
   stagingIntegrityCheck: (root?: string) => string | null;
 };
 
-// #113 round 3: a SHORT base — this suite can run under the runner from a
-// deep worktree (dev/ab-wt-113), and a mkdtemp base under the repo's parent
-// overflows the 100-byte tsx IPC socket budget, silently changing which code
-// path every CLI child below takes. <repo parent>/.abt-142-<pid>- is always
-// short enough, and is removed by this file's after() cleanup below.
-const wsTmp = fs.mkdtempSync(path.join(path.dirname(root), `.abt-142-${process.pid}-`));
-after(() => { try { fs.rmSync(wsTmp, { recursive: true, force: true }); } catch { /* best effort */ } });
+// v0.7.7: this file's scratch is a SHORT tracked folder inside the runner's
+// base (<repo root>/tmp/abt, git-ignored; test/helpers/temp-dir.ts shortDir),
+// never the repo's parent folder (rounds 3-4 used <repo parent>/.abt-142-*: a
+// standalone clone's parent may be the home folder). Removed by the helper's
+// after() hook.
+const wsTmp = shortDir("w");
 
 test("#142 (9): the integrity check passes on this built tree and fails on a stripped one", () => {
   // This dev workspace is built (extension/agent-bridge.vsix + server/build/index.js
@@ -88,8 +88,7 @@ function stagingCopy(staging: string) {
 
 // Runs `npm test` the way an old updater does in `staging` and proves it ran
 // ONLY the integrity check and wrote nothing anywhere under `watch` (the
-// staging folder's parent: the runner's per-run base, <parent>/.abt, would
-// land there). The env is a TOP-LEVEL one — a real old-updater machine runs
+// staging folder's parent). The env is a TOP-LEVEL one — a real old-updater machine runs
 // npm test outside any runner tree.
 function assertIntegrityOnly(staging: string, args: string[], extraEnv: Record<string, string> = {}) {
   const watch = path.dirname(staging);

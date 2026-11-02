@@ -1,5 +1,7 @@
 # Brief: the v0.6.7 bundle
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Worktree:** `dev/ab-wt-v067`, branch `feat/v067`, based on `feat/bob-integration-v066b` (d486b5c, 304/304).
 - Commit as `bob-briefcase/zoo`, one commit per part, staging by explicit path. Do not push.
 - Use plain commands only: no pipes, `&&` or `2>&1`. A plain command is approved automatically, and a piped one stops for a click.

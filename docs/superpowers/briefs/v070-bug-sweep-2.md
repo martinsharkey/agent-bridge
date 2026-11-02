@@ -1,5 +1,7 @@
 # Brief: v0.7.0 bug sweep 2. More open bridge bugs, checked against today's code.
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Why:** these bugs are filed on agent-bridge and have no owner decision pending. Some may already be fixed by v0.6.6 to v0.7.0 work. Each is either fixed with a test or closed with evidence.
 
 **Issues, in order.** Read each in full first (`gh issue view <n> --repo martinsharkey/agent-bridge --comments`):

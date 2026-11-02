@@ -74,6 +74,8 @@ if (invokedDirectly) {
     console.error(`agent-bridge ${path.basename(packageRoot)}: ${problem}`);
     process.exit(1);
   }
-  console.log(`agent-bridge integrity check passed: build outputs present and versions match (${EXPECTED_OUTPUTS.join(", ")}; the full suite is \`npm run test:full\`, never run by \`npm test\`, #142)`);
+  // v0.7.7: the line must not read as a gate pass — it says plainly that this
+  // is an integrity check, that 0 tests ran, and where the release gate is.
+  console.log(`agent-bridge integrity check passed (not a test run: 0 tests ran): build outputs present and versions match (${EXPECTED_OUTPUTS.join(", ")}); the release gate is \`npm run test:full\``);
   process.exit(0);
 }

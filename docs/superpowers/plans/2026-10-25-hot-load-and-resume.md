@@ -1,5 +1,7 @@
 # Hot Load and Resume Implementation Plan (agent-bridge v0.7.0)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **In this workspace the executor is Zoo, one brief per stage; the lead (bob-briefcase) reviews, runs the tests and commits.**
 
 **Goal:** Agents survive a bridge update, a VS Code reload, a context reset and a handover, picking up where they left off, while releases apply with no human step and no dropped connection.

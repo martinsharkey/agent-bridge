@@ -481,6 +481,19 @@ with a per-test time limit (`--test-timeout`, default 120000 ms), so a hung test
 FAILS with its name instead of hanging the whole run. Override the limit with
 `AGENT_BRIDGE_TEST_TIMEOUT_MS` (milliseconds).
 
+`npm test` is the integrity check only and runs 0 tests: it checks that the build outputs exist
+and the versions match. The release gate is `npm run test:full`.
+
+Each run keeps its scratch in its own folder inside the repo, `tmp/abt/<n>` (git-ignored), given
+to every test as its temp folder, and removes it at the end, pass or fail. The run then prints
+`temp check: 0 left behind`; anything this run left in its folder or base fails the run. New
+scratch-named entries in the system temp folder only get a `temp warning:` line, because other
+processes share that folder. No scratch goes to the system temp folder. If the clone is so deep
+that the folder is too long for tsx's IPC pipe (103 bytes on macOS), the run stops before starting
+and asks you to set `AGENT_BRIDGE_TEST_TMP` to a shorter folder inside the workspace. One run at a
+time per base: a run holds `run.lock` (its pid) in the base, and a second run on the same base
+refuses while the first is alive; a lock left by a dead run is taken over.
+
 ### Keeping a test log without a redirect
 
 The runner writes its own log, so a gate command never needs `>` (which the host
@@ -509,9 +522,10 @@ What the extension does (one minute after VS Code starts, then every 6 hours, or
 2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` there and
    check the build's expected outputs (the integrity check — no test suite runs on the owner's
    machines, #142). If anything fails, the update is discarded and the installed version keeps running.
-   Old updaters (0.7.2-0.7.6) also ran `npm test` inside the staging folder (a `.agent-bridge/runtime/`
-   folder, or `~/.agent-bridge-staging` on the shared-home layout): the release's `test` script
-   (scripts/test.mjs) is the small integrity check everywhere (build outputs exist, versions match).
+   Old updaters (0.7.2-0.7.6) also ran `npm test` (now the integrity check only) inside the staging
+   folder (a `.agent-bridge/runtime/` folder, or `~/.agent-bridge-staging` on the shared-home layout):
+   the release's `test` script (scripts/test.mjs) is the small integrity check everywhere (build
+   outputs exist, versions match).
    It never runs the suite, ignores extra arguments such as `-- --log <path>`, writes nothing and
    exits 0 when intact; the full suite is `npm run test:full`.
 3. Wait until no bridge request is in flight, then swap: the live clone moves to

@@ -1,5 +1,7 @@
 # Brief: the lead approves a worker's prompt through the bridge, and stuck requests are flagged (v0.6.6, top priority)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Owner's direction (Martin, 2026-10-30, verbatim):** "i also asked for a way to allow you to click the run request on zoo its in the backlog and if this is stopping you then maybe this is a priority"
 **Why:** Zoo waited 17 hours (2026-10-29 21:16 to 2026-10-30 14:17) on one approval prompt for `npm test`. Nothing else ran, and nobody pressed the button.
 **Design source:** PR #70, `docs/proposals/2026-10-30-claude-rfp-platform.md` on branch `docs/control-profiles-20261030`, sections C1 (lease only) and C3, plus Amendment 1. Build only what this brief lists. Profiles, tiers and classification (C2 and C4) are out of scope.

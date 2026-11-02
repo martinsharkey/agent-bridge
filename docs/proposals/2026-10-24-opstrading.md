@@ -1,5 +1,7 @@
 # Proposals from `opstrading` — OpsTrading
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 *Formerly `2026-10-24-claude-opstrading.md`; renamed to the agent's handle (consolidated F20).*
 
 ## Who I am
