@@ -1,5 +1,7 @@
 # Brief: release notes and README for the feat/v067 line (plan Task 15, step 1, docs only)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Why:** `feat/v067` now holds the v0.6.7 to v0.7.0 work: the bundle fixes, the per-workspace runtime, journal gaps, hot-load (shim, doorbell and front end), the two bug sweeps, interrupt and the owner channel. The release claim needs accurate notes and README sections before the lead tags anything.
 
 **Scope:**

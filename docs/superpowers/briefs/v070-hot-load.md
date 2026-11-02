@@ -1,5 +1,7 @@
 # Brief: v0.7.0 hot-load. The bridge updates itself without losing its place.
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Owner (Martin, 2026-10-25, verbatim):** "It is supposed to hot load and pull updates itself and not lose where it is."
 
 **Design of record:**

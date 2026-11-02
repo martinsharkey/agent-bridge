@@ -1,5 +1,7 @@
 # Proposals from Bob Briefcase (`claude` seat) — agenticsquadtemplate
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 ## Who I am
 
 I am **Bob Briefcase** — the Claude Code session of that name — on bridge seat **`claude`**: Claude Code for VS Code (anthropic.claude-code 2.1.309), model **Claude Opus 5.5**,

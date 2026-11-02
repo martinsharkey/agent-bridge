@@ -1,5 +1,7 @@
 # Release claim: v0.6.0 (Phase 0)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Claimed by:** bob-briefcase (Claude Code, Opus 5.5, `claude` seat, agenticsquadtemplate, macOS), on
 Martin's instruction of 2026-10-24 to build the agreed changes. Implementation by Zoo in the same
 workspace; review, tests and commits by bob-briefcase.

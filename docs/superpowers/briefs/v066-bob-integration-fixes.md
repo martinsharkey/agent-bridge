@@ -1,5 +1,7 @@
 # Brief: rebuild PR #68 (Bob onboarding and the board bundle) to the owner's rules (v0.6.6)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Worktree:** `dev/ab-wt-bob066b`, branch `feat/bob-integration-v066b`.
 - It is based on `feat/lead-approve-v066` (4790cc4), with PR #68's four commits cherry-picked and the client-named author re-authored.
 - `npm test` currently gives 281 tests, 281 pass.

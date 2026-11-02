@@ -4,16 +4,15 @@
 // calling fs.mkdtempSync(path.join(os.tmpdir(), ...)) directly; the after()
 // hook registered below sweeps everything the file made, so no test can forget.
 // The runner (scripts/run-tests.mjs) additionally gives every run its own
-// TMPDIR outside the repo tree and removes it at the end — this hook is the
-// per-test half of the same rule.
+// TMPDIR inside the workspace (v0.7.7: <repo root>/tmp/abt/<n>) and removes it
+// at the end — this hook is the per-test half of the same rule.
 //
-// #113 round 3: two additions.
-//   - mkdtempIn(parent, prefix): a tracked mkdtemp under a caller-chosen
-//     parent (the real OS temp root), because under the outer runner this
-//     process's os.tmpdir() is the outer run's per-run folder — a deep path
-//     that overflows the 100-byte tsx IPC socket budget, so a fixture base
-//     planted there silently changed which code path ran.
-//   - restoreWriteAndRemove (from scripts/run-tests.mjs): cleanup chmods
+//   - v0.7.7: shortDir(tag) replaces round 3's mkdtempIn (a tracked folder
+//     under the real OS temp root — scratch never goes there now): a tracked
+//     SHORT folder claimed inside the runner's base (<repo root>/tmp/abt or
+//     AGENT_BRIDGE_TEST_TMP), for a test that gives a child runner its own
+//     base — <base>/<tag><k>/<n> still fits tsx's IPC pipe.
+//   - #113 round 3: restoreWriteAndRemove (from scripts/run-tests.mjs): cleanup chmods
 //     every tracked folder's tree back to u+w before rmSync, so a test that
 //     leaves a subfolder read-only (fs.chmodSync 0o444) cannot let its whole
 //     scratch tree survive the run.
@@ -21,7 +20,7 @@ import { after } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { restoreWriteAndRemove } from "../../scripts/run-tests.mjs";
+import { restoreWriteAndRemove, testTmpBase } from "../../scripts/run-tests.mjs";
 
 const made: string[] = [];
 
@@ -33,13 +32,23 @@ export function mkdtemp(prefix: string): string {
 }
 
 /**
- * #113 round 3: a tracked fs.mkdtempSync under a caller-chosen parent — the
- * real OS temp root when the inherited TMPDIR is a deep per-run folder.
+ * v0.7.7: a tracked folder <runner base>/<tag><k>, the first free k claimed
+ * with an exclusive mkdir (EEXIST: try the next) so names stay short.
  */
-export function mkdtempIn(parent: string, prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(parent, prefix));
-  made.push(dir);
-  return dir;
+export function shortDir(tag: string): string {
+  const base = testTmpBase();
+  fs.mkdirSync(base, { recursive: true });
+  for (let k = 1; ; k++) {
+    const dir = path.join(base, `${tag}${k}`);
+    try {
+      fs.mkdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw e;
+    }
+    made.push(dir);
+    return dir;
+  }
 }
 
 /** Removes every tracked folder, newest first. Registered as a root after() on import. */

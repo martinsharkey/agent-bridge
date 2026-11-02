@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 // #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
-import { mkdtemp } from "./helpers/temp-dir.js";
+import { mkdtemp, shortDir } from "./helpers/temp-dir.js";
 import { fileURLToPath } from "node:url";
 import { parseTestSummary, resolveLogPath, runTestFiles, summaryLines } from "../scripts/run-tests.mjs";
 
@@ -112,10 +112,13 @@ test("the runner writes its own log and still prints the summary (real entry poi
   const { AGENT_BRIDGE_NESTED_RUNNER, AGENT_BRIDGE_TEST_RUN, TMPDIR, TMP, TEMP, ...topEnv } = process.env;
   // #142 round 4: `npm test` is the integrity check only; the runner's real
   // entry point is `npm run test:full`.
+  // v0.7.7: the child's base is a SHORT tracked folder (shortDir) — a base
+  // under this test's TMPDIR (the outer per-run folder) is too long for tsx's
+  // pipe, and the runner now refuses instead of falling back.
   const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", q(root), "run", "test:full", "--", "--log", q(logArg)], {
     cwd: tmp,
     encoding: "utf8",
-    env: { ...topEnv, AB_TEST_FILES: pass, AGENT_BRIDGE_TEST_TMP: path.join(tmp, "cli-base") },
+    env: { ...topEnv, AB_TEST_FILES: pass, AGENT_BRIDGE_TEST_TMP: shortDir("lg") },
     shell: win,
   });
   assert.equal(rr.status, 0, `runner exit 0, stdout: ${rr.stdout?.slice(-500)} stderr: ${rr.stderr?.slice(-500)}`);

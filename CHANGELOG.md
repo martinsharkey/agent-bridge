@@ -1,5 +1,7 @@
 # Changelog
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 ## Unreleased
 
 Changes:
@@ -10,6 +12,7 @@ Changes:
 - **#142 round 4: the test runner no longer passes the nested opt-in or AB_TEST_FILES to its children,** and refuses to start two or more levels down a runner tree (`AGENT_BRIDGE_TEST_DEPTH`), even with the opt-in. Its cleanup no longer follows symlinks, so a link to a read-only file outside the scratch folder leaves that file's mode alone.
 - **#113: test runs keep all scratch in a per-run folder inside the workspace and remove it at the end; every test removes its own temp folders.** Test scratch had filled the owner's disk (165 GB in the OS temp folder). The runner now gives every run its own TMPDIR (outside the repo tree, so the #62 tool-list sweep never sees it) and removes it when the run ends, pass or fail; every test that makes a temp folder removes it in an after() hook.
 - **#113 follow-up: the per-run folder is short enough for tsx's IPC socket, and the runner verifies nothing is left behind.** The workspace base is now `<repo parent>/.abt/<pid>-<n>`; when the worst-case tsx pipe path (`<TMPDIR>/tsx-<uid>/<pid>.pipe`, ~104 bytes on macOS) would exceed 100 bytes the runner falls back to a short per-run folder under the OS temp folder instead — still per-run, still removed. After every run a verification step diffs the agent-bridge scratch entries in the OS temp folder and the per-run base: any NEW entry fails the run with a non-zero exit even when every test passed, printing `temp check: N left behind` with name and size; a clean run prints `temp check: 0 left behind` (owner ruling, 2026-11-01: "The testing should have a step that ensures temp files are removed once everything passes.").
+- **v0.7.7 runner: test scratch stays inside the repo, one run per base, and `npm test` no longer reads as a gate.** The per-run folder is `<repo root>/tmp/abt/<n>` (git-ignored) or under `AGENT_BRIDGE_TEST_TMP`, never the repo's parent. There is no fallback to the system temp folder: a folder too long for tsx's IPC pipe stops the run before anything starts and names `AGENT_BRIDGE_TEST_TMP`. The leftover check judges only this run's folder and base; new scratch in the system temp folder gets a `temp warning:` line, never a failure (parallel runs no longer fail each other). A top-level run holds `run.lock` (its pid) in its base, so a second run on the same base refuses even with a rebuilt env (the recursion of 2026-11-02); a lock from a dead pid is taken over. `npm test` prints that it is an integrity check, that 0 tests ran, and that the release gate is `npm run test:full`.
 
 ## 0.7.7 (2026-11-01) — the lead decides every approval; the bridge repairs hooks itself
 
