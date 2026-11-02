@@ -1,0 +1,38 @@
+{
+  "workers": {
+    "git": "commit-only",
+    "shell": "plain-only",
+    "commands": {
+      "allow": [
+        "pandoc",
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git grep",
+        "grep",
+        "ls",
+        "cat",
+        "wc",
+        "diff"
+      ],
+      "deny": [
+        "git push",
+        "git merge",
+        "git rebase",
+        "git reset",
+        "git tag",
+        "git checkout",
+        "rm",
+        "rmdir",
+        "mv",
+        "git mv",
+        "curl",
+        "wget"
+      ]
+    }
+  },
+  "approvals": {
+    "ownerOnly": []
+  }
+}

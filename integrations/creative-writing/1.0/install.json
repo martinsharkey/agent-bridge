@@ -4,5 +4,9 @@
   "kind": "workspace",
   "files": [
     { "from": "assets/workspace-notes.md", "to": ".agent-bridge/bundles/creative-writing.md" }
-  ]
+  ],
+  "policyKeys": {
+    "template": "policy.template.json",
+    "keys": ["workers.git", "workers.shell", "workers.commands.allow", "workers.commands.deny", "approvals.ownerOnly"]
+  }
 }
