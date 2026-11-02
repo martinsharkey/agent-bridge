@@ -473,7 +473,7 @@ need the owner's approval for new dependencies.
 ```bash
 npm run setup
 npm run test:full        # the full suite (dev workspace and the release gate)
-npm test                 # shorthand for the same, outside a runtime staging folder
+npm test                 # the integrity check only (build outputs exist, versions match); never the suite
 ```
 
 `npm run test:full` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
@@ -509,10 +509,11 @@ What the extension does (one minute after VS Code starts, then every 6 hours, or
 2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` there and
    check the build's expected outputs (the integrity check — no test suite runs on the owner's
    machines, #142). If anything fails, the update is discarded and the installed version keeps running.
-   Old updaters (0.7.2-0.7.6) also ran `npm test` inside the staging folder: the release's `test`
-   script (scripts/test.mjs) is staging-safe for exactly that — inside a `.agent-bridge/runtime/`
-   folder it runs only the small integrity check (build outputs exist, versions match), writes
-   nothing and exits 0; the full suite lives in `npm run test:full`.
+   Old updaters (0.7.2-0.7.6) also ran `npm test` inside the staging folder (a `.agent-bridge/runtime/`
+   folder, or `~/.agent-bridge-staging` on the shared-home layout): the release's `test` script
+   (scripts/test.mjs) is the small integrity check everywhere (build outputs exist, versions match).
+   It never runs the suite, ignores extra arguments such as `-- --log <path>`, writes nothing and
+   exits 0 when intact; the full suite is `npm run test:full`.
 3. Wait until no bridge request is in flight, then swap: the live clone moves to
    `~/.agent-bridge-previous`, the staged clone becomes `~/.agent-bridge`.
 4. Re-run `init` for the workspace (idempotent), reinstall the extension VSIX, broadcast

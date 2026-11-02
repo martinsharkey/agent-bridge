@@ -1693,10 +1693,14 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
   // policy — runtime.pin stages nothing past the pin, updates.paused stops
   // every check before any fetch, and the retry cap / disk floor defaults
   // come from updates.maxStagingAttempts / updates.diskFloorGB when set.
-  const policyForUpdates = ws ? (() => { try { return policyFor(ws); } catch { return undefined; } })() : undefined;
+  // #142 round 4 (review, HIGH): a getter, not a one-time read — the updater
+  // re-reads the policy at the start of every check, so a pause takes effect
+  // without a reload, and gets loadPolicy's full result (not policyFor's
+  // undefined-on-error) so an invalid policy.json pauses updates instead of
+  // silently dropping pause/pin/cap/floor.
   const updater = new Updater({
     home,
-    policy: policyForUpdates,
+    ...(ws ? { policyGetter: () => mb.loadPolicy(ws) } : {}),
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => (ws ? [ws] : []),

@@ -80,6 +80,23 @@ function failingTestName(output) {
   return m ? m[1].trim() : null;
 }
 
+/**
+ * #142 round 4 (gate regression of test/updater-v065 "names the failing test"):
+ * the first failing line of a staged run's output, for the broadcast and the
+ * state — a `not ok ...` line when there is one, else the first error-looking
+ * line, else null. run()'s own header line ("<cmd> <args> failed (exit N):")
+ * is skipped: it names the command, not what went wrong inside it. Same
+ * hand-rolled-parsing justification as failingTestName above (the runner's
+ * own stable output format; no reporter gives this as a value).
+ */
+function firstFailingLine(output) {
+  const lines = String(output ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const body = lines.length > 0 && / failed \(exit [^)]*\):$/.test(lines[0]) ? lines.slice(1) : lines;
+  return body.find((l) => /^not ok \d+/.test(l))
+    ?? body.find((l) => /\b(error|ERR!|failed|failure|fatal)\b/i.test(l))
+    ?? null;
+}
+
 /** The node that runs staged build/tests: the system node from PATH, not the extension host's. */
 function systemNode() {
   // When the updater itself was started by a plain node (CLI/tests), that node
@@ -446,7 +463,10 @@ class Updater {
    * @param {(version:string, from:string)=>void} o.announce
    * @param {(text:string, subject?:string)=>void} [o.broadcast]  mailbox broadcast for UPDATE FAILED/DEFERRED/APPLIED
    * @param {()=>string[]} [o.workspaces]  workspaces to re-init (default none)
-   * @param {Array<[string,string[]]>} [o.build]  build/test steps (default npm run setup; npm test)
+   * @param {object} [o.policy]  the workspace policy, fixed for this Updater's life (tests, the CLI path)
+   * @param {()=>{present?:boolean, policy?:object, error?:string}} [o.policyGetter]  #142 round 4: loadPolicy's
+   *   result for the workspace, re-read at the start of every check (the doorbell passes it); wins over o.policy
+   * @param {Array<[string,string[]]>} [o.build]  build steps (default npm run setup; no tests run in staging, #142)
    * @param {number[]} [o.backoffMs]  retry delays after failures (injectable for tests)
    * @param {number} [o.intervalMs]   normal check interval (default 6 h)
    * @param {(dir:string, opts:object)=>void} [o.rm]  fs.rmSync stand-in (injectable for tests)
@@ -467,14 +487,21 @@ class Updater {
    this.repairCommand = o.repairCommand ?? null;
    // #63: injectable run stand-in for tests.
    this.runOverride = o.runOverride ?? null;
-   // #142: the workspace policy (validated shape from policy.mjs / policy.ts,
-   // injected by the doorbell). runtime.pin and updates.* are honoured in
-   // _check/apply; absent (tests, the CLI path) means no pin, no pause. The
-   // per-field overrides are applied after their defaults are set below.
+   // #142: the workspace policy (validated shape from policy.mjs / policy.ts).
+   // runtime.pin and updates.* are honoured in _check; absent (tests, the CLI
+   // path) means no pin, no pause. #142 round 4 (review, HIGH): the doorbell
+   // builds this Updater once per window, so a policy read here made
+   // updates.paused take effect only after a reload. The doorbell now passes
+   // policyGetter (the workspace's loadPolicy) and _refreshPolicy re-reads it
+   // at the start of every check; a fixed o.policy still works (tests).
    this.policy = o.policy ?? null;
-   // #142: the policy's numeric update controls override the defaults/env.
-   if (o.maxStagingAttempts === undefined && this.policy?.updates?.maxStagingAttempts) this._policyMaxStagingAttempts = this.policy.updates.maxStagingAttempts;
-   if (o.diskFloorGB === undefined && Number.isFinite(this.policy?.updates?.diskFloorGB)) this._policyDiskFloorGB = this.policy.updates.diskFloorGB;
+   this.policyGetter = o.policyGetter ?? null;
+   this._policyError = null; // set while policy.json exists but cannot be loaded/validated
+   this._policyErrorTold = null; // the error already broadcast (told once per distinct error)
+   // #142: an explicit option beats the policy's numeric update controls,
+   // which beat the env/defaults (_applyPolicyLimits, on every refresh).
+   this._optMaxStagingAttempts = o.maxStagingAttempts;
+   this._optDiskFloorGB = o.diskFloorGB;
    // Item 11: a lock older than the full idle-wait window (deferLimit × pollMs) is stale.
    this.staleLockAfterMs = o.staleLockAfterMs ?? (o.deferLimit ?? 3600) * (o.pollMs ?? 1000);
    // v0.6.8 (#53, spec §11): per-workspace runtime. When `home` sits under a
@@ -517,23 +544,9 @@ class Updater {
     this.stagedRunTimeoutMs = o.stagedRunTimeoutMs ?? 10 * 60 * 1000;
     this.stagedPriority = o.stagedPriority ?? true;
     this.setPriority = o.setPriority ?? os.setPriority;
-    // #142 (5): stop retrying a version after N failed stagings until a newer
-    // tag appears or the owner asks. From configuration: the
-    // maxStagingAttempts option, or the AGENT_BRIDGE_MAX_STAGING_ATTEMPTS env
-    // var; default 3.
-    this.maxStagingAttempts = o.maxStagingAttempts ?? this._policyMaxStagingAttempts ?? (() => {
-      const v = Number.parseInt(process.env.AGENT_BRIDGE_MAX_STAGING_ATTEMPTS ?? "", 10);
-      return Number.isFinite(v) && v > 0 ? v : 3;
-    })();
-    // #142 (6): refuse to stage when free disk is below this floor, and tell
-    // the lead and the owner once. From configuration: the diskFloorGB option
-    // (policy updates.diskFloorGB feeds it), or the
-    // AGENT_BRIDGE_DISK_FLOOR_GB env var; default 10 GB. The free-space
-    // reader is injectable for tests.
-    this.diskFloorGB = o.diskFloorGB ?? this._policyDiskFloorGB ?? (() => {
-      const v = Number.parseFloat(process.env.AGENT_BRIDGE_DISK_FLOOR_GB ?? "");
-      return Number.isFinite(v) && v >= 0 ? v : 10;
-    })();
+    // #142 (5) and (6): maxStagingAttempts and diskFloorGB, from the option,
+    // else the policy, else the env/default (_applyPolicyLimits).
+    this._applyPolicyLimits();
     this.freeDiskGB = o.freeDiskGB ?? ((dir) => {
       try {
         const s = fs.statfsSync(dir);
@@ -623,6 +636,53 @@ class Updater {
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   }
 
+  // --- policy (#142) ---
+
+  /**
+   * #142 (5) and (6): the retry cap and the disk floor. The maxStagingAttempts
+   * option, else policy updates.maxStagingAttempts, else the
+   * AGENT_BRIDGE_MAX_STAGING_ATTEMPTS env var, default 3: a version that
+   * failed N stagings is not retried until a newer tag appears or the owner
+   * asks. The diskFloorGB option, else policy updates.diskFloorGB, else the
+   * AGENT_BRIDGE_DISK_FLOOR_GB env var, default 10 GB: staging is refused
+   * below it and the lead and the owner are told once. Re-applied on every
+   * policy refresh, so a policy change takes effect on the next check.
+   */
+  _applyPolicyLimits() {
+    const u = this.policy?.updates;
+    this.maxStagingAttempts = this._optMaxStagingAttempts ?? (u?.maxStagingAttempts || undefined) ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_MAX_STAGING_ATTEMPTS ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 3;
+    })();
+    this.diskFloorGB = this._optDiskFloorGB ?? (Number.isFinite(u?.diskFloorGB) ? u.diskFloorGB : undefined) ?? (() => {
+      const v = Number.parseFloat(process.env.AGENT_BRIDGE_DISK_FLOOR_GB ?? "");
+      return Number.isFinite(v) && v >= 0 ? v : 10;
+    })();
+  }
+
+  /**
+   * #142 round 4 (review, HIGH): re-read the policy at the start of every
+   * check. A missing file means no policy (no pin, no pause). A file that
+   * exists but cannot be loaded or validated sets _policyError, which _check
+   * treats as PAUSED — before, policyFor returned undefined and pause, pin,
+   * cap and floor were all silently ignored. Without a getter (tests, the CLI
+   * path) the fixed o.policy stays.
+   */
+  _refreshPolicy() {
+    if (!this.policyGetter) return;
+    let pr;
+    try { pr = this.policyGetter(); } catch (e) { pr = { present: true, error: e && e.message ? e.message : String(e) }; }
+    if (pr && pr.error) {
+      this._policyError = pr.error;
+      this.policy = null;
+    } else {
+      this._policyError = null;
+      this._policyErrorTold = null;
+      this.policy = pr?.policy ?? null;
+    }
+    this._applyPolicyLimits();
+  }
+
   // --- state file (doctor reads it) ---
 
   writeState(entry) {
@@ -701,6 +761,7 @@ class Updater {
 
   async _check({ force = false } = {}) {
     if (this.busy) return { status: "busy" };
+    this._refreshPolicy();
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
     // Item 11: the lock records pid/acquiredAt/phase; a stale one is taken over.
     const release = acquireLock(this.lockFile, {
@@ -760,8 +821,23 @@ class Updater {
       // #142 (7): the documented pause switch, checked BEFORE any fetch. When
       // policy updates.paused is true the check stops here — no fetch, no
       // staging, no build, nothing — and records why, so doctor shows it.
-      // policy is a stand-in the doorbell injects (it loads the workspace
-      // policy itself); absent (tests, the CLI path) means not paused.
+      // The policy was re-read at the top of this check (_refreshPolicy, from
+      // the doorbell's policyGetter); absent (tests, the CLI path) means not
+      // paused.
+      // #142 round 4: a policy.json that exists but is invalid pauses too —
+      // the owner's pause/pin/cap/floor cannot be honoured from a file the
+      // bridge cannot read, so nothing is fetched or staged until it is fixed.
+      // The lead/owner are told once per distinct error; doctor shows it.
+      if (this._policyError) {
+        const reason = `policy.json is invalid (${this._policyError}): updates are paused until it is fixed`;
+        this.log(`updates are paused: ${reason}; no fetch, no staging`);
+        if (this._policyErrorTold !== this._policyError) {
+          this._policyErrorTold = this._policyError;
+          try { this.broadcast?.(`UPDATE PAUSED: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        }
+        this.writeState({ result: "WARN", status: "updates-paused", version: installedVersion(this.home), reason });
+        return { status: "updates-paused", current: installedVersion(this.home), reason };
+      }
       if (this.policy?.updates?.paused === true) {
         this.log("updates are paused by policy (updates.paused); no fetch, no staging, no test runs");
         this.writeState({ result: "INFO", status: "updates-paused", version: installedVersion(this.home), reason: "policy.json updates.paused is true: the updater fetches and stages nothing until it is cleared" });
@@ -1153,9 +1229,12 @@ class Updater {
       // error names it (the test/v100 assertion matches /expected outputs/
       // on r.error); every other failure keeps the attempt/output reason.
       const integrity = /expected outputs/.test(e.message ?? "");
+      // #142 round 4: restore the pre-#142 behaviour (ce55dd1) — a failing
+      // run's broadcast and state name what failed, not just where its log is.
+      const firstLine = firstFailingLine(e.message);
       const reason = integrity
         ? `staged build failed the #142 integrity check: ${e.message} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`
-        : `staged build failed (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`;
+        : `staged build failed${firstLine ? `: ${firstLine}` : ""} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`;
       return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile, attempts: this.stagingAttempts[tag] };
     }
     // A successful staging clears the tag's attempt count.

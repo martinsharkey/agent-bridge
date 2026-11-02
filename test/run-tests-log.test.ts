@@ -110,7 +110,9 @@ test("the runner writes its own log and still prints the summary (real entry poi
   // (the runner's own child marker) is stripped too — with it inherited, the
   // child's runner would refuse to start.
   const { AGENT_BRIDGE_NESTED_RUNNER, AGENT_BRIDGE_TEST_RUN, TMPDIR, TMP, TEMP, ...topEnv } = process.env;
-  const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", q(root), "test", "--", "--log", q(logArg)], {
+  // #142 round 4: `npm test` is the integrity check only; the runner's real
+  // entry point is `npm run test:full`.
+  const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", q(root), "run", "test:full", "--", "--log", q(logArg)], {
     cwd: tmp,
     encoding: "utf8",
     env: { ...topEnv, AB_TEST_FILES: pass, AGENT_BRIDGE_TEST_TMP: path.join(tmp, "cli-base") },

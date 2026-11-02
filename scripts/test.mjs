@@ -1,41 +1,26 @@
 // `npm test` (#142 item 9): the entry old updaters (0.7.2-0.7.6) run inside a
-// runtime staging folder — they stage the fixed release THEIR way, once:
-// `npm run setup && npm test` with cwd under .agent-bridge/runtime/. The owner's
-// ruling (2026-11-01, #142: "You shouldn't be running tests on other machines.
-// These are live machines writing code and being used for business.") forbids
-// running the full suite there, so this script is staging-safe by construction:
+// staging folder — they stage the fixed release THEIR way, once:
+// `npm run setup && npm test` (0.7.6: `npm test -- --log tmp/staged-smoke.log`
+// with AB_TEST_FILES set) with cwd = the staging folder. The owner's ruling
+// (2026-11-01, #142: "You shouldn't be running tests on other machines. These
+// are live machines writing code and being used for business.") forbids
+// running the suite there.
 //
-//   - inside a .agent-bridge/runtime/ tree (detected from the PATH — the cwd
-//     contains an `.agent-bridge` folder with a `runtime` folder inside it,
-//     never a hard-coded machine path): it runs only the small integrity check
-//     — the expected build outputs exist and are non-empty, and the three
-//     package.json versions agree. It writes NOTHING (no scratch, no logs) and
-//     exits 0 when the staged release is intact, non-zero when it is not.
-//   - anywhere else (the dev workspace), it delegates to the full suite,
-//     scripts/run-tests.mjs — the same run `npm run test:full` gives, so a dev
-//     habit of `npm test` keeps working. The release gate and the dev workspace
-//     use `npm run test:full` directly (README, #142 item 9).
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+// #142 round 4 (review, HIGH): this script is the small integrity check
+// EVERYWHERE — the expected build outputs exist and are non-empty, and the
+// three package.json versions agree. It never delegates to the suite, ignores
+// every argument (`-- --log x`) and env var (AB_TEST_FILES), writes NOTHING,
+// and exits 0 when intact, non-zero when not. Round 3 told staging apart by a
+// .agent-bridge/runtime/ path, but old updaters on the legacy shared-home
+// layout stage into `${home}-staging` (e.g. ~/.agent-bridge-staging), which no
+// path rule recognised, so the suite ran there. With no detection at all there
+// is nothing to mis-detect. The dev workspace and the release gate run the
+// full suite with `npm run test:full` (scripts/run-tests.mjs; README).
+import { readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-/**
- * True when `dir` sits inside a workspace's runtime tree: some ancestor folder
- * is `.agent-bridge` whose immediate child named `runtime` is also on the path
- * (i.e. the path contains the segments .../.agent-bridge/runtime/...). Pure
- * path-segment matching on the resolved directory — no machine path, no env
- * var, no cwd of any particular host.
- */
-export function insideRuntimeTree(dir) {
-  const parts = path.resolve(dir).split(path.sep);
-  for (let i = 0; i + 1 < parts.length; i++) {
-    if (parts[i] === ".agent-bridge" && parts[i + 1] === "runtime") return true;
-  }
-  return false;
-}
 
 /**
  * The staged integrity check, shared with the updater's own
@@ -78,39 +63,17 @@ export function stagingIntegrityCheck(root = packageRoot) {
 }
 
 // --- entry point -------------------------------------------------------------
-// #142 round 3 (the runaway of 2026-11-02): the suite imports this module for
-// insideRuntimeTree/stagingIntegrityCheck (test/v142-staging-safe-test.test.ts),
-// so the entry point runs ONLY when node was started with THIS file as the
-// main module — never on import. Before the guard, the import itself executed
-// the delegation below inside a test process and started the full suite again
-// (~70 concurrent suites on the owner's machine).
+// #142 round 3: the suite imports this module for stagingIntegrityCheck
+// (test/v142-staging-safe-test.test.ts), so the entry point runs ONLY when
+// node was started with THIS file as the main module — never on import.
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (invokedDirectly) {
-  if (insideRuntimeTree(process.cwd())) {
-    // Old-updater territory: cwd is a folder under .agent-bridge/runtime/. Run
-    // ONLY the integrity check — never the suite — write nothing, exit 0 intact.
-    const problem = stagingIntegrityCheck(packageRoot);
-    if (problem) {
-      console.error(`agent-bridge ${path.basename(packageRoot)}: ${problem}`);
-      process.exit(1);
-    }
-    console.log(`agent-bridge integrity check passed: build outputs present and versions match (${EXPECTED_OUTPUTS.join(", ")}; full suite not run here by design, #142)`);
-    process.exit(0);
-  }
-
-  // #142 round 3: never delegate to the full suite from inside a test-runner
-  // tree. AGENT_BRIDGE_TEST_RUN=1 marks every runner child (scripts/
-  // run-tests.mjs sets it); a test that reaches this entry point there gets a
-  // one-line refusal, not a second suite.
-  if (process.env.AGENT_BRIDGE_TEST_RUN === "1") {
-    console.error("agent-bridge test: refusing to delegate to the full suite: AGENT_BRIDGE_TEST_RUN is set (this process is a test runner's child, #142)");
+  const problem = stagingIntegrityCheck(packageRoot);
+  if (problem) {
+    console.error(`agent-bridge ${path.basename(packageRoot)}: ${problem}`);
     process.exit(1);
   }
-
-  // Dev workspace: the full suite, exactly as `npm run test:full` runs it.
-  const r = spawnSync(process.execPath, [path.join(packageRoot, "scripts", "run-tests.mjs"), ...process.argv.slice(2)], {
-    stdio: "inherit",
-  });
-  process.exit(r.status ?? 1);
+  console.log(`agent-bridge integrity check passed: build outputs present and versions match (${EXPECTED_OUTPUTS.join(", ")}; the full suite is \`npm run test:full\`, never run by \`npm test\`, #142)`);
+  process.exit(0);
 }

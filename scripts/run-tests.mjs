@@ -148,21 +148,46 @@ export function snapshotScratch(dir) {
  * single API restores modes while deleting. The extension of the vendor's own
  * code: chmod each entry mode|0o200 (u+w) top-down, then rmSync with its own
  * retries. Best effort by design — cleanup must never mask a test failure.
+ * #142 round 4 (review, LOW): symlinks are SKIPPED. statSync/chmodSync follow
+ * a link, so a link inside the folder to a read-only file outside it had that
+ * outside file made writable. lstatSync reports the link itself; a link needs
+ * no chmod to be removed (rmSync unlinks it and never touches its target).
  */
 export function restoreWriteAndRemove(dir) {
   if (!dir) return;
+  const makeWritable = (p) => {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) return;
+    fs.chmodSync(p, st.mode | 0o200);
+  };
   const walk = (d) => {
     let entries = [];
     try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      try { fs.chmodSync(p, fs.statSync(p).mode | 0o200); } catch { /* not ours, or already gone */ }
+      if (e.isDirectory()) walk(p); // Dirent.isDirectory() is false for a symlink: never walked through
+      try { makeWritable(p); } catch { /* not ours, or already gone */ }
     }
   };
   try { walk(dir); } catch { /* never throw from cleanup */ }
-  try { fs.chmodSync(dir, fs.statSync(dir).mode | 0o200); } catch { /* already gone */ }
+  try { makeWritable(dir); } catch { /* already gone */ }
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* held open by an OS handle */ }
+}
+
+/**
+ * #142 round 4 (review, MEDIUM): how deep in a runner tree this process sits —
+ * AGENT_BRIDGE_TEST_DEPTH, 0 at the top (unset), +1 per runner level (every
+ * runTestFiles child gets this value + 1). A runner at depth MAX_TEST_DEPTH or
+ * more refuses to start, even with the nested opt-in.
+ */
+export const MAX_TEST_DEPTH = 2;
+export function testDepth(env = process.env) {
+  const v = Number.parseInt(env.AGENT_BRIDGE_TEST_DEPTH ?? "", 10);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function depthRefusal(depth) {
+  return `agent-bridge run-tests: refusing to start: AGENT_BRIDGE_TEST_DEPTH is ${depth} (a runner ${MAX_TEST_DEPTH} or more levels down a runner tree never starts, even with AGENT_BRIDGE_NESTED_RUNNER=1, #142)\n`;
 }
 
 export function testTimeoutMs(env = process.env) {
@@ -245,11 +270,24 @@ export function summaryLines(output) {
 // exit even when every test passed, and one result line is printed either way
 // ("temp check: 0 left behind" / "temp check: N left behind: ...").
 export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process.cwd(), stdio = "inherit", log = null, nested = null } = {}) {
+  // #142 round 4: too deep in a runner tree — refuse before making or
+  // spawning anything (the same guard as the CLI entry point, for a caller
+  // that imports this function).
+  const depth = testDepth();
+  if (depth >= MAX_TEST_DEPTH) {
+    process.stderr.write(depthRefusal(depth));
+    return { status: 1, timeoutMs, tmpDir: null, tmpBase: null, tempCheck: "not-run", refused: true };
+  }
   const npx = process.platform === "win32" ? "npx.cmd" : "npx";
   // Drop NODE_TEST_CONTEXT: a parent node:test run sets it for ITS children, and a
   // child that inherits it logs "node:test run() is being called recursively within
   // a test file. skipping running files" and exits 0 without running anything.
-  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  // #142 round 4 (review, MEDIUM): drop the nested opt-in and the file list
+  // too. Before, every child got AGENT_BRIDGE_NESTED_RUNNER=1 and inherited
+  // AB_TEST_FILES, so the "explicit" opt-in at the CLI entry point was always
+  // present one level down. A test that really needs a nested run sets both
+  // itself; every child carries AGENT_BRIDGE_TEST_DEPTH = this depth + 1.
+  const { NODE_TEST_CONTEXT, AGENT_BRIDGE_NESTED_RUNNER, AB_TEST_FILES, ...env } = process.env;
   // #113 round 2 (brief bb6d6dbe): a NESTED runner — one started by a test
   // running under an outer runner — must check ONLY its own per-run folder and
   // skip the global diff. The outer runner sets AGENT_BRIDGE_NESTED_RUNNER on
@@ -266,7 +304,9 @@ export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process
   // run over that base — it must watch the base, remove it when empty and be
   // able to fail on scratch planted beside its per-run folder (the CLI-entry
   // and escapee tests in test/v113 depend on exactly that).
-  const isNested = nested ?? (env.AGENT_BRIDGE_NESTED_RUNNER === "1" && !(env.AGENT_BRIDGE_TEST_TMP && env.AGENT_BRIDGE_TEST_TMP.trim()));
+  // #142 round 4: "under an outer runner" is depth >= 1 (every runner child
+  // carries it) or the explicit opt-in; children no longer inherit the opt-in.
+  const isNested = nested ?? ((depth >= 1 || AGENT_BRIDGE_NESTED_RUNNER === "1") && !(env.AGENT_BRIDGE_TEST_TMP && env.AGENT_BRIDGE_TEST_TMP.trim()));
   // #113: this run's scratch folder — outside the repo tree — given to EVERY
   // child as TMPDIR/TMP/TEMP and removed when the run ends. The pre-run
   // snapshot (OS temp folder + per-run base) is taken BEFORE the child runs,
@@ -296,15 +336,15 @@ export function runTestFiles(files, { timeoutMs = testTimeoutMs(), cwd = process
   }
   // #142 round 3 (the runaway of 2026-11-02): every child is marked as being
   // inside a test-runner tree (AGENT_BRIDGE_TEST_RUN=1). Any runner the suite
-  // itself spawns — including scripts/test.mjs delegating here from inside a
-  // test process — sees that marker on entry and refuses to start a SECOND
+  // itself spawns sees that marker on entry and refuses to start a SECOND
   // full suite (~70 concurrent suites ran on the owner's machine on
-  // 2026-11-02 when test/v142 imported scripts/test.mjs in the dev tree).
-  // The opt-in for a genuinely nested run is at the CLI entry point below.
+  // 2026-11-02 when test/v142 imported scripts/test.mjs, which then delegated
+  // here; since round 4 scripts/test.mjs never delegates). The opt-in for a
+  // genuinely nested run is at the CLI entry point below.
   const opts = {
     cwd,
     shell: process.platform === "win32",
-    env: { ...env, AGENT_BRIDGE_TEST_RUN: "1", AGENT_BRIDGE_TEST_TIMEOUT_MS: String(timeoutMs), AGENT_BRIDGE_NESTED_RUNNER: "1", AGENT_BRIDGE_REAL_TMPDIR: realTmpRoot(env), TMPDIR: tmp.dir, TMP: tmp.dir, TEMP: tmp.dir },
+    env: { ...env, AGENT_BRIDGE_TEST_RUN: "1", AGENT_BRIDGE_TEST_DEPTH: String(depth + 1), AGENT_BRIDGE_TEST_TIMEOUT_MS: String(timeoutMs), AGENT_BRIDGE_REAL_TMPDIR: realTmpRoot(env), TMPDIR: tmp.dir, TMP: tmp.dir, TEMP: tmp.dir },
   };
   let r;
   let tempFailure = false;
@@ -378,6 +418,13 @@ if (invokedDirectly) {
   // delegating here from a dev-tree test process started the full suite again
   // (~70 concurrent suites). A nested run NEVER falls back to the whole suite:
   // no file list means refuse, the same as no opt-in.
+  // #142 round 4: and at depth >= 2 it refuses even with both — checked
+  // first, before --log creates any folder.
+  const depth = testDepth();
+  if (depth >= MAX_TEST_DEPTH) {
+    process.stderr.write(depthRefusal(depth));
+    process.exit(1);
+  }
   const alreadyInside = process.env.AGENT_BRIDGE_TEST_RUN === "1";
   const nestedOptIn = process.env.AGENT_BRIDGE_NESTED_RUNNER === "1";
   const nestedFiles = (process.env.AB_TEST_FILES ?? "").split(path.delimiter).filter((f) => f && f.endsWith(".test.ts"));
