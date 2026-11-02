@@ -73,6 +73,7 @@ describe("source library test 18: corpus roots and loader rejections", () => {
     assert.ok(index.sources["corpus-1"].chunks["heading"], "heading chunk missing");
     assert.strictEqual(index.sources["corpus-1"].meta.licence, "CC0-1.0");
     assert.deepStrictEqual(index.warnings, []);
+    assert.deepStrictEqual(index.integrity ?? [], []);
   });
 
   it("ignores a workspace_tools entry — the registry entry is the opt-in", async () => {
@@ -87,6 +88,7 @@ describe("source library test 18: corpus roots and loader rejections", () => {
     const index = loadCorpusIndex(ws);
     assert.ok(!index.sources["corpus-1"], "workspace_tools entry wrongly configured roots");
     assert.deepStrictEqual(index.warnings, []);
+    assert.deepStrictEqual(index.integrity ?? [], []);
   });
 
   it("accepts a sources.json that is a top-level array too", async () => {

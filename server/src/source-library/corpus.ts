@@ -34,18 +34,44 @@ export interface Chunk {
   sha256: string;
 }
 
+export type SourceForm = "full-text" | "read-log";
+
 export interface SourceMeta {
   id: string;
   title: string;
   licence: string;
   attribution: string;
   path: string;
+  /** Catalogue fields (spec §3.5 item 4): edition of the work held. */
+  edition?: string;
+  /** Catalogue fields: version of the file/edition as catalogued. */
+  version?: string;
+  /** Catalogue fields: where the source was retrieved from. */
+  url?: string;
+  /** Catalogue fields: retrieval date (ISO or as catalogued). */
+  retrieved?: string;
+  /** Catalogue fields: sha256 of the file as catalogued (whole-file bytes). */
+  sha256?: string;
+  /** Catalogue fields: last line read/verified, for read logs. */
+  lastLine?: number;
+  /** `full-text` (default) or `read-log` (owner rules §5: a read log where the licence forbids copying). */
+  form: SourceForm;
+  /** For `read-log` sources: the reader's note shown on hits (never stored text). */
+  notes?: string;
 }
 
 export interface CorpusIndex {
   sources: Record<string, { meta: SourceMeta; chunks: Record<string, Chunk> }>;
   /** Non-fatal load-time anomalies: rejected paths, skipped roots, duplicates. */
   warnings?: string[];
+  /**
+   * Structured sha256 mismatches (spec §3.5 item 4 / §4 test 14): one entry
+   * per source whose whole-file bytes no longer match its catalogue sha256.
+   * Doctor FAILs from THIS list, never by parsing `warnings` (owner rules
+   * §3: no text matching that drives a decision); the human-readable
+   * warning stays in `warnings` as-is.
+   */
+  integrity?: Array<{ sourceId: string; expected: string; actual: string }>;
 }
 
 /** Heading levels 1–4 split chunks; deeper levels are plain body text. */
@@ -142,10 +168,18 @@ export function chunkMarkdown(sourceId: string, markdown: string): Chunk[] {
 
 interface RawSource {
   id: string;
-  title: string;
-  licence: string;
-  attribution: string;
+  title?: string;
+  licence?: string;
+  attribution?: string;
   path: string;
+  edition?: unknown;
+  version?: unknown;
+  url?: unknown;
+  retrieved?: unknown;
+  sha256?: unknown;
+  lastLine?: unknown;
+  form?: unknown;
+  notes?: unknown;
 }
 
 /**
@@ -242,6 +276,26 @@ export function profileCorpusRoots(workspaceRoot: string): { roots: string[]; wa
 }
 
 /**
+ * True when the workspace profile's `registry` array carries the
+ * `source-library` entry — the same opt-in that registers the server. Only
+ * the object form `{ id: "source-library", ... }` (what profileCorpusRoots
+ * reads) counts; a bare registry string does not opt a workspace in. An
+ * absent, unreadable or invalid .workspace-profile.json means false — callers
+ * (doctor) must never throw on a bad profile.
+ */
+export function profileHasSourceLibrary(workspaceRoot: string): boolean {
+  let profile: unknown;
+  try {
+    profile = JSON.parse(fs.readFileSync(path.join(workspaceRoot, ".workspace-profile.json"), "utf-8"));
+  } catch {
+    return false; // absent or unreadable profile — not opted in
+  }
+  const entries = (profile as { registry?: unknown[] })?.registry;
+  if (!Array.isArray(entries)) return false;
+  return entries.some((entry) => typeof entry === "object" && entry !== null && (entry as { id?: unknown }).id === "source-library");
+}
+
+/**
  * Read sources.json from every configured corpus root, accepting either a
  * `{sources:[...]}` wrapper or a top-level array, chunk each referenced
  * markdown document, and build the shared retrieval/citation index. Roots
@@ -257,7 +311,7 @@ export function profileCorpusRoots(workspaceRoot: string): { roots: string[]; wa
  * relative to the workspace, never absolute machine paths.
  */
 export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
-  const index: CorpusIndex = { sources: {}, warnings: [] };
+  const index: CorpusIndex = { sources: {}, warnings: [], integrity: [] };
   /** Which corpus root first indexed each source id (for duplicate warnings). */
   const sourceOwner = new Map<string, string>();
   const warn = (message: string): void => {
@@ -327,15 +381,55 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
         continue;
       }
 
+      const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
       const meta: SourceMeta = {
         id: s.id,
         title: typeof s.title === "string" ? s.title : s.id,
         licence: typeof s.licence === "string" ? s.licence : "",
         attribution: typeof s.attribution === "string" ? s.attribution : "",
         path: s.path,
+        // Catalogue fields (spec §3.5 item 4): optional, kept as catalogued.
+        edition: str(s.edition),
+        version: str(s.version),
+        url: str(s.url),
+        retrieved: str(s.retrieved),
+        sha256: str(s.sha256),
+        lastLine: typeof s.lastLine === "number" && Number.isFinite(s.lastLine) ? s.lastLine : undefined,
+        form: s.form === "read-log" ? "read-log" : "full-text",
+        notes: str(s.notes),
       };
+
+      // Whole-file bytes: the catalogue's sha256 pins the file as retrieved
+      // (owner rules §4), not any chunk hash.
+      const bytes = fs.readFileSync(docPath);
+
+      // At load, a `sha256` that does not match the file's bytes adds a
+      // warning naming the source id (spec §3.5 item 4; spec test 14 feeds
+      // these warnings to doctor). The warning carries no absolute path.
+      if (meta.sha256 !== undefined) {
+        const actual = crypto.createHash("sha256").update(bytes).digest("hex");
+        if (actual !== meta.sha256.toLowerCase()) {
+          warn(`source-library: source ${JSON.stringify(s.id)} sha256 mismatch: the file no longer matches its catalogue entry (${actual.slice(0, 8)}… on disk, catalogue says ${meta.sha256.slice(0, 8)}…)`);
+          // Structured record of the same mismatch: doctor FAILs from this
+          // list, never by matching the warning's text (owner rules §3).
+          index.integrity!.push({ sourceId: s.id, expected: meta.sha256.toLowerCase(), actual });
+        }
+      }
+
+      if (meta.form === "read-log") {
+        // A read-log source NEVER returns stored text (spec §3.5 item 4;
+        // spec test 13): where the licence forbids copying, the file holds
+        // only the reader's own notes and passage locations. It is indexed
+        // with NO chunks — its hits (from search_text over the notes the
+        // catalogue itself carries) carry location and notes only, marked
+        // `form: "read-log"` with an empty excerpt.
+        index.sources[s.id] = { meta, chunks: {} };
+        sourceOwner.set(s.id, owner);
+        continue;
+      }
+
       const chunks: Record<string, Chunk> = {};
-      for (const chunk of chunkMarkdown(s.id, fs.readFileSync(docPath, "utf-8"))) {
+      for (const chunk of chunkMarkdown(s.id, bytes.toString("utf-8"))) {
         chunks[chunk.chunkId] = chunk;
       }
       index.sources[s.id] = { meta, chunks };
@@ -508,6 +602,84 @@ export interface TextHit {
   citation: string;
   licence: string;
   attribution: string;
+  /** `full-text` | `read-log` (spec §3.5 item 4). */
+  form: SourceForm;
+  /** The source's catalogue entry (spec §3.5 item 2: "Every hit returns its citation and catalogue entry"). */
+  catalogue: CatalogueEntry;
+  /** For read-log hits: the reader's notes (never stored text). */
+  notes?: string;
+  /** For read-log hits: where in the work the notes point (path + lastLine). */
+  location?: string;
+}
+
+/** A source's catalogue entry (spec §3.5 item 4): the fields sources.json carries. */
+export interface CatalogueEntry {
+  id: string;
+  title: string;
+  licence: string;
+  attribution: string;
+  path: string;
+  edition?: string;
+  version?: string;
+  url?: string;
+  retrieved?: string;
+  sha256?: string;
+  lastLine?: number;
+  form: SourceForm;
+  notes?: string;
+}
+
+/** The catalogue entry for a source, as every hit and `catalogue()` reports it. */
+export function catalogueEntry(meta: SourceMeta): CatalogueEntry {
+  return {
+    id: meta.id,
+    title: meta.title,
+    licence: meta.licence,
+    attribution: meta.attribution,
+    path: meta.path,
+    edition: meta.edition,
+    version: meta.version,
+    url: meta.url,
+    retrieved: meta.retrieved,
+    sha256: meta.sha256,
+    lastLine: meta.lastLine,
+    form: meta.form,
+    notes: meta.notes,
+  };
+}
+
+/**
+ * A `read-log` source's hits (spec §3.5 item 4; spec test 13): where the
+ * licence forbids copying, the source holds the reader's own notes and
+ * passage locations, never stored text. Its file is NOT indexed (no chunks),
+ * so a hit never carries an excerpt; instead it carries the location (the
+ * catalogued path, plus `lastLine` when set) and the reader's notes, marked
+ * `form: "read-log"`. Matched literally against the title and notes, the
+ * same NFC + folded matching search_text uses for chunks.
+ */
+function readLogHit(meta: SourceMeta, needleNfc: string, needleFolded: string): TextHit | null {
+  const haystacks = [meta.title, meta.notes ?? ""];
+  for (const raw of haystacks) {
+    const nfc = raw.normalize("NFC").toLowerCase();
+    if (nfc.includes(needleNfc) || (needleFolded !== "" && foldWord(nfc).includes(needleFolded))) {
+      const location = meta.lastLine !== undefined ? `${meta.path}:${meta.lastLine}` : meta.path;
+      return {
+        sourceId: meta.id,
+        chunkId: "",
+        heading: meta.title,
+        excerpt: "", // never stored text (spec test 13)
+        sha256: "",
+        citation: `[S:${meta.id}]`,
+        licence: meta.licence,
+        attribution: meta.attribution,
+        form: "read-log",
+        catalogue: catalogueEntry(meta),
+        notes: meta.notes ?? "",
+        location,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -540,6 +712,17 @@ export function searchText(index: CorpusIndex, phrase: string, limit: number): T
   const sourceIds = Object.keys(index.sources).sort();
   for (const sourceId of sourceIds) {
     const source = index.sources[sourceId];
+    // A read-log source never returns stored text (spec §3.5 item 4): it has
+    // no chunks, so only its title/notes haystacks are matched, and a hit
+    // carries location and notes only, with an empty excerpt.
+    if (source.meta.form === "read-log") {
+      const hit = readLogHit(source.meta, needleNfc, needleFolded);
+      if (hit) {
+        hits.push(hit);
+        if (hits.length >= Math.max(0, limit)) return hits;
+      }
+      continue;
+    }
     const chunkIds = Object.keys(source.chunks).sort();
     for (const chunkId of chunkIds) {
       const chunk = source.chunks[chunkId];
@@ -555,6 +738,8 @@ export function searchText(index: CorpusIndex, phrase: string, limit: number): T
         citation: `[S:${chunk.sourceId}#${chunk.chunkId}@${chunk.sha256.slice(0, 8)}]`,
         licence: source.meta.licence,
         attribution: source.meta.attribution,
+        form: "full-text",
+        catalogue: catalogueEntry(source.meta),
       });
       if (hits.length >= Math.max(0, limit)) return hits;
     }

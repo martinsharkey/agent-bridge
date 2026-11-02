@@ -31,7 +31,7 @@ import { z } from "zod";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
-import { loadCorpusIndex, searchCorpus, searchText, type CorpusIndex } from "./corpus.js";
+import { loadCorpusIndex, searchCorpus, searchText, catalogueEntry, type CorpusIndex } from "./corpus.js";
 import { validateText } from "./validator.js";
 import { appendEntry, verifyLedger, type LedgerEntry } from "./ledger.js";
 
@@ -111,7 +111,7 @@ export async function startSourceLibraryServer(opts: {
     "query_corpus",
     {
       description:
-        "Search the workspace's configured source-library corpora (BM25 over heading chunks) and return chunks with ready-to-paste citation strings [S:<sourceId>#<chunkId>@<hash-prefix>].",
+        "Search the workspace's configured source-library corpora (BM25 over heading chunks) and return chunks with ready-to-paste citation strings [S:<sourceId>#<chunkId>@<hash-prefix>]. Read-log sources aren't indexed for BM25; find them through `catalogue` and `search_text`.",
       inputSchema: z.object({
         query: z.string().describe("Search query text (BM25 over chunk tokens)"),
         limit: z
@@ -154,6 +154,8 @@ export async function startSourceLibraryServer(opts: {
             citation: `[S:${c.sourceId}#${c.chunkId}@${c.sha256.slice(0, 8)}]`,
             licence: index.sources[c.sourceId]?.meta.licence ?? "",
             attribution: index.sources[c.sourceId]?.meta.attribution ?? "",
+            // The catalogue entry on every hit (spec §3.5 item 2 / test 12).
+            catalogue: index.sources[c.sourceId] ? catalogueEntry(index.sources[c.sourceId].meta) : undefined,
           })),
           warnings: index.warnings ?? [],
         });
@@ -205,6 +207,52 @@ export async function startSourceLibraryServer(opts: {
         });
       } catch (err) {
         return fail(`search_text error: ${String(err)}`);
+      }
+    }
+  );
+
+  // --- Tool: search_meaning (spec §3.5 item 5: an open gap) ---
+  // Registered, but returns exactly the spec's gap object: meaning search is
+  // not built until the owner decides the embedding model (hot-load Tasks
+  // 7-10). No model is chosen here.
+  server.registerTool(
+    "search_meaning",
+    {
+      description:
+        "Semantic (by-meaning) search over the source library — NOT BUILT: an open gap pending the owner's embedding-model decision. Returns the gap object; use query_corpus (BM25) or search_text (exact phrase) meanwhile.",
+      inputSchema: z.object({
+        query: z.string().describe("Search query text (semantic — currently reports the open gap)"),
+      }),
+    },
+    async () =>
+      ok({
+        gap: "meaning search not built: needs the owner's embedding decision (hot-load Tasks 7–10)",
+      })
+  );
+
+  // --- Tool: catalogue (spec §3.5 item 5) ---
+  // Lists every indexed source's catalogue entry, and reports the same
+  // meaning-search gap.
+  server.registerTool(
+    "catalogue",
+    {
+      description:
+        "List every indexed source's catalogue entry (id, title, licence, attribution, path, edition, version, url, retrieved, sha256, lastLine, form, notes), plus load warnings. Also reports the meaning-search open gap.",
+      inputSchema: z.object({}),
+    },
+    async () => {
+      try {
+        const index: CorpusIndex = loadCorpusIndex(workspaceRoot);
+        const sources = Object.keys(index.sources)
+          .sort()
+          .map((id) => catalogueEntry(index.sources[id].meta));
+        return ok({
+          sources,
+          gap: "meaning search not built: needs the owner's embedding decision (hot-load Tasks 7–10)",
+          warnings: index.warnings ?? [],
+        });
+      } catch (err) {
+        return fail(`catalogue error: ${String(err)}`);
       }
     }
   );
