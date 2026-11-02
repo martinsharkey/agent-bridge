@@ -1,5 +1,7 @@
 # Brief: the creative-writing bundle, stage 1 (#79)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Spec:** `docs/superpowers/specs/2026-10-31-creative-writing-bundle.md`. Read it in full first. Where this brief and the spec differ, the spec wins; report the difference.
 
 **Where:**
@@ -43,8 +45,8 @@ Work through the parts in order. If a part is blocked, report it as BLOCKED with
 - Run `node scripts/sweep-hardcoding.mjs` and fix anything it finds in your changes.
 - Gate:
   - `npm run setup`
-  - `npm test`
-  - `npx -y -p node@20.12.2 npm test -- --log tmp/gate-node20.txt`
+  - `npm run test:full`
+  - `npx -y -p node@20.12.2 npm run test:full -- --log tmp/gate-node20.txt`
 
 ## Report
 - For each part: done or BLOCKED, the commit sha, file:line for the key changes, and each test seen failing (with the result line) and then passing.

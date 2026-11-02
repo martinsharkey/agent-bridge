@@ -1,5 +1,7 @@
 # Creative-writing bundle — spec (agent-bridge, issue #79)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Status:** draft for lead review. No code until bob-briefcase approves this spec and the owner rules on every item marked **NEEDS OWNER**.
 **Issue:** [#79](https://github.com/martinsharkey/agent-bridge/issues/79).
 **Author:** the lead seat of a creative-writing workspace. **Implementation:** that workspace's Zoo, on branch `feat/creative-writing-bundle` from `origin/feat/v067`.
@@ -215,7 +217,7 @@ The floors are the versions one machine reports, and the owner confirmed them on
 20. Ledger: append, verify, a truncated last line and a tampered entry each report as in the original (ported tests); the ledger file is under `.agent-bridge/source-library/`.
 21. The server builds and runs with agent-bridge's own `@modelcontextprotocol/sdk` and `zod` and adds nothing to any `package.json`; `noliterals`, `client-terms` and `sweep-hardcoding` stay clean.
 
-**Gate:** `npm run setup`, `npm test` on Node 24, `npx -y -p node@20.12.2 npm test -- --log tmp/gate-node20.txt`; result lines go in the PR description.
+**Gate:** `npm run setup`, `npm run test:full` on Node 24, `npx -y -p node@20.12.2 npm run test:full -- --log tmp/gate-node20.txt`; result lines go in the PR description.
 
 ## 5. Open items
 
