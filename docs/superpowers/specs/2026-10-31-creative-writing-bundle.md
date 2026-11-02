@@ -211,6 +211,7 @@ The floors are the versions one machine reports, and the owner confirmed them on
     - an invented accented Latin string is segmented into whole words;
     - ASCII results are unchanged from the original BM25 on an invented English corpus.
     - The test runs on both gate Node versions.
+   - Clarification (lead ruling 2026-11-02, pending owner approval): headings are matched by `search_text` as a separate haystack, never across the heading/body boundary; BM25 stays on `chunk.text`, so ASCII ranking is unchanged.
 17. `search_text` finds an exact phrase containing diacritics and punctuation, and does not match across chunk boundaries.
 18. A root in the profile that resolves outside the workspace is skipped with a warning; absolute paths, `..` and symlinks are rejected as in the original loader (ported tests).
 19. Citations: `validate_handback` passes a fresh citation, reports `stale_hash` after the chunk text changes, and `unknown_source` for an id not in the catalogue (ported tests).

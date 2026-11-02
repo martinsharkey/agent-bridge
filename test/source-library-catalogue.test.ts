@@ -60,6 +60,13 @@ function scratch(prefix: string): string {
   made.push(dir);
   return dir;
 }
+
+// #57: runDoctor requires the init marker (as in doctor.test.ts); test workspaces get one.
+function writeInitMarker(ws: string): void {
+  fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
+}
+
 after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
 
 const DOC_TEXT = "# Heading\n\nThe harbour lantern flickered twice over the quiet bay.\n";
@@ -340,11 +347,13 @@ describe("source library test 14: doctor FAILs catalogue sha256 mismatches", () 
     const { runDoctor, checkSourceLibrary } = await import("../server/src/doctor.js");
     // Without the entry: no check named "source-library" in the report.
     const wsNoEntry = scratch("sl14-run-noentry");
+    writeInitMarker(wsNoEntry);
     const without = runDoctor(wsNoEntry, { repo: wsNoEntry, workspaceFolders: [wsNoEntry] });
     assert.ok(!without.checks.some((c: any) => c.name === "source-library"), "a workspace without the entry must get no source-library row");
     assert.ok(!without.checks.some((c: any) => c.detail?.includes("source-library")), "no source-library detail either");
     // With the entry: exactly one.
     const wsEntry = scratch("sl14-run-entry");
+    writeInitMarker(wsEntry);
     fs.writeFileSync(path.join(wsEntry, ".workspace-profile.json"), JSON.stringify({ registry: [{ id: "source-library", roots: ["corpus"] }] }));
     const withEntry = runDoctor(wsEntry, { repo: wsEntry, workspaceFolders: [wsEntry] });
     assert.strictEqual(withEntry.checks.filter((c: any) => c.name === "source-library").length, 1, "a workspace with the entry gets exactly one source-library row");
