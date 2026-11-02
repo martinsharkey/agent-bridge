@@ -105,3 +105,41 @@ test("the shared killTree passes the asked signal on POSIX (the runner's SIGKILL
   assert.equal(killTree({ pid: 4242 }, { platform: "win32", signal: "SIGINT", exec: (cmd: string, args: string[]) => { win.push([cmd, ...args]); } }), true);
   assert.deepEqual(win, [["taskkill", "/PID", "4242", "/T", "/F"]]);
 });
+
+// v0.7.7 final review: a child that has already exited may have had its pid
+// (and on POSIX its group id) reused by an unrelated process — killTree must
+// not signal it unless the caller has just checked the group itself.
+test("an exited child is never signalled: no taskkill on win32, no process.kill on POSIX", () => {
+  const calls: string[][] = [];
+  for (const exited of [{ exitCode: 1, signalCode: null }, { exitCode: null, signalCode: "SIGTERM" }]) {
+    const ok = killTree({ pid: 4242, ...exited }, { platform: "win32", exec: (_c: string, a: string[]) => { calls.push(a); } });
+    assert.equal(ok, false, `exited child ${JSON.stringify(exited)} is refused on win32`);
+  }
+  assert.equal(calls.length, 0, `taskkill never ran: ${JSON.stringify(calls)}`);
+  const realKill = process.kill;
+  const sent: unknown[] = [];
+  (process as any).kill = (...a: unknown[]) => { sent.push(a); return true; };
+  try {
+    const ok = killTree({ pid: 4242, exitCode: 0, signalCode: null, kill: () => { sent.push("child.kill"); return true; } }, { platform: "darwin" });
+    assert.equal(ok, false, "exited child is refused on POSIX");
+  } finally {
+    (process as any).kill = realKill;
+  }
+  assert.equal(sent.length, 0, `nothing was signalled: ${JSON.stringify(sent)}`);
+});
+
+test("groupChecked lets a caller that has just checked the group signal it even though the leader exited", () => {
+  const calls: string[][] = [];
+  const ok = killTree({ pid: 4242, exitCode: 0, signalCode: null }, { platform: "win32", groupChecked: true, exec: (_c: string, a: string[]) => { calls.push(a); } });
+  assert.equal(ok, true);
+  assert.deepEqual(calls, [["/PID", "4242", "/T", "/F"]]);
+});
+
+test("a pid that is not a positive integer is refused (pid 0 would signal the caller's own group)", () => {
+  const calls: string[][] = [];
+  for (const pid of [0, -5, Number.NaN, 1.5]) {
+    const ok = killTree({ pid }, { platform: "win32", exec: (_c: string, a: string[]) => { calls.push(a); } });
+    assert.equal(ok, false, `pid ${pid} refused`);
+  }
+  assert.equal(calls.length, 0, JSON.stringify(calls));
+});

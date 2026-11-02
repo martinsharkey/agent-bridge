@@ -513,7 +513,9 @@ folder you name in `AGENT_BRIDGE_TEST_TMP` that the runner did not create is nev
 When the tests end, the runner checks that nothing they started is still running in their process
 group (macOS and Linux). A process a test left behind is stopped the same way as on a signal
 (SIGTERM, then SIGKILL after 5 seconds) before the run's folder is removed, one line says the run
-left processes behind, and the run fails.
+left processes behind, and the run fails. Windows has no process groups, so this check does not run
+there: a process a test leaves behind on Windows is not detected and its folder is removed with the
+run's.
 
 Tests must end every process they start, and must not detach their own children (`detached: true`
 or `setsid`). A detached process leaves the tests' process group, so the runner cannot see it: it is

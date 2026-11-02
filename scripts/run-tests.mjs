@@ -540,7 +540,7 @@ const KILL_AFTER_MS = 5000;
 /** v0.7.7 round 8: after the escalation, how long the runner waits for the tree's process group to empty before cleaning up anyway. */
 const GROUP_GONE_GRACE_MS = 2000;
 /** v0.7.7 round 10: after a normal 'close', how long the tests' group may take to empty (its last exits being reaped) before a process left in it counts as leaked. */
-const LEAK_GRACE_MS = 1000;
+const LEAK_GRACE_MS = 3000;
 
 /**
  * v0.7.7 rounds 6-8: the CLI entry point's run. The same prepare/finish as
@@ -621,12 +621,12 @@ export function runTestFilesWithSignals(files, { timeoutMs = testTimeoutMs(), cw
     const hardKill = () => {
       if (groupGone()) { clearTimeout(escalation); return; }
       if (killedAt === null) killedAt = Date.now();
-      killTree(child, { signal: "SIGKILL" });
+      killTree(child, { signal: "SIGKILL", groupChecked: true });
     };
     // The one stop path (a caught signal, or round 10's leftover processes
     // after 'close'): `signal` to the group, SIGKILL KILL_AFTER_MS later.
     const stop = (signal) => {
-      if (!groupGone()) killTree(child, { signal });
+      if (!groupGone()) killTree(child, { signal, groupChecked: true });
       clearTimeout(escalation);
       escalation = setTimeout(hardKill, KILL_AFTER_MS);
     };
@@ -651,7 +651,12 @@ export function runTestFilesWithSignals(files, { timeoutMs = testTimeoutMs(), cw
       if (cleaned) return;
       cleaned = true;
       clearTimeout(escalation);
-      if (!groupGone()) killTree(child, { signal: "SIGKILL" });
+      if (!groupGone()) killTree(child, { signal: "SIGKILL", groupChecked: true });
+      // Synchronous here (this runs from the 'exit' hook): give the killed
+      // group up to GROUP_GONE_GRACE_MS to empty before its folder goes.
+      const until = Date.now() + GROUP_GONE_GRACE_MS;
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while (!groupGone() && Date.now() < until) Atomics.wait(pause, 0, 0, 20);
       restoreWriteAndRemove(run.tmp.dir);
       if (!run.isNested) {
         run.lock.release();

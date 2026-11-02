@@ -15,13 +15,20 @@
 //   child must have been spawned `detached`, which makes it a group leader),
 //   else to the child alone.
 //
+// - Never a pid that may now belong to someone else: a child that has already
+//   exited may have had its pid (and group id) reused, so it is not signalled
+//   unless the caller has just checked its group is still alive
+//   (`groupChecked`). A pid that is not a positive integer is refused — pid 0
+//   would signal the caller's own group.
+//
 // Returns true when a kill was sent, false otherwise; never throws.
 "use strict";
 
 const { execFileSync } = require("node:child_process");
 
-function killTree(child, { platform = process.platform, signal = "SIGTERM", exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
-  if (!child || typeof child.pid !== "number") return false;
+function killTree(child, { platform = process.platform, signal = "SIGTERM", groupChecked = false, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
+  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return false;
+  if (!groupChecked && (child.exitCode != null || child.signalCode != null)) return false;
   try {
     if (platform === "win32") {
       // A non-zero exit (already-gone pid) is a best-effort miss, not a throw.
