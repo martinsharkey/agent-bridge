@@ -1,14 +1,18 @@
-// v0.6.9 Part 4 (brief v069-stage1-gaps): `doctor --fix --hooks` restores
-// EVERY hook the bridge installs for each host — Claude Code's SessionStart,
-// PostToolUse, UserPromptSubmit and Stop, and Bob's equivalents — at
-// workspace scope only. Today the --hooks path restores only SessionStart
-// (cli/agent-bridge.mjs runFix's ensureHooks), while init writes them all.
+// v0.6.9 Part 4 (brief v069-stage1-gaps), extended by #119 (owner ruling,
+// 2026-11-01: "The bridge changes hooks not me. I've never changed a hook
+// ever."): `doctor --fix` restores EVERY hook the bridge installs for each
+// host — Claude Code's SessionStart, PostToolUse, UserPromptSubmit and Stop,
+// and Bob's equivalents — at workspace scope only, with NO --hooks gate (the
+// bridge repairs hooks itself; the flag is no longer part of the contract).
+// Hooks are written only into temp workspaces here.
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 
@@ -25,7 +29,7 @@ const runCli = (ws: string, args: string[]) => {
 
 /** A workspace whose recorded hosts are claude-code and ibm-bob. */
 function ws() {
-  const w = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v069-hk-"));
+  const w = mkdtemp("ab-v069-hk-");
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(w, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "hk", initHosts: ["claude-code", "ibm-bob"] }));
   fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.9", hosts: ["claude-code", "ibm-bob"], at: new Date().toISOString(), via: "init" }));
@@ -35,12 +39,12 @@ function ws() {
 
 const readSettings = (w: string, hooksPath: string) => JSON.parse(fs.readFileSync(path.join(w, ...hooksPath.split("/")), "utf8"));
 
-describe("v0.6.9 Part 4: doctor --fix --hooks restores every hook", () => {
-  it("with a fully deleted hooks file, --hooks restores SessionStart, PostToolUse, UserPromptSubmit and Stop for claude-code AND ibm-bob", () => {
+describe("v0.6.9 Part 4 (as #119 leaves it): doctor --fix restores every hook, no gate", () => {
+  it("with a fully deleted hooks file, doctor --fix restores SessionStart, PostToolUse, UserPromptSubmit and Stop for claude-code AND ibm-bob", () => {
     const w = ws();
-    const r = runCli(w, ["doctor", "--fix", "--hooks"]);
+    const r = runCli(w, ["doctor", "--fix"]);
     assert.match(r.out, /doctor --fix: \d+ repair\(s\)/, `the fix ran:\n${r.out}`);
-    assert.match(r.out, /SessionStart hook restored/, "the repair is reported");
+    assert.match(r.out, /hooks restored/, "the repair is reported");
     for (const hooksPath of [".claude/settings.json", ".bob/settings.json"]) {
       const settings = readSettings(w, hooksPath);
       for (const ev of ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"]) {
@@ -52,9 +56,9 @@ describe("v0.6.9 Part 4: doctor --fix --hooks restores every hook", () => {
     }
   });
 
-  it("with ONE event deleted from an otherwise whole file, --hooks restores exactly that event; the others are not duplicated", () => {
+  it("with ONE event deleted from an otherwise whole file, the repair restores exactly that event; the others are not duplicated", () => {
     const w = ws();
-    runCli(w, ["doctor", "--fix", "--hooks"]); // whole
+    runCli(w, ["doctor", "--fix"]); // whole
     // Delete Bob's UserPromptSubmit and Claude Code's Stop.
     for (const [hooksPath, ev] of [[".bob/settings.json", "UserPromptSubmit"], [".claude/settings.json", "Stop"]] as Array<[string, string]>) {
       const p = path.join(w, ...hooksPath.split("/"));
@@ -62,7 +66,7 @@ describe("v0.6.9 Part 4: doctor --fix --hooks restores every hook", () => {
       delete settings.hooks[ev];
       fs.writeFileSync(p, JSON.stringify(settings, null, 2) + "\n");
     }
-    runCli(w, ["doctor", "--fix", "--hooks"]);
+    runCli(w, ["doctor", "--fix"]);
     for (const [hooksPath, ev] of [[".bob/settings.json", "UserPromptSubmit"], [".claude/settings.json", "Stop"]] as Array<[string, string]>) {
       const settings = readSettings(w, hooksPath);
       assert.ok(Array.isArray(settings.hooks?.[ev]) && settings.hooks[ev].length >= 1, `${hooksPath}: ${ev} restored`);
@@ -77,11 +81,12 @@ describe("v0.6.9 Part 4: doctor --fix --hooks restores every hook", () => {
     }
   });
 
-  it("without --hooks, hooks are still never written; the WARN names the missing events, not only SessionStart", () => {
+  it("the repair is idempotent: a second doctor --fix writes nothing new", () => {
     const w = ws();
+    runCli(w, ["doctor", "--fix"]); // whole
+    const before = readSettings(w, ".claude/settings.json");
     const r = runCli(w, ["doctor", "--fix"]);
-    assert.ok(!fs.existsSync(path.join(w, ".claude", "settings.json")), "no hooks written without --hooks");
-    assert.ok(!fs.existsSync(path.join(w, ".bob", "settings.json")), "no hooks written without --hooks (bob)");
-    assert.match(r.out, /SessionStart\b[^\n]*hook\(s\) missing.*doctor --fix --hooks yourself/);
+    assert.deepStrictEqual(readSettings(w, ".claude/settings.json"), before, "a whole hooks file is left unchanged");
+    assert.doesNotMatch(r.out, /hooks restored/, "no hook repair reported when nothing was stale");
   });
 });

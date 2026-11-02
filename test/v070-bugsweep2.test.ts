@@ -18,6 +18,8 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 
@@ -59,7 +61,7 @@ class FakeZoo extends EventEmitter {
 }
 
 function setup() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v070b-"));
+  const ws = mkdtemp("ab-v070b-");
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
@@ -90,7 +92,7 @@ describe("v0.7.0 bug sweep 2: #48 fallback text, #45 held notice + wake report, 
   const savedGrace = process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS;
   const savedHeld = process.env.AGENT_BRIDGE_HELD_NOTICE_MS;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = "400";
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
     origLoad = Module._load;
@@ -188,7 +190,7 @@ describe("v0.7.0 bug sweep 2: #48 fallback text, #45 held notice + wake report, 
 
 describe("#45: wake <seat> reports the seat's inbox state and exits non-zero with no waker", () => {
   const tmpWs = () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v070w-"));
+    const ws = mkdtemp("ab-v070w-");
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
     fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
     return ws;

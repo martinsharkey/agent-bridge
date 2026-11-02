@@ -13,6 +13,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,7 +29,7 @@ function git(cwd: string, ...args: string[]) {
  * #102: the workspace runtime installs from a release tag, never a home copy.
  */
 function releaseOrigin(version: string): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-vend-origin-"));
+  const base = mkdtemp("ab-vend-origin-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -47,7 +49,7 @@ function releaseOrigin(version: string): string {
 
 /** A workspace with a vendored bridge copy and configs pointing at it. */
 function vendoredWorkspace(): { ws: string; vendored: string } {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-vend-"));
+  const ws = mkdtemp("ab-vend-");
   const vendored = path.join(ws, "agent-bridge");
   fs.mkdirSync(path.join(vendored, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(vendored, "cli"), { recursive: true });
@@ -74,7 +76,7 @@ const runCli = (ws: string, args: string[], env: Record<string, string> = {}) =>
 
 /** A temp HOME whose extension dirs hold this tree's version as the VSIX. */
 const ownHome = () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-vend-home-"));
+  const home = mkdtemp("ab-vend-home-");
   const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
   for (const dir of ["~/.vscode/extensions", "~/.vscode-insiders/extensions"]) {
     const ext = dir.replace(/^~/, home);

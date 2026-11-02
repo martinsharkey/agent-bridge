@@ -1026,6 +1026,46 @@ export function gitLayout(ws: string): GitLayout | null {
   }
 }
 
+/** The absolute paths a text names, as written (trailing punctuation dropped). */
+function rawPaths(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:[A-Za-z]:[\\/]|\/)[^\s"'`]+/g)) out.push(m[0].replace(/[.,;:)\]]+$/, ""));
+  return out;
+}
+
+/**
+ * #135: the first worktree a text names that is not a main checkout, with its
+ * own repo's main checkout. A named path (a folder or a file in it) resolves
+ * to its own repo through git, so a worktree of a NESTED clone inside the
+ * workspace (dev/agent-bridge-116, a worktree of dev/agent-bridge) is found
+ * too — `gitLayout(ws)` only lists the workspace repo's worktrees. A main
+ * checkout, the workspace's or a nested clone's, is never returned.
+ */
+export function namedWorktree(text: string): { worktree: string; main: string } | null {
+  const seen = new Set<string>();
+  for (const p of rawPaths(text)) {
+    // The longest existing folder of the path: git -C needs a directory.
+    let dir = p;
+    for (;;) {
+      try { if (fs.statSync(dir).isDirectory()) break; } catch { /* not there */ }
+      const parent = path.dirname(dir);
+      if (parent === dir) { dir = ""; break; }
+      dir = parent;
+    }
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    let top: string;
+    try {
+      top = path.normalize(execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim());
+    } catch { continue; } // not in a repo
+    const layout = gitLayout(top);
+    if (!layout || samePath(top, layout.main)) continue;
+    if (layout.worktrees.some((w) => samePath(w, top))) return { worktree: top, main: layout.main };
+  }
+  return null;
+}
+
 /** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
 export function isMainCheckout(ws: string, folder: string): boolean {
   const layout = gitLayout(ws);
@@ -1060,15 +1100,21 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   if (!containsPath(pendingText, layout.main)) return false;
   // ...and hold a git write sub-command after ANY occurrence of the word
   // "git" (the prompt may read "Run git command in <dir>: git add -A", where
-  // the first "git" is prose and the command follows).
-  const lowered = pendingText.toLowerCase();
-  let at = lowered.indexOf("git");
-  while (at !== -1) {
-    const m = /([a-z-]+)/.exec(lowered.slice(at + 3));
-    if (m && GIT_WRITE_SUBCOMMANDS.has(m[1])) return true;
-    at = lowered.indexOf("git", at + 1);
+  // the first "git" is prose and the command follows). `git -C <dir>` is read
+  // past, so -C cannot hide the sub-command (#135).
+  let writes = 0;
+  let scoped = 0;
+  for (const m of pendingText.matchAll(/\bgit(?:\s+-C\s+("[^"]+"|'[^']+'|\S+))?\s+([A-Za-z-]+)/g)) {
+    if (!GIT_WRITE_SUBCOMMANDS.has(m[2].toLowerCase())) continue;
+    writes++;
+    // #135: Zoo's ask text does not show the command's cwd, so a worktree path
+    // that is merely mentioned proves nothing. Only a write explicitly scoped
+    // with `git -C <worktree>` (the workspace's own or a nested clone's) is
+    // known to run outside the main checkout.
+    const dir = m[1]?.replace(/^["']|["']$/g, "");
+    if (dir && path.isAbsolute(dir) && namedWorktree(dir)) scoped++;
   }
-  return false;
+  return writes > 0 && scoped < writes;
 }
 
 /**

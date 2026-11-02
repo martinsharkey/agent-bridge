@@ -12,6 +12,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,7 +26,7 @@ function git(cwd: string, ...args: string[]) {
 
 /** A workspace with a seeded runtime, so init is not fresh-install. */
 function seededWorkspace(): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-89-ws-"));
+  const ws = mkdtemp("ab-89-ws-");
   const runtime = path.join(ws, ".agent-bridge", "runtime", version);
   fs.mkdirSync(path.join(runtime, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(runtime, "cli"), { recursive: true });
@@ -42,7 +44,7 @@ const runCli = (args: string[], env: Record<string, string>) => {
 
 describe("#89: init sets the policy lead and worker modes; tracked shared configs are not git-ignored", () => {
   it("init --lead writes it into policy.json; a bad value is refused", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-89-home-"));
+    const home = mkdtemp("ab-89-home-");
     const ws = seededWorkspace();
     const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
@@ -63,7 +65,7 @@ describe("#89: init sets the policy lead and worker modes; tracked shared config
   }, 60000);
 
   it("init warns when no lead is set; --lead silences the warning", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-89-home2-"));
+    const home = mkdtemp("ab-89-home2-");
     const ws = seededWorkspace();
     const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
@@ -78,7 +80,7 @@ describe("#89: init sets the policy lead and worker modes; tracked shared config
   }, 60000);
 
   it("a tracked .mcp.json with another server is not git-ignored, and the WARN names it", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-89-home3-"));
+    const home = mkdtemp("ab-89-home3-");
     const ws = seededWorkspace();
     // A git repo tracking a .mcp.json that holds another server.
     git(ws, "init", "-q");

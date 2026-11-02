@@ -1,8 +1,8 @@
 // Agent Bridge: the generated workspace guide (#95).
 //
 // Owner, 2026-10-31: "The bridge is not enabling the environment tools on
-// first deployment and agents don't know what they are supposed to do. Alaya
-// had no [idea] about backlog md."
+// first deployment and agents don't know what they are supposed to do.
+// [one workspace's lead] had no [idea] about backlog md."
 //
 // .agent-bridge/GUIDE.md is BRIDGE-OWNED AND GENERATED: written by init and
 // doctor --fix from the installed toolset, so it is always current; a hand
@@ -145,7 +145,25 @@ function ensureLibrary(ws, { version, home } = {}) {
   if (!fs.existsSync(path.join(src, "CATALOG.json"))) return false;
   let dirs = [];
   try { dirs = fs.readdirSync(path.join(ws, ".agent-bridge", "runtime")); } catch { return false; }
-  const v = version ?? dirs.sort().at(-1);
+  // #128: pick the newest runtime by VERSION, not by lexical sort. The updater
+  // writes update-state.json and update-state-archive.log into runtime/, so
+  // `dirs.sort().at(-1)` picked "update-state.json" and mkdir failed with
+  // ENOTDIR; it also ranked 0.7.9 over 0.7.10, and would pick previous-*
+  // folders. The same rule the shim uses in extension.js to find runtimes:
+  // only directories named x.y.z, compared numerically.
+  let v = version;
+  if (!v) {
+    const runtime = path.join(ws, ".agent-bridge", "runtime");
+    const versions = dirs
+      .filter((d) => /^\d+\.\d+\.\d+$/.test(d) && fs.statSync(path.join(runtime, d)).isDirectory())
+      .sort((a, b) => {
+        const pa = a.split(".").map(Number);
+        const pb = b.split(".").map(Number);
+        for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+        return 0;
+      });
+    v = versions[versions.length - 1];
+  }
   if (!v) return false;
   const dest = path.join(ws, ".agent-bridge", "runtime", v, "library");
   let changed = false;

@@ -8,6 +8,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 import {
@@ -23,7 +25,7 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 
 describe("host registry (part R)", () => {
   it("ships a registry with evidence-backed entries for Claude Code, Zoo, Roo, IBM Bob and VS Code", () => {
@@ -136,8 +138,8 @@ describe("init --hosts (part R)", () => {
     const out = execFileSync(process.execPath, [cli, "init", ws, "--hosts", "claude-code,zoo"], { encoding: "utf8" });
     assert.match(out, /Claude Code -> agent-bridge \(agent "claude"\)/);
     assert.match(out, /Zoo Code -> agent-bridge \(agent "zoo"\)/);
-    // #111: without --hooks the summary names the owner's action instead.
-    assert.match(out, /\.claude\/settings\.json\s+hooks UNCHANGED — owner runs agent-bridge doctor --fix --hooks \(Claude Code\)/);
+    // #119: hooks are armed by default now (the bridge is the actor).
+    assert.match(out, /\.claude\/settings\.json\s+hooks armed \(Claude Code\)/);
     const wsBob = tmp("ab-init-out2-");
     seedRuntime(wsBob);
     const outBob = execFileSync(process.execPath, [cli, "init", wsBob, "--hosts", "ibm-bob"], { encoding: "utf8" });
@@ -145,7 +147,7 @@ describe("init --hosts (part R)", () => {
     // v0.7.0 Task 3 (#31): Bob gained a hooksPath (.bob/settings.json), so
     // init arms its hooks too. A host genuinely without a hooksPath still
     // gets none (the CLI filters on hooksPath, not on the host id).
-    assert.match(outBob, /hooks UNCHANGED — owner runs agent-bridge doctor --fix --hooks \(IBM Bob\)/, "Bob's hooks are named in the owner line (v0.7.0 registry hooksPath)");
+    assert.match(outBob, /hooks armed \(IBM Bob\)/, "Bob's hooks are armed too (v0.7.0 registry hooksPath)");
   });
 
   it("init picks up a policy-only host (testfork) with --hosts testfork", () => {

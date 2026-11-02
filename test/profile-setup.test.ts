@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { seedRuntime } from "./helpers/seed-runtime.js";
@@ -29,7 +31,7 @@ const runCli = (ws: string, args: string[], env: Record<string, string> = {}) =>
 
 describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
   it("installWorkspaceTools installs the pinned backlog.md 1.55.3 and its bundle", async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-"));
+    const ws = mkdtemp("ab-prof-");
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: [{ id: "backlog.md" }] }));
     // The npm install is injectable: a fake that records the pin and lays out
     // the CLI where a real npm install puts it.
@@ -55,7 +57,7 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
   });
 
   it("init with a profile listing backlog writes host configs with host variables only, git-ignores them, and keeps the profile tracked", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-init-"));
+    const ws = mkdtemp("ab-prof-init-");
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: [{ id: "backlog.md" }] }));
     const r = runCli(ws, ["--hosts", "claude-code,zoo,ibm-bob"]);
@@ -78,7 +80,7 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
   });
 
   it("init's closing Next hint points at the workspace runtime's VSIX, not the home install", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-hint-"));
+    const ws = mkdtemp("ab-prof-hint-");
     const version = seedRuntime(ws);
     const r = runCli(ws, ["--hosts", "zoo"]);
     assert.strictEqual(r.code, 0, r.out);
@@ -89,7 +91,7 @@ describe("v0.6.8 Part 4: setup from .workspace-profile.json", () => {
   });
 
   it("init skips a profile registry id that is not shipped (session-memory withdrawn until v0.8.0), without failing", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-prof-reg-"));
+    const ws = mkdtemp("ab-prof-reg-");
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ registry: [{ id: "session-memory" }] }));
     const r = runCli(ws, ["--hosts", "zoo"]);

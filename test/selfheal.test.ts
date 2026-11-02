@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -22,7 +24,7 @@ const extPath = path.join(root, "extension", "extension.js");
 const mailboxPath = path.join(root, "extension", "mailbox.mjs");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
 
-const tmpWs = () => fs.mkdtempSync(path.join(os.tmpdir(), "ab-heal-"));
+const tmpWs = () => mkdtemp("ab-heal-");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 8000) {
   const t0 = Date.now();
@@ -162,22 +164,19 @@ describe("B: doctor --fix repairs bridge-owned files (#32)", () => {
     assert.ok(!fs.existsSync(path.join(ws, ".mcp.json")), "nothing was written");
   });
 
-  it("hooks are never written without --hooks; --hooks (owner) restores them", () => {
-    const ws = makeWs(); // recorded: testfork; the test adds claude-code below
+  it("#119: the fix repairs hooks itself, no --hooks gate (the bridge is the actor)", () => {
+    const ws = makeWs(); // recorded: testfork only
     fs.writeFileSync(path.join(ws, ".testfork", "mcp.json"), JSON.stringify({ mcpServers: {} }));
-    runCli(ws, ["doctor", "--fix"]);
-    assert.ok(!fs.existsSync(path.join(ws, ".claude", "settings.json")), "no hooks written without --hooks");
-    // The claude-code host's hooksPath is the one with hooks; record it too.
-    const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8"));
-    pol.initHosts = ["testfork", "claude-code"];
-    fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify(pol));
-    fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
-    const warn = runCli(ws, ["doctor", "--fix"]);
-    assert.match(warn.out, /SessionStart\b[^\n]*hook\(s\) missing.*doctor --fix --hooks yourself/);
-    assert.ok(!fs.existsSync(path.join(ws, ".claude", "settings.json")), "still not written without --hooks");
-    runCli(ws, ["doctor", "--fix", "--hooks"]);
+    // The FIRST fix writes the hooks for every registry host with a hooksPath
+    // (claude-code's .claude/settings.json), recorded or not: a stale or
+    // missing hook is repaired, not only reported.
+    const heal = runCli(ws, ["doctor", "--fix"]);
+    assert.match(heal.out, /hooks restored/, "the hook repair is reported");
     const hooks = JSON.parse(fs.readFileSync(path.join(ws, ".claude", "settings.json"), "utf8")).hooks.SessionStart;
-    assert.ok(hooks.length >= 1, "owner's --hooks restores the SessionStart hook");
+    assert.ok(hooks.length >= 1, "doctor --fix (no gate) restores the SessionStart hook");
+    // A second fix is idempotent: no further hook repair is reported.
+    const again = runCli(ws, ["doctor", "--fix"]);
+    assert.doesNotMatch(again.out, /hooks restored/, "a whole hooks file is not rewritten");
   });
 
   it("run twice: .gitignore and every config byte-identical after the second run", () => {

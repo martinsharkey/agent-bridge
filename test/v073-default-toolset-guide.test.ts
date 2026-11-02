@@ -1,6 +1,6 @@
 // #95 (owner, 2026-10-31: "The bridge is not enabling the environment tools on
-// first deployment and agents don't know what they are supposed to do. Alaya
-// had no [idea] about backlog md").
+// first deployment and agents don't know what they are supposed to do.
+// [one workspace's lead] had no [idea] about backlog md").
 //
 // Three requirements, P0 for the next minor release:
 // 1. A DEFAULT TOOLSET on first deployment, not opt-in: init and doctor --fix
@@ -25,6 +25,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { seedRuntime } from "./helpers/seed-runtime.js";
@@ -76,7 +78,7 @@ const fakeNpmEnv = (installs: string[]) => ({
 let hermeticRepoCache: string | undefined;
 const hermeticRepo = (): string => {
   if (hermeticRepoCache) return hermeticRepoCache;
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ab-95-repo-"));
+  const repo = mkdtemp("ab-95-repo-");
   const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
   fs.cpSync(path.join(root, "server", "build"), path.join(repo, "server", "build"), { recursive: true });
   // server/package.json declares "type": "module"; without it Node loads the
@@ -84,6 +86,8 @@ const hermeticRepo = (): string => {
   fs.cpSync(path.join(root, "server", "package.json"), path.join(repo, "server", "package.json"));
   fs.mkdirSync(path.join(repo, "extension"), { recursive: true });
   fs.cpSync(path.join(root, "extension", "updater.js"), path.join(repo, "extension", "updater.js"));
+  // v0.7.7 round 8: updater.js requires its shared tree kill.
+  fs.cpSync(path.join(root, "extension", "kill-tree.js"), path.join(repo, "extension", "kill-tree.js"));
   fs.cpSync(path.join(root, "extension", "integrations.js"), path.join(repo, "extension", "integrations.js"));
   fs.cpSync(path.join(root, "registry"), path.join(repo, "registry"), { recursive: true });
   fs.cpSync(path.join(root, "node_modules", "yaml"), path.join(repo, "node_modules", "yaml"), { recursive: true });
@@ -110,7 +114,7 @@ describe("#95: the default toolset installs without the profile naming it", () =
   });
 
   it("installWorkspaceTools installs the default toolset with NO profile at all", async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-def-"));
+    const ws = mkdtemp("ab-def-");
     // NO .workspace-profile.json: the toolset is default, not opt-in.
     const installs: string[] = [];
     const r = await integ.installWorkspaceTools(ws, {
@@ -131,7 +135,7 @@ describe("#95: the default toolset installs without the profile naming it", () =
   });
 
   it("an explicit profile opt-out skips the default tool", async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-def-out-"));
+    const ws = mkdtemp("ab-def-out-");
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: [{ id: "backlog.md", optOut: true }] }));
     const r = await integ.installWorkspaceTools(ws, {
       bundlesRoot: path.join(root, "integrations"),
@@ -145,7 +149,7 @@ describe("#95: the default toolset installs without the profile naming it", () =
   });
 
   it("init with no profile installs the board and writes its MCP entry with host variables only", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-def-init-"));
+    const ws = mkdtemp("ab-def-init-");
     seedRuntime(ws);
     // No .workspace-profile.json: defaults alone must do it.
     const r = runCli(ws, ["init", "--hosts", "claude-code,zoo"], fakeNpmEnv([]));
@@ -163,7 +167,7 @@ describe("#95: the default toolset installs without the profile naming it", () =
   });
 
   it("doctor --fix installs the missing default toolset (self-heal path)", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-def-fix-"));
+    const ws = mkdtemp("ab-def-fix-");
     seedRuntime(ws);
     // A workspace that was initialised BEFORE the default toolset: recorded
     // hosts exist, but no board. doctor --fix must bring it in.
@@ -220,7 +224,7 @@ describe("#95: the shared library ships with the bridge and lands in the runtime
 
 describe("#95: the generated .agent-bridge/GUIDE.md", () => {
   it("init generates GUIDE.md naming the tools, the rules, the ADLC and where the plan and backlog live", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-guide-"));
+    const ws = mkdtemp("ab-guide-");
     seedRuntime(ws);
     const r = runCli(ws, ["init", "--hosts", "claude-code,zoo"], fakeNpmEnv([]));
     assert.strictEqual(r.code, 0, r.out);
@@ -244,7 +248,7 @@ describe("#95: the generated .agent-bridge/GUIDE.md", () => {
   });
 
   it("the GUIDE is generated from the installed toolset: an opted-out board is not named as a tool", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-guide-out-"));
+    const ws = mkdtemp("ab-guide-out-");
     seedRuntime(ws);
     fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ workspace_tools: [{ id: "backlog.md", optOut: true }] }));
     const r = runCli(ws, ["init", "--hosts", "zoo"], fakeNpmEnv([]));
@@ -254,7 +258,7 @@ describe("#95: the generated .agent-bridge/GUIDE.md", () => {
   });
 
   it("regenerating keeps GUIDE.md current (doctor --fix rewrites it)", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-guide-fix-"));
+    const ws = mkdtemp("ab-guide-fix-");
     seedRuntime(ws);
     runCli(ws, ["init", "--hosts", "zoo"], fakeNpmEnv([]));
     // An owner edit is overwritten: the file is bridge-owned and generated.
@@ -270,7 +274,7 @@ describe("#95: the generated .agent-bridge/GUIDE.md", () => {
 
 describe("#95: preamble and session-start point at the GUIDE", () => {
   it("the doorbell preamble names the GUIDE path", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-pream-"));
+    const ws = mkdtemp("ab-pream-");
     seedRuntime(ws);
     runCli(ws, ["init", "--hosts", "claude-code,zoo"], fakeNpmEnv([]));
     // The preamble is built by workerInstructions; with no policy it is the
@@ -284,7 +288,7 @@ describe("#95: preamble and session-start point at the GUIDE", () => {
   });
 
   it("the lead's session-start output names the board and the rules", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-sess-"));
+    const ws = mkdtemp("ab-sess-");
     seedRuntime(ws);
     runCli(ws, ["init", "--hosts", "claude-code,zoo"], fakeNpmEnv([]));
     const out = runCli(ws, ["session-start"], {}).out;
@@ -294,7 +298,7 @@ describe("#95: preamble and session-start point at the GUIDE", () => {
 
 describe("#95 acceptance: a fresh workspace with only a lead, after one init", () => {
   it("the board exists and opens; doctor shows the tools; the worker preamble and session-start name them", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-accept-"));
+    const ws = mkdtemp("ab-accept-");
     const version = seedRuntime(ws);
     // A lead-only workspace: no workers registered, a policy naming the lead.
     fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });

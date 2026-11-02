@@ -93,6 +93,17 @@ export interface Policy {
    * release — never a copy of the retired shared home install.
    */
   runtime?: { pin?: string };
+  /**
+   * #142 (owner rulings, 2026-11-01: "Your release process is killing my
+   * machines" / "You shouldn't be running tests on other machines. These are
+   * live machines writing code and being used for business."): the update
+   * controls. `paused` stops the updater BEFORE any fetch (the documented
+   * pause switch — set it, and no staging, no fetch, no test runs until it is
+   * cleared). `maxStagingAttempts` caps failed stagings of one version
+   * (default 3) until a newer tag appears or the owner asks. `diskFloorGB`
+   * refuses to stage when free disk is below it (default 10 GB).
+   */
+  updates?: { paused?: boolean; maxStagingAttempts?: number; diskFloorGB?: number };
   /** Host-adapter entries merged over hosts/registry.json (part R). Validated loosely here; hosts.ts consumes them. */
   hosts?: unknown[];
   /**
@@ -119,7 +130,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -271,6 +282,25 @@ export function validatePolicy(raw: unknown): Policy {
       out2.pin = r.pin;
     }
     out.runtime = out2;
+  }
+  if (p.updates !== undefined) {
+    if (typeof p.updates !== "object" || p.updates === null || Array.isArray(p.updates)) throw new Error("updates must be an object with paused and/or maxStagingAttempts and/or diskFloorGB (#142)");
+    const u = p.updates as Record<string, unknown>;
+    for (const key of Object.keys(u)) if (key !== "paused" && key !== "maxStagingAttempts" && key !== "diskFloorGB") throw new Error(`updates.${key} is not a known policy key (expected paused, maxStagingAttempts or diskFloorGB)`);
+    const outU: NonNullable<Policy["updates"]> = {};
+    if (u.paused !== undefined) {
+      if (typeof u.paused !== "boolean") throw new Error("updates.paused must be true or false (#142: the documented pause switch, checked before any fetch)");
+      outU.paused = u.paused;
+    }
+    if (u.maxStagingAttempts !== undefined) {
+      if (typeof u.maxStagingAttempts !== "number" || !Number.isFinite(u.maxStagingAttempts) || u.maxStagingAttempts < 1) throw new Error("updates.maxStagingAttempts must be a positive whole number of stagings (#142: stop retrying a version after N failed stagings)");
+      outU.maxStagingAttempts = Math.floor(u.maxStagingAttempts);
+    }
+    if (u.diskFloorGB !== undefined) {
+      if (typeof u.diskFloorGB !== "number" || !Number.isFinite(u.diskFloorGB) || u.diskFloorGB < 0) throw new Error("updates.diskFloorGB must be a non-negative number of gigabytes (#142: refuse to stage below the free-disk floor)");
+      outU.diskFloorGB = u.diskFloorGB;
+    }
+    out.updates = outU;
   }
   return out;
 }

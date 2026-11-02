@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -56,7 +58,7 @@ class FakeZoo extends EventEmitter {
 // The owner notifications shown by the fake editor (#55).
 let shown: Array<{ kind: string; text: string }> = [];
 function setup() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v108-"));
+  const ws = mkdtemp("ab-v108-");
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
@@ -87,7 +89,7 @@ describe("#108: the watchdog — no progress alerts the lead and the issuer", ()
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = "500";
     assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
     origLoad = Module._load;

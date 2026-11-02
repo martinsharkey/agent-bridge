@@ -108,9 +108,44 @@ const FRONT_WS_FLAG = "--front-workspace";
 // The CLI path written into hooks, workspace-relative.
 const cliFor = (wsVar) => `${wsVar ?? "${CLAUDE_PROJECT_DIR:-.}"}/.agent-bridge/runtime/${activeRuntimeVersion}/cli/agent-bridge.mjs`;
 
+// #119: the runtimes installed in a workspace, NEWEST-first (the updater's
+// own comparator, never a second one), plus the policy `runtime.pin` when it
+// names one of them. One helper for init, the self-heal and the hook writer:
+// every config or hook the bridge writes points at the newest installed
+// runtime, and only a pin holds an older one.
+const installedRuntimes = (wsDir) => {
+  try {
+    const cmp = requireCjs(path.join(HOME_DIR, "extension", "updater.js")).compareVersions;
+    const pin = (() => {
+      try {
+        const p = JSON.parse(fs.readFileSync(path.join(wsDir, ".agent-bridge", "policy.json"), "utf8"));
+        return typeof p?.runtime?.pin === "string" ? p.runtime.pin : null;
+      } catch { return null; }
+    })();
+    const root = path.join(wsDir, ".agent-bridge", "runtime");
+    const list = fs.readdirSync(root)
+      .map((d) => ({ d, pkg: (() => { try { return JSON.parse(fs.readFileSync(path.join(root, d, "package.json"), "utf8")); } catch { return null; } })() }))
+      .filter((x) => x.pkg && x.pkg.name === "agent-bridge" && typeof x.pkg.version === "string" && x.d !== "staging" && x.d !== "previous")
+      .sort((a, b) => cmp(b.pkg.version, a.pkg.version));
+    return { versions: list.map((x) => x.pkg.version), pin: pin && list.some((x) => x.pkg.version === pin) ? pin : null };
+  } catch {
+    return { versions: [], pin: null };
+  }
+};
+
+// #119: the runtime version a config entry names through a
+// /runtime/<version>/ segment, when it names one.
+const entryRuntimeVersion = (entry) => {
+  for (const a of entry?.args ?? []) {
+    const m = /\/runtime\/(\d+\.\d+\.\d+)\//.exec(String(a));
+    if (m) return m[1];
+  }
+  return null;
+};
+
 // v0.6.9 Part 4 (brief v069-stage1-gaps): every hook event the bridge
 // installs for a host with a hooksPath, and the one writer that installs
-// them — used by BOTH init --hooks (owner-run) and doctor --fix --hooks, so the two
+// them — used by BOTH init (by default) and doctor --fix, so the two
 // can never drift again (the Part-4 review found --hooks restoring only
 // SessionStart while init wrote all four). Claude Code's hooks substitute
 // ${CLAUDE_PROJECT_DIR} (corpora/vendor/claude-code/hooks.md:593); bob hooks
@@ -121,8 +156,42 @@ const HOOK_EVENTS = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"];
 
 function writeHostHooks(wsDir, host) {
   const hookCliFor = (h) => (h.api === "claude-code-hooks" ? cliFor("${CLAUDE_PROJECT_DIR}") : cliFor("."));
+  // #119: the hook command must be the WORKSPACE RUNTIME CLI. A hook file can
+  // already hold an agent-bridge command from an older write — a stale home
+  // copy (0.6.1), an older runtime — and the host runs EVERY command in the
+  // file, so appending a correct one leaves the stale CLI healing the
+  // workspace with old code (the #119 downgrade). The writer therefore
+  // replaces every agent-bridge hook command, keeping the host's own hooks
+  // (any command that is not ours) byte-for-byte.
+  // #119 follow-up (2026-11-01): the predicate is the SAME ONE doctor's
+  // hooks-runtime checker uses (server/src/hook-command.ts, loaded from the
+  // built server like every other server module): a quoted stale path
+  // (node "$HOME/.agent-bridge/cli/agent-bridge.mjs" session-start) had the
+  // checker FAIL it while this writer left it in place next to the new
+  // runtime hook — the checker and the writer can never drift again.
+  const isBridgeHook = (() => {
+    let cached = null;
+    return (command) => {
+      if (!cached) {
+        try {
+          cached = requireCjs(path.join(HOME_DIR, "server", "build", "hook-command.js")).isAgentBridgeHookCommand;
+        } catch {
+          // No built server in this install: the same predicate, inline, so
+          // the writer never loses its guard (the checker owns the shared
+          // module; this fallback is the identical expression).
+          cached = (c) => typeof c === "string" && /node\s+(?:"[^"]*agent-bridge(?:\.mjs)?"|\S*agent-bridge(?:\.mjs)?)\s+(?:session-start|journal-hook)\b/.test(c);
+        }
+      }
+      return cached(command);
+    };
+  })();
   mergeJson(path.join(wsDir, ...host.hooksPath.split("/")), (d) => {
     d.hooks ??= {};
+    for (const ev of Object.keys(d.hooks)) {
+      d.hooks[ev] = d.hooks[ev]
+        .map((g) => (g && Array.isArray(g.hooks) ? { ...g, hooks: g.hooks.filter((h) => !isBridgeHook(h?.command)) } : g))
+        .filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
+    }
     // SessionStart reports bridge state and re-arms the watcher.
     const command = `node ${hookCliFor(host)} session-start`;
     d.hooks.SessionStart ??= [];
@@ -224,6 +293,17 @@ async function init(ws, opts = {}) {
     }
   }
   configTargetWs = ws; // the runtime the entry targets is this workspace's
+  // #119: an existing workspace that already has runtimes installs nothing and
+  // must not have its configs pointed at anything older than it already has:
+  // init targets the newest installed (a `runtime.pin` that names one of them
+  // is the only hold). Without this, a CLI older than the workspace's runtime
+  // rewrote the configs down to its own version — the #119 downgrade through
+  // init. A fresh workspace installs from a release below and sets its own
+  // activeRuntimeVersion.
+  {
+    const { versions, pin } = installedRuntimes(ws);
+    if (versions.length > 0) activeRuntimeVersion = pin ?? versions[0];
+  }
   // v0.7.0 (brief v070-runtime-from-release, Part 1): a FRESH workspace — no
   // .agent-bridge/ at all — installs its runtime from the newest release tag
   // on the origin BEFORE any config is written (the configs name the runtime
@@ -350,15 +430,14 @@ async function init(ws, opts = {}) {
   }
   // Hooks (claude-code-hooks api): SessionStart reports bridge state and re-arms
   // the watcher after any restart, for each selected host that has a hooksPath.
-  // #111 (owner ruling, 2026-10-31): init NEVER writes hooks by default — the
-  // host (Claude Code's auto mode) refuses a lead's own session rewriting its
-  // hook file as self-modification, so an init that wrote hooks always ended
-  // with an owner step. Hooks are the owner's action: `--hooks` here, the same
-  // as doctor's "only the owner restores hooks" (rules §9). Without it, init
-  // writes the MCP configs and policy only, and prints one owner line per
-  // hooks host naming what to run.
+  // #119 (owner ruling, 2026-11-01: "The bridge changes hooks not me. I've
+  // never changed a hook ever."): init writes the hooks for a new workspace BY
+  // DEFAULT (reversing #111's --hooks default). `--no-hooks` is the opt-out.
+  // The writer replaces stale agent-bridge commands and keeps the host's own
+  // hooks byte-for-byte, so a fresh workspace is armed with the workspace
+  // runtime CLI from the first init.
   const hookHosts = hosts.filter((h) => h.hooksPath);
-  if (opts.hooks) {
+  if (!opts.noHooks) {
     for (const host of hookHosts) writeHostHooks(ws, host);
   } else {
     // The mailbox module is imported here (not at the top): the `mb` import
@@ -369,10 +448,8 @@ async function init(ws, opts = {}) {
       mbMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mailbox.js")).href);
     } catch { /* mailbox unreadable: the console line above still names it */ }
     for (const host of hookHosts) {
-      const line = `hooks: unchanged (owner runs agent-bridge doctor --fix --hooks to arm ${HOOK_EVENTS.length} hooks)`;
+      const line = `hooks: unchanged (--no-hooks given; the bridge arms ${HOOK_EVENTS.length} hooks on init by default, and repairs them itself with doctor --fix)`;
       console.log(`agent-bridge: ${host.displayName}: ${line}`);
-      // #111: the same line goes to the owner channel (#55): a broadcast the
-      // doorbell raises as an owner-level editor notification, once.
       try {
         mbMod?.sendMessage(ws, "agent-bridge", "*", `BRIDGE INIT ${line} for ${host.displayName} (${host.hooksPath})`, { subject: "bridge-init" });
       } catch { /* mailbox may not exist yet — the console line above still names it */ }
@@ -464,7 +541,7 @@ async function init(ws, opts = {}) {
   });
   console.log(`agent-bridge initialised in ${ws}
  ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
- ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.hooks ? "armed" : "UNCHANGED — owner runs agent-bridge doctor --fix --hooks"} (${h.displayName})`).join("\n")}
+ ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.noHooks ? "UNCHANGED (--no-hooks; the bridge arms them with init or doctor --fix)" : "armed"} (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 #84: editor windows already open in this folder attach automatically (no window reload needed).
 Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
@@ -531,7 +608,8 @@ if (cmd === "init") {
         process.exit(64);
       }
       opts.handles.push({ seat: pair.slice(0, eq), handle: pair.slice(eq + 1) });
-    } else if (a === "--hooks") opts.hooks = true; // #111: owner-only; arms SessionStart + journal hooks (init never writes hooks without it)
+    } else if (a === "--hooks") { /* #119: hooks are on by default now; kept as a no-op for #111-era commands */ }
+    else if (a === "--no-hooks") opts.noHooks = true; // #119: the opt-out from the default hooks write
     // #89: set the policy lead and the worker modes, validated by validatePolicy.
     else if (a === "--lead") opts.lead = argv[++i];
     else if (a === "--workers-git") opts.workersGit = argv[++i];
@@ -599,17 +677,15 @@ const line = (seat, m) => {
 const ensureRuntime = async (wsDir) => {
   // A workspace that already has any runtime keeps it: the running release is
   // its own, and the updater (not the repair) moves it forward.
+  // #119: a `runtime.pin` in policy that names one of the installed runtimes
+  // is the only way an older version is held — otherwise the newest installed
+  // wins, so the repair never writes a config pointing at an older runtime.
   const runtimeRoot = path.join(wsDir, ".agent-bridge", "runtime");
-  try {
-    const installed = fs.readdirSync(runtimeRoot)
-      .map((d) => ({ d, pkg: (() => { try { return JSON.parse(fs.readFileSync(path.join(runtimeRoot, d, "package.json"), "utf8")); } catch { return null; } })() }))
-      .filter((x) => x.pkg && x.pkg.name === "agent-bridge" && typeof x.pkg.version === "string" && x.d !== "staging" && x.d !== "previous")
-      .sort((a, b) => requireCjs(path.join(HOME_DIR, "extension", "updater.js")).compareVersions(b.pkg.version, a.pkg.version));
-    if (installed.length > 0) {
-      activeRuntimeVersion = installed[0].pkg.version;
-      return path.join(runtimeRoot, installed[0].d);
-    }
-  } catch { /* no runtime root yet */ }
+  const { versions, pin } = installedRuntimes(wsDir);
+  if (versions.length > 0) {
+    activeRuntimeVersion = pin ?? versions[0];
+    return path.join(runtimeRoot, activeRuntimeVersion);
+  }
   // No runtime: install from a release tag (never a home copy). A pin holds
   // the workspace at the pinned version (#102).
   let tag = null;
@@ -649,14 +725,15 @@ const ensureRuntime = async (wsDir) => {
 };
 
 // The repair `doctor --fix` applies, through init's own functions. Shared by
-// the doctor command and session-start (C, #32). Never writes hooks unless
-// the owner passes --hooks (rules §9).
+// the doctor command and session-start (C, #32). Repairs hooks too: a stale
+// or missing hook is repaired by the bridge, not only reported (#119, the
+// owner ruling of 2026-11-01).
 // #95: the fix also installs the DEFAULT TOOLSET (the registry's default
 // tools plus the profile's additions — the board and the shared library),
 // because doctor --fix is how an existing workspace is brought up to the
 // first-deployment standard, and regenerates .agent-bridge/GUIDE.md so it is
 // always current.
-const runFix = async (wsDir, { withHooks = false } = {}) => {
+const runFix = async (wsDir, _opts = {}) => {
   const guide = requireCjs(path.join(HOME_DIR, "extension", "guide.js"));
   const integ = requireCjs(path.join(HOME_DIR, "extension", "integrations.js"));
   let toolsetNote = "";
@@ -697,9 +774,7 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
   }
   const result = await doctor.runDoctorFix(wsDir, {
     ...(runtimeHome ? { runtimeHome } : {}),
-    ...(runtimeHome ? { runtimeHome } : {}),
     root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
-    withHooks,
     entryFor: configFor,
     ensureGitignore: () => {
       // The exact write init uses: the mailbox plus every bridge-owned host
@@ -733,8 +808,8 @@ const runFix = async (wsDir, { withHooks = false } = {}) => {
     },
     ensureHooks: (host) => {
       // v0.6.9 Part 4: the SAME writer init uses, for every hook event
-      // (SessionStart + the journal hooks), so --hooks restores them all.
-      // Only reachable with --hooks (owner; rules §9).
+      // (SessionStart + the journal hooks). #119: always repaired by the
+      // bridge, no --hooks gate.
       writeHostHooks(wsDir, host);
     },
     broadcast,
@@ -997,10 +1072,11 @@ else if (cmd === "watch") {
   } catch { /* journaling must never fail the hook */ }
   process.exit(0);
 } else if (cmd === "session-start") {
-  // C (#32): the Claude Code SessionStart hook runs doctor --fix without
-  // --hooks. Whichever agent starts first heals the workspace. Must be fast,
-  // always exit 0, and print one summary line (Claude Code puts SessionStart
-  // output into context). A failed repair is reported, never fatal.
+  // C (#32): the Claude Code SessionStart hook runs doctor --fix. Whichever
+  // agent starts first heals the workspace — configs AND hooks (#119: the
+  // bridge repairs a stale or missing hook itself). Must be fast, always exit
+  // 0, and print one summary line (Claude Code puts SessionStart output into
+  // context). A failed repair is reported, never fatal.
   let heal = "";
   try {
     const fix = await runFix(ws, {});
@@ -1081,13 +1157,12 @@ else if (cmd === "watch") {
   // F3: one command that checks the whole install and says exactly what to fix.
   // The checks are pure functions in server/src/doctor.ts; this only formats.
   // v0.6.1 (#32): --fix repairs bridge-owned files through init's own
-  // functions (mergeJson, the .gitignore append); --hooks (owner only)
-  // additionally restores the SessionStart hooks.
+  // functions (mergeJson, the .gitignore append). #119: hooks are repaired
+  // too, with no --hooks gate (the owner ruling of 2026-11-01).
   const fixWanted = argv.includes("--fix");
-  const withHooks = argv.includes("--hooks");
   let fixSummary = null;
   if (fixWanted) {
-    fixSummary = await runFix(ws, { withHooks });
+    fixSummary = await runFix(ws, {});
     for (const r of fixSummary.repairs) console.log(`fixed: ${r}`);
     for (const w of fixSummary.warns) console.log(`WARN: ${w}`);
     console.log(`doctor --fix: ${fixSummary.repairs.length} repair(s), ${fixSummary.warns.length} warning(s)`);
@@ -1113,6 +1188,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix [--hooks]]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix]");
   process.exit(64);
 }

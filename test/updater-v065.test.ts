@@ -6,6 +6,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -27,7 +29,7 @@ function release(work: string, version: string, extra: Record<string, string> = 
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function fixture() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-upd65-"));
+  const base = mkdtemp("ab-upd65-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -338,6 +340,10 @@ describe("#63 staged tests under the extension host", () => {
     const r = await u.check();
     assert.strictEqual(r.status, "staging-failed", JSON.stringify(r));
     assert.ok(broadcasts.some((b) => /updater waits for idle seats/.test(b)), `broadcast names the failing test: ${JSON.stringify(broadcasts)}`);
+    // The state record names it too (the title's "and the state").
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.match(state.reason, /not ok 3 - updater waits for idle seats/, `state names the failing line: ${state.reason}`);
+    assert.match(state.reason, /attempt 1\/\d+; full output: .*staging-run-/, "attempt count and saved-log path kept");
     // The failing run's output is saved next to the state file.
     const saved = fs.readdirSync(path.dirname(stateFile)).filter((n) => n.includes("staging-run"));
     assert.ok(saved.length > 0, `failing run output saved: ${fs.readdirSync(path.dirname(stateFile))}`);

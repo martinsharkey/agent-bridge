@@ -14,6 +14,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { spawn } from "node:child_process";
 import { tsxLoaderArgs } from "./fixtures/tsx-loader.ts";
 
@@ -22,7 +24,7 @@ const journalMod = await import(pathToFileURL(path.join(root, "server", "src", "
 const { appendJournal, readJournal, verifyJournal, journalFile } = journalMod as any;
 
 const ws = () => {
-  const w = fs.mkdtempSync(path.join(os.tmpdir(), "ab-journal-"));
+  const w = mkdtemp("ab-journal-");
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
   return w;

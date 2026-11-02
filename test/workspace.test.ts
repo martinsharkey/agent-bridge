@@ -7,6 +7,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -19,7 +21,7 @@ import { checkMailboxes } from "../server/src/doctor.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = path.join(root, "server", "build", "index.js");
 const CLI = path.join(root, "cli", "agent-bridge.mjs");
-const tmp = (p: string) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tmp = (p: string) => mkdtemp(p);
 const reg = shippedRegistry();
 const zooConfig = (ws: string) => {
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });

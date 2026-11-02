@@ -7,6 +7,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { validatePolicy } from "../server/src/policy.js";
 import {
   sendMessage,
@@ -20,7 +22,7 @@ import {
   loadPolicy,
 } from "../server/src/mailbox.js";
 
-const tmpWs = () => (() => { const ws = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bridge-")); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
+const tmpWs = () => (() => { const ws = mkdtemp("agent-bridge-"); fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true }); fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() })); return ws; })();
 
 const readAudit = (ws: string) =>
   fs.readFileSync(path.join(ws, ".agent-bridge", "audit", "audit.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));

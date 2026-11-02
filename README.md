@@ -171,6 +171,13 @@ Keep this in `.claude/settings.local.json` (personal, not committed).
 One bridge copy per workspace: the roles and the Bob briefcase are local to a workspace, not global, so
 each workspace installs and updates its own runtime at `<workspace>/.agent-bridge/runtime/<version>/`.
 
+**Where tests run (#142, owner ruling 2026-11-01):** the full test suite runs **once, in the dev
+workspace, before the release tag**. Workspaces only install — the updater's staging fetches the tag,
+builds (`npm run setup`), installs and checks integrity (tag on origin/main, expected build outputs,
+package.json version matching the tag); it runs **no test of any kind** on the install target. The
+owner, 2026-11-01: "You shouldn't be running tests on other machines. These are live machines writing
+code and being used for business."
+
 **Once per machine** (the editor extension only):
 
 ```bash
@@ -246,6 +253,9 @@ the `yaml` package where the integration bundles need it, v0.6.6; policy stays J
 | `workers.git` | `none` \| `commit-only` \| `full` — what workers may do; push and merge are always lead-only |
 | `workers.shell` | `plain-only` \| `any` |
 | `lead` | the seat that may push and merge |
+| `updates.paused` | `true` stops every update check before any fetch (#142, the documented pause switch) |
+| `updates.maxStagingAttempts` | stop retrying a version after N failed stagings (default 3, #142) |
+| `updates.diskFloorGB` | refuse to stage below this free-disk floor (default 10 GB, #142) |
 
 **The doorbell builds its instruction from this file** (F7a). With no policy file, behaviour is
 exactly as before: every Zoo request is prefixed "Plain commands only: no pipes, no &&, no 2>&1. Do
@@ -303,9 +313,26 @@ One command that checks the whole install and says exactly what to fix; exit 1 o
   live clone: OK when the last check updated cleanly (or no state is recorded yet), WARN with
   the reason and fix when it failed or was deferred.
 
-### Self-update: recovery and no-prompt reload (v0.6.0)
+### Self-update: policy controls, recovery and no-prompt reload
 
-The updater runs by itself and corrects itself — no human step anywhere in an update:
+The updater runs by itself and corrects itself — no human step anywhere in an update — and it honours
+the workspace policy (`policy.json`), checked in this order:
+
+- **`updates.paused` (#142, the pause switch)** — `true` stops every update check **before any
+  fetch**: nothing is fetched, staged, built or run until the owner clears it. The state file records
+  `updates-paused` so `doctor` shows it.
+- **`runtime.pin` (#102)** — a newest release tag above the pin stages nothing. The pin is the only
+  way a workspace stays behind the newest release.
+- **The retry cap, `updates.maxStagingAttempts` (#142 (5), default 3)** — a version that failed its
+  staging that many times is not retried until a NEWER tag appears or the owner asks (a forced check
+  — "Check for updates" — resets it). The counts persist in the updater's state file.
+- **The disk floor, `updates.diskFloorGB` (#142 (6), default 10)** — staging is refused when the
+  free disk at the staging location is below the floor. The lead and the owner are told ONCE (a
+  single `UPDATE NOT STAGED` broadcast), not on every check.
+- **Staging-aside folders (#142 (8))** — at most ONE `<staging>-aside-*` folder is kept; older ones
+  are swept on every check.
+- **Staging runs no tests (#142)** — see [Install](#install). Staging fetches, builds, installs and
+  checks integrity only.
 
 - **Stale staging folders (#30).** A staging folder that cannot be deleted (Windows `EPERM`/`EBUSY`
   from a lock) is retried by `fs.rmSync`'s own `maxRetries`/`retryDelay`, then renamed aside to
@@ -445,13 +472,60 @@ need the owner's approval for new dependencies.
 
 ```bash
 npm run setup
-npm test
+npm run test:full        # the full suite (dev workspace and the release gate)
+npm test                 # the integrity check only (build outputs exist, versions match); never the suite
 ```
 
-`npm test` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
+`npm run test:full` (scripts/run-tests.mjs) runs every `test/*.test.ts` through `tsx --test`
 with a per-test time limit (`--test-timeout`, default 120000 ms), so a hung test
 FAILS with its name instead of hanging the whole run. Override the limit with
 `AGENT_BRIDGE_TEST_TIMEOUT_MS` (milliseconds).
+
+`npm test` is the integrity check only and runs 0 tests: it checks that the build outputs exist
+and the versions match. The release gate is `npm run test:full`.
+
+Each run keeps its scratch in its own folder inside the repo, `tmp/abt/<n>` (git-ignored), given
+to every test as its temp folder, and removes it at the end, pass or fail. The run then prints
+`temp check: 0 left behind`; anything this run left in its folder or base fails the run. New
+scratch-named entries in the system temp folder only get a `temp warning:` line, because other
+processes share that folder. No scratch goes to the system temp folder. If the clone is so deep
+that the folder is too long for tsx's IPC pipe (103 bytes on macOS), the run stops before starting
+and asks you to set `AGENT_BRIDGE_TEST_TMP` to a shorter folder inside the workspace.
+
+Each run owns its folder (a `.agent-bridge-run` file inside names the runner's pid, its start time
+and, on macOS and Linux, its tests' process group) and deletes only that folder, never another
+run's. The tests run in a process group of their own: Ctrl-C or a kill signal sent to the runner
+(including SIGUSR1 and SIGUSR2) is passed on to all of them, a second signal (or 5 seconds) kills
+any that ignore it, and the runner then removes its folder, releases the lock and exits with 128 +
+the signal number. If the runner itself crashes (an uncaught error) or exits early, it kills its
+tests, removes its folder, releases the lock and exits non-zero.
+
+A SIGKILL to the runner cannot be caught, so its tests run on and its folder stays. The next run
+checks each such leftover: on macOS and Linux, if neither the runner's pid nor its tests' process
+group is running, the folder is deleted at once with one `WARNING:` line; while either runs, it is
+kept. On Windows, which has no process groups, a leftover is kept with a `WARNING:` line until its
+runner's pid is dead and it is over 24 hours old, then deleted. A folder that still looks in use
+after 24 hours gets a `WARNING:` line saying the pid may have been reused: it is never deleted
+automatically, so if no test run is active, delete it by hand. The warnings never fail the run.
+This happens only in a base the runner created (it carries a `.agent-bridge-test-base` marker); a
+folder you name in `AGENT_BRIDGE_TEST_TMP` that the runner did not create is never cleaned.
+
+When the tests end, the runner checks that nothing they started is still running in their process
+group (macOS and Linux). A process a test left behind is stopped the same way as on a signal
+(SIGTERM, then SIGKILL after 5 seconds) before the run's folder is removed, one line says the run
+left processes behind, and the run fails. Windows has no process groups, so this check does not run
+there: a process a test leaves behind on Windows is not detected and its folder is removed with the
+run's.
+
+Tests must end every process they start, and must not detach their own children (`detached: true`
+or `setsid`). A detached process leaves the tests' process group, so the runner cannot see it: it is
+neither stopped at the end of the run nor counted by a later run's leftover check, which may then
+delete the folder it is still using.
+
+As a guard against runaway runs, a run holds `run.lock` (its pid and start time) in the base, and a
+second run on the same base refuses while that pid is alive, naming the lock file; a lock whose
+pid is dead is replaced. If the pid was reused by another process, remove the lock yourself or set
+`AGENT_BRIDGE_TEST_TMP`.
 
 ### Keeping a test log without a redirect
 
@@ -459,8 +533,8 @@ The runner writes its own log, so a gate command never needs `>` (which the host
 asks the owner to approve, stopping an agent's gate for a click):
 
 ```bash
-npm --prefix <repo> test -- --log tmp/gate.txt          # relative paths resolve against the repo root
-npx -y -p node@20.12.2 npm --prefix <repo> test -- --log tmp/gate-node20.txt   # Node 20.12.2 gate
+npm --prefix <repo> run test:full -- --log tmp/gate.txt          # relative paths resolve against the repo root
+npx -y -p node@20.12.2 npm --prefix <repo> run test:full -- --log tmp/gate-node20.txt   # Node 20.12.2 gate
 ```
 
 With `--log <path>` (or the `AGENT_BRIDGE_TEST_LOG` env var), the full output is
@@ -478,8 +552,15 @@ What the extension does (one minute after VS Code starts, then every 6 hours, or
 
 1. `git fetch --tags` in `~/.agent-bridge`; if the highest `vX.Y.Z` tag is newer than the installed
    `package.json` version, clone that tag into `~/.agent-bridge-staging`.
-2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` and `npm test`
-   there. If anything fails, the update is discarded and the installed version keeps running.
+2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` there and
+   check the build's expected outputs (the integrity check — no test suite runs on the owner's
+   machines, #142). If anything fails, the update is discarded and the installed version keeps running.
+   Old updaters (0.7.2-0.7.6) also ran `npm test` (now the integrity check only) inside the staging
+   folder (a `.agent-bridge/runtime/` folder, or `~/.agent-bridge-staging` on the shared-home layout):
+   the release's `test` script (scripts/test.mjs) is the small integrity check everywhere (build
+   outputs exist, versions match).
+   It never runs the suite, ignores extra arguments such as `-- --log <path>`, writes nothing and
+   exits 0 when intact; the full suite is `npm run test:full`.
 3. Wait until no bridge request is in flight, then swap: the live clone moves to
    `~/.agent-bridge-previous`, the staged clone becomes `~/.agent-bridge`.
 4. Re-run `init` for the workspace (idempotent), reinstall the extension VSIX, broadcast
@@ -493,14 +574,14 @@ previous version** swaps `~/.agent-bridge-previous` back in.
 
 ```bash
 # bump "version" in package.json, server/package.json and extension/package.json to X.Y.Z, commit, then:
-npm run setup && npm test
+npm run setup && npm run test:full
 git tag vX.Y.Z && git push origin main --tags
 ```
 
 ## Releases
 
 Every client updates itself from release tags, so a tag (`vX.Y.Z`) is cut only from a commit
-whose `npm run setup && npm test` has passed on **both macOS and Windows**, run by a seat on each
+whose `npm run setup && npm run test:full` has passed on **both macOS and Windows**, run by a seat on each
 platform against that exact commit. Each run's summary line (commit, platform, Node version,
 tests/pass/fail) is recorded in the release claim under `docs/proposals/` before tagging.
 There is no hosted CI: the owner's ruling of 2026-10-25 is "I don't have a paid account and wont

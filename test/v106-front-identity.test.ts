@@ -12,6 +12,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { Client } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
 import { InMemoryTransport } from "../server/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
 import { z } from "../server/node_modules/zod/v3/index.js";
@@ -29,7 +31,7 @@ const pathToFile = (p: string) => `file://${p.split(path.sep).join("/")}`;
  * oninitialized would have seen — the one that decides the seat).
  */
 function makeRecordingCore(name: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ab-identity-${name}-`));
+  const dir = mkdtemp(`ab-identity-${name}-`);
   const script = path.join(dir, "server", "build", "index.js");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.writeFileSync(path.join(dir, "server", "package.json"), JSON.stringify({ name: "fake-core", version: "1.0.0", type: "module" }) + "\n");

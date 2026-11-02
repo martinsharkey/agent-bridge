@@ -1,5 +1,7 @@
 # Proposal: one shared command list for worker seats (#62)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Status:** proposal for the owner's direct approval. Nothing is applied until he approves.
 **Owner's words (2026-10-31, relayed by a project workspace's lead):** "Bob briefcase should petition the other agents for a list of generic commands that allow it to manage zoo."
 **Sources:** four workspace leads replied on 2026-10-31. Each read its list from its own `policy.json`, its worker's live allow setting, or the approval clicks it recorded, not from memory. This workspace adds the clicks seen in its own bridge messages on 2026-10-31. All entries are generic: no project scripts, paths or client names.

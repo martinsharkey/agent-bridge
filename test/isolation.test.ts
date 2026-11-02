@@ -8,6 +8,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 
@@ -30,7 +32,7 @@ function release(work: string, version: string) {
   git(work, "push", "-q", "--tags", "origin", "HEAD:main");
 }
 function origin(): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-"));
+  const base = mkdtemp("ab-iso-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -40,7 +42,7 @@ function origin(): string {
 }
 /** A fresh workspace folder with a seeded v0.6.7 runtime, as setup installs. */
 function workspace(originDir: string): { ws: string; runtimeRoot: string; home: string } {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-ws-"));
+  const ws = mkdtemp("ab-iso-ws-");
   const runtimeRoot = path.join(ws, ".agent-bridge", "runtime");
   const home = runtimeHome(ws, "0.6.7");
   fs.mkdirSync(path.dirname(home), { recursive: true });
@@ -73,7 +75,7 @@ describe("v0.6.8 Part 1: the runtime lives in the workspace (Task 12b, spec §11
   it("an update stages, swaps, locks and records state inside the workspace runtime — never under home", async () => {
     const originDir = origin();
     const { ws, home } = workspace(originDir);
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-home-"));
+    const homeDir = mkdtemp("ab-iso-home-");
     const { u } = mkUpdater(home, { workspaces: () => [ws] });
     release(path.join(path.dirname(originDir), "work"), "0.6.8");
     const r = await u.check();
@@ -119,10 +121,10 @@ describe("v0.6.8 Part 1: the runtime lives in the workspace (Task 12b, spec §11
 
   it("doctor FAILs on an agent-bridge path outside the workspace (other than the extension)", async () => {
     const doctor = await import(pathToFileURL(path.join(root, "server", "src", "doctor.ts")).href);
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-doc-"));
+    const ws = mkdtemp("ab-iso-doc-");
     fs.mkdirSync(path.join(ws, ".mcp.json") && path.dirname(path.join(ws, ".mcp.json")), { recursive: true });
     // A config pointing outside the workspace (an absolute path under a temp home).
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ab-iso-out-"));
+    const outside = mkdtemp("ab-iso-out-");
     fs.writeFileSync(path.join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [path.join(outside, "server", "build", "index.js")] } } }));
     const r = doctor.checkMcpConfigs(ws, root, { HOME: os.homedir() }, process.platform);
     assert.strictEqual(r.status, "FAIL", JSON.stringify(r));

@@ -15,6 +15,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync, spawnSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -23,7 +25,7 @@ const journal = await import(pathToFileURL(path.join(root, "server", "src", "jou
 const { readJournal, seatBusy } = journal as any;
 
 const ws = () => {
-  const w = fs.mkdtempSync(path.join(os.tmpdir(), "ab-hook-"));
+  const w = mkdtemp("ab-hook-");
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: ["claude-code"], via: "init", at: new Date().toISOString() }));
   return w;
@@ -90,9 +92,10 @@ describe("journal-hook: host events journal through the CLI (Task 3)", () => {
     assert.strictEqual(seatBusy(w, "claude"), false, "idle after Stop");
   });
 
-  it("init (owner-run) writes the SessionStart and journal hooks", () => {
+  it("init writes the SessionStart and journal hooks by default (#119)", () => {
     const w = ws();
-    // #111: --hooks is the owner's action; a plain init leaves the file alone.
+    // #119: hooks are on by default; --hooks is kept as a no-op for
+    // #111-era commands, so this invocation still exercises the default.
     execFileSync(process.execPath, [cli, "init", w, "--hosts", "claude-code", "--hooks"], { encoding: "utf8" });
     const settings = JSON.parse(fs.readFileSync(path.join(w, ".claude", "settings.json"), "utf8"));
     assert.ok(settings.hooks.SessionStart?.length >= 1, "SessionStart hook written");

@@ -11,6 +11,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 import { loadRegistry } from "../server/src/hosts.js";
 
@@ -22,10 +24,10 @@ const reg = loadRegistry(root);
 describe("J: fresh install is accepted for every registry host", () => {
   for (const host of reg.hosts) {
     it(`${host.id}: init then doctor --json reports no FAIL`, { timeout: 60000 }, () => {
-      const ws = fs.mkdtempSync(path.join(os.tmpdir(), `ab-fresh-${host.id}-`));
+      const ws = mkdtemp(`ab-fresh-${host.id}-`);
       // A temp HOME with this host's extension folder and an installed VSIX,
       // so findInstalledVsix resolves the way it would on the owner's machine.
-      const home = fs.mkdtempSync(path.join(os.tmpdir(), `ab-fresh-home-${host.id}-`));
+      const home = mkdtemp(`ab-fresh-home-${host.id}-`);
       for (const dir of host.extensionsDirs ?? []) {
         const ext = dir.replace(/^~/, home);
         const vsixDir = path.join(ext, `martinsharkey.agent-bridge-${ownVersion}`);

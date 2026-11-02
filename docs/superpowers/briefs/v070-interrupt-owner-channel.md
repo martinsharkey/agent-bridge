@@ -1,5 +1,7 @@
 # Brief: interrupt (#59) and the interim owner channel (#55)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Owner's words (2026-10-26, verbatim):**
 - #59: "we need to ability for the consulting agent to interupt the coding agent via agent-bridge otherwise its hard to control."
 - #55: "agent-bridge has no way of communicating directly with me"

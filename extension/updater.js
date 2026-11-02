@@ -1,11 +1,24 @@
 // Agent Bridge self-updater.
 //
 // Follows release tags (vX.Y.Z) on the bridge's git remote. A new release is staged in a
-// separate clone, built and tested there, and only then swapped in for the live clone
+// separate clone, built and checked there, and only then swapped in for the live clone
 // (~/.agent-bridge by default). The previous clone is kept for rollback. CLI, hooks and
 // server pick the new code up from the clone; the extension reinstalls its VSIX and
 // reloads the window without a prompt when every doorbell host is idle (#31 interim),
 // or asks first when agentBridge.update.confirmReload is set.
+//
+// #142 (owner rulings, 2026-11-01: "Your release process is killing my machines" and
+// "You shouldn't be running tests on other machines. These are live machines writing
+// code and being used for business."): staging runs NO test of any kind. The owner's
+// machines only FETCH, BUILD (npm run setup), INSTALL and CHECK INTEGRITY (tag on
+// origin, expected build outputs, version matches package.json under the tag). The
+// full test suite runs ONCE, in the DEV WORKSPACE, before the tag; workspaces only
+// install. Staging also honours policy: runtime.pin holds the workspace at
+// exactly the pinned version (v0.7.7: below it the pin tag is staged, never past it),
+// updates.paused stops every check before any fetch, updates.maxStagingAttempts
+// (default 3) stops retrying a version until a newer tag appears or the owner asks,
+// and updates.diskFloorGB (default 10) refuses to stage below the free-disk floor
+// (the lead and the owner are told once).
 //
 // Grounding:
 // - workbench.extensions.installExtension(vsixUri) — VS Code built-in commands
@@ -28,7 +41,27 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+
 const { execFile, execFileSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const { killTree } = require("./kill-tree.js");
+
+// v0.7.7: staged output that reaches a broadcast, the state file or the saved
+// staging log goes through the journal's OWN redact() (server/src/journal.ts,
+// built to journal.mjs beside this file) — loaded the way doorbell.js loads
+// it (journalMod), never a second redactor. _check awaits journalReady
+// before anything can fail; if the module cannot load, the text is withheld
+// rather than passed through unredacted.
+let journalMod = null;
+const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)
+  .then((m) => { journalMod = m; })
+  .catch(() => { /* redactText withholds instead */ });
+
+/** The journal's redaction of `text`; a placeholder when that module is unavailable. */
+function redactText(text) {
+  if (typeof journalMod?.redact !== "function") return "[output withheld: the journal's redaction is unavailable]";
+  return journalMod.redact(String(text ?? "")).text;
+}
 
 // #63: the updater may run inside a VS Code extension host, where the process
 // env carries ELECTRON_RUN_AS_NODE and VSCODE_* variables that change how child
@@ -67,6 +100,31 @@ function failingTestName(output) {
   return m ? m[1].trim() : null;
 }
 
+/**
+ * #142 round 4 (gate regression of test/updater-v065 "names the failing test"):
+ * the first failing line of a staged run's output, for the broadcast and the
+ * state — a `not ok ...` line when there is one, else the first error-looking
+ * line, else null. run()'s own header line ("<cmd> <args> failed (exit N):")
+ * is skipped: it names the command, not what went wrong inside it. Same
+ * hand-rolled-parsing justification as failingTestName above (the runner's
+ * own stable output format; no reporter gives this as a value).
+ * v0.7.7: "npm ERR!" is matched without a trailing \b (none exists between
+ * "!" and the space after it), and an `npm warn` line is only the last
+ * resort — a real error line wins over a warning that happens to say
+ * "failed". run() calls this on the FULL output (before tail-capping) and
+ * carries the result on the error as `firstFailingLine`.
+ */
+function firstFailingLine(output) {
+  const lines = String(output ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const body = lines.length > 0 && / failed \(exit [^)]*\):$/.test(lines[0]) ? lines.slice(1) : lines;
+  const looksFailed = (l) => /\b(error|failed|failure|fatal)\b|\bERR!/i.test(l);
+  const isWarn = (l) => /^npm warn\b/i.test(l);
+  return body.find((l) => /^not ok \d+/.test(l))
+    ?? body.find((l) => looksFailed(l) && !isWarn(l))
+    ?? body.find(looksFailed)
+    ?? null;
+}
+
 /** The node that runs staged build/tests: the system node from PATH, not the extension host's. */
 function systemNode() {
   // When the updater itself was started by a plain node (CLI/tests), that node
@@ -97,6 +155,19 @@ function latestReleaseTag(tags) {
   return releases[0] ?? null;
 }
 
+/**
+ * #142 (10): tail-cap a command's real output (stdout AND stderr) for a failure
+ * message — the last `maxLines` lines (default 200), so a staging step's log
+ * keeps what the command actually printed instead of an empty "failed". The
+ * command's own lines are never rewritten, only truncated from the front.
+ */
+function tailOutput(text, maxLines = 200) {
+  const s = String(text ?? "").trim();
+  if (!s) return "";
+  const lines = s.split(/\r?\n/);
+  return lines.length <= maxLines ? s : `[... ${lines.length - maxLines} earlier line(s) truncated ...]\n${lines.slice(-maxLines).join("\n")}`;
+}
+
 function run(cmd, args, opts = {}) {
   // On Windows npm and npx are .cmd scripts, which execFile runs only through a shell
   // (Node >= 20.12, CVE-2024-27980). The arguments here are fixed by this file, never user input.
@@ -110,7 +181,16 @@ function run(cmd, args, opts = {}) {
     // v0.7.0 Part 2 (#54): remember the child so killTree can take down the
     // staged test run's tree before a staging cleanup.
     const child = execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout: execOpts.timeout ?? 15 * 60 * 1000, ...execOpts }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`${cmd} ${args.join(" ")} failed: ${(stderr || err.message).toString().slice(-2000)}`));
+      if (err) {
+        // #142 (10): the failure message keeps the command's REAL output —
+        // stdout and stderr together, tail-capped — never just "failed".
+        const full = `${stderr || ""}\n${stdout || ""}`.trim() || err.message;
+        const failure = new Error(`${cmd} ${args.join(" ")} failed (exit ${err.code ?? "?"}):\n${tailOutput(full)}`);
+        // v0.7.7: the first failing line comes from the FULL output — the
+        // tail cap above can cut an early `not ok` / error line off.
+        failure.firstFailingLine = firstFailingLine(full);
+        reject(failure);
+      }
       else resolve(stdout.toString());
     });
     if (this) this._lastRunChild = child;
@@ -141,12 +221,34 @@ function run(cmd, args, opts = {}) {
  * Best-effort: never throws.
  */
 /**
- * #100: the staged smoke suite's files — the release's targeted check
- * (version, mailbox, front start): the three things a broken release breaks
- * first. Selected through the test runner's own AB_TEST_FILES env var, so no
- * second runner exists. The lead's pre-tag gate runs the FULL suite.
+ * #142 (owner ruling, 2026-11-01: "You shouldn't be running tests on other
+ * machines"): the expected build outputs of `npm run setup` — the integrity
+ * check staging performs INSTEAD of running tests. A staged release whose
+ * build produced none of these is refused. The full test suite runs once in
+ * the dev workspace before the tag; the owner's machines never run it.
+ * #142 round 3: STAGING checks both outputs — the staging build
+ * (npm run setup) really produces the packaged .vsix too. installRuntime's
+ * check is separate below (INSTALL_RUNTIME_OUTPUTS): that path installs a
+ * workspace RUNTIME (server + CLI + library), never the editor extension,
+ * so requiring the .vsix there broke every real install.
  */
-const SMOKE_TEST_FILES = ["test/agent-bridge.test.ts", "test/workspace.test.ts", "test/front.test.ts"];
+const EXPECTED_BUILD_OUTPUTS = ["extension/agent-bridge.vsix", "server/build/index.js"];
+
+/**
+ * #142 round 3: what installRuntime's integrity check requires — ONLY what
+ * that path actually builds and uses. installRuntime clones the release tag,
+ * runs the release's build, and the workspace then RUNS
+ * <runtime>/server/build/index.js (the shim loads the doorbell from the same
+ * build; the CLI and library are plain copies already present from the tag).
+ * The editor extension (.vsix, EXPECTED_BUILD_OUTPUTS' first entry) is
+ * installed by the updater's own separate installVsix step, never by this
+ * path — requiring it here made every real install fail with "produced none
+ * of its expected outputs: extension/agent-bridge.vsix" (the round-2 defect:
+ * doctor --fix, session-start self-heal and fresh installs all broke). The
+ * server build output is the one artifact this path builds, verifies and
+ * hands to every config the CLI writes.
+ */
+const INSTALL_RUNTIME_OUTPUTS = ["server/build/index.js"];
 
 /**
  * #100: lower a staged-run child's priority with Node's own API. Node docs,
@@ -176,19 +278,7 @@ function lowerPriority(child, { setPriority = os.setPriority, log = () => {} } =
   }
 }
 
-function killTree(child, { platform = process.platform, exec = (cmd, args) => execFileSync(cmd, args, { stdio: "ignore" }) } = {}) {
-  if (!child || typeof child.pid !== "number") return false;
-  try {
-    if (platform === "win32") {
-      // The vendor's own tree kill; a non-zero exit (already-gone pid) is a
-      // best-effort miss, not a throw.
-      try { exec("taskkill", ["/PID", String(child.pid), "/T", "/F"]); return true; } catch { return false; }
-    }
-    try { process.kill(-child.pid, "SIGTERM"); return true; } catch {}
-    try { child.kill("SIGTERM"); return true; } catch {}
-  } catch {}
-  return false;
-}
+// v0.7.7 round 8: the one tree kill, shared with the test runner (extension/kill-tree.js).
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -298,11 +388,17 @@ function runtimeRootFor(home) {
 }
 
 /** Result statuses that should make the next check come sooner (backoff), not at the normal interval. */
-const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed", "doorbell-swap-failed"]);
+const RETRY_STATUS = new Set(["error", "staging-failed", "local-changes", "tag-not-on-main", "deferred-busy", "another-window-updating", "swapped-not-installed", "doorbell-swap-failed", "staging-capped", "disk-floor"]);
 
 const STATUS_REASON = {
   "skipped-locked": "another live process holds the update lock (a normal state, not a failure)",
-  "staging-failed": "the staged build or its tests failed",
+  "staging-failed": "the staged build failed",
+  "staging-capped": "the version failed its staging the maximum number of times; not retried until a newer tag appears or the owner asks (#142)",
+  "disk-floor": "free disk is below the floor; staging refused until space is freed (#142)",
+  "updates-paused": "policy.json updates.paused is true: the updater fetches and stages nothing until it is cleared (#142)",
+  "pinned": "the workspace is at the policy runtime.pin; nothing is staged past the pin (#142)",
+  "above-pin": "the installed version is above the policy runtime.pin (installed before the pin was set); nothing is staged and the updater never downgrades — set the pin to the installed version or remove it (v0.7.7)",
+  "pin-missing": "the policy runtime.pin names no release tag on the remote; nothing is staged until it does (v0.7.7)",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
   "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
@@ -389,7 +485,10 @@ class Updater {
    * @param {(version:string, from:string)=>void} o.announce
    * @param {(text:string, subject?:string)=>void} [o.broadcast]  mailbox broadcast for UPDATE FAILED/DEFERRED/APPLIED
    * @param {()=>string[]} [o.workspaces]  workspaces to re-init (default none)
-   * @param {Array<[string,string[]]>} [o.build]  build/test steps (default npm run setup; npm test)
+   * @param {object} [o.policy]  the workspace policy, fixed for this Updater's life (tests, the CLI path)
+   * @param {()=>{present?:boolean, policy?:object, error?:string}} [o.policyGetter]  #142 round 4: loadPolicy's
+   *   result for the workspace, re-read at the start of every check (the doorbell passes it); wins over o.policy
+   * @param {Array<[string,string[]]>} [o.build]  build steps (default npm run setup; no tests run in staging, #142)
    * @param {number[]} [o.backoffMs]  retry delays after failures (injectable for tests)
    * @param {number} [o.intervalMs]   normal check interval (default 6 h)
    * @param {(dir:string, opts:object)=>void} [o.rm]  fs.rmSync stand-in (injectable for tests)
@@ -410,6 +509,21 @@ class Updater {
    this.repairCommand = o.repairCommand ?? null;
    // #63: injectable run stand-in for tests.
    this.runOverride = o.runOverride ?? null;
+   // #142: the workspace policy (validated shape from policy.mjs / policy.ts).
+   // runtime.pin and updates.* are honoured in _check; absent (tests, the CLI
+   // path) means no pin, no pause. #142 round 4 (review, HIGH): the doorbell
+   // builds this Updater once per window, so a policy read here made
+   // updates.paused take effect only after a reload. The doorbell now passes
+   // policyGetter (the workspace's loadPolicy) and _refreshPolicy re-reads it
+   // at the start of every check; a fixed o.policy still works (tests).
+   this.policy = o.policy ?? null;
+   this.policyGetter = o.policyGetter ?? null;
+   this._policyError = null; // set while policy.json exists but cannot be loaded/validated
+   this._policyErrorTold = null; // the error already broadcast (told once per distinct error)
+   // #142: an explicit option beats the policy's numeric update controls,
+   // which beat the env/defaults (_applyPolicyLimits, on every refresh).
+   this._optMaxStagingAttempts = o.maxStagingAttempts;
+   this._optDiskFloorGB = o.diskFloorGB;
    // Item 11: a lock older than the full idle-wait window (deferLimit × pollMs) is stale.
    this.staleLockAfterMs = o.staleLockAfterMs ?? (o.deferLimit ?? 3600) * (o.pollMs ?? 1000);
    // v0.6.8 (#53, spec §11): per-workspace runtime. When `home` sits under a
@@ -427,29 +541,45 @@ class Updater {
    this.stateFile = o.stateFile ?? (wsRuntime ? runtimeStateFile(wsRuntime) : path.join(path.dirname(o.home), `.${path.basename(o.home)}-update-state.json`));
    this.ws = wsRuntime; // the workspace this runtime belongs to (tests and repair read it)
     this.busy = false;
-    // #100 (owner load concern, 2026-10-31): the staged run a swapper performs
-    // on the owner's machine is the release's TARGETED smoke check, not the
-    // full 467-test suite (which the lead runs before the tag — docs/process/
-    // adlc.md tiers): setup (build + install) plus a small smoke suite
-    // (version, mailbox, front start) selected through AB_TEST_FILES. It runs
-    // at low priority and under a time cap, so it never competes with the
-    // workers for CPU. The full suite remains the lead's pre-tag gate.
-    this.build = o.build ?? [
-      ["npm", ["run", "setup"]],
-      ["npm", ["test", "--", "--log", "tmp/staged-smoke.log"]],
-    ];
-    // #100: the smoke suite's file selection (AB_TEST_FILES, ":"-separated,
-    // the runner's own mechanism) — version, mailbox and the front, the three
-    // things a broken release breaks first.
-    this.smokeFiles = o.smokeFiles ?? SMOKE_TEST_FILES;
-    // #100: staged-run caps. Low priority: each staged step's process gets
-    // os.setPriority(PRIORITY_BELOW_NORMAL) (lowerPriority; setPriority is
-    // injectable for tests). Time cap:
-    // the whole staged build/test run may not exceed this (default 10 min);
-    // exceeding it aborts the run cleanly through the run() timeout.
+    // #142 (owner ruling, 2026-11-01: "You shouldn't be running tests on
+    // other machines. These are live machines writing code and being used for
+    // business."): staging runs NO test of any kind. The staged build is
+    // exactly `npm run setup` (fetch + build + install + integrity check);
+    // the full test suite runs once in the dev workspace before the tag, and
+    // workspaces only install. The smoke suite (#100) is withdrawn.
+    this.build = o.build ?? [["npm", ["run", "setup"]]];
+    // #142: the staged integrity check — the expected build outputs (see
+    // EXPECTED_BUILD_OUTPUTS) must exist after the build. The tag-on-origin
+    // and version-match checks were already there (F2); this completes the
+    // "checks integrity" half of the owner's ruling. The check runs on the
+    // DEFAULT build path (a real `npm run setup`); an INJECTED build (tests
+    // of other updater behaviours) skips it unless the outputs are injected
+    // too — the fixture repos of those tests hold no build outputs.
+    this._buildInjected = o.build !== undefined;
+    this._outputsInjected = o.expectedBuildOutputs !== undefined;
+    this.expectedBuildOutputs = o.expectedBuildOutputs ?? EXPECTED_BUILD_OUTPUTS;
+    // #100 leftover, kept for staged-run caps. Low priority: each staged
+    // step's process gets os.setPriority(PRIORITY_BELOW_NORMAL) (lowerPriority;
+    // setPriority is injectable for tests). Time cap: the whole staged build
+    // may not exceed this (default 10 min); exceeding it aborts the run
+    // cleanly through the run() timeout.
     this.stagedRunTimeoutMs = o.stagedRunTimeoutMs ?? 10 * 60 * 1000;
     this.stagedPriority = o.stagedPriority ?? true;
     this.setPriority = o.setPriority ?? os.setPriority;
+    // #142 (5) and (6): maxStagingAttempts and diskFloorGB, from the option,
+    // else the policy, else the env/default (_applyPolicyLimits).
+    this._applyPolicyLimits();
+    this.freeDiskGB = o.freeDiskGB ?? ((dir) => {
+      try {
+        const s = fs.statfsSync(dir);
+        return (s.bavail * s.bsize) / (1024 ** 3);
+      } catch { return Infinity; } // cannot read: never block on it
+    });
+    this._diskFloorTold = false; // one lead+owner notice per process
+    // #142 (5): the failed-staging attempts per tag, persisted in the state
+    // file ({ stagingAttempts: { "<tag>": n } }) so a restart does not reset
+    // the cap.
+    this.stagingAttempts = {};
     this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
@@ -476,12 +606,15 @@ class Updater {
     // updater falls back to the v0.6.x VSIX+reload path for every release.
     this.applyDoorbell = o.applyDoorbell ?? null;
     this.hookSeatsBusy = o.hookSeatsBusy ?? (() => []);
-    // v0.7.0 Part 2 (#54): at most this many aside copies of one folder are
-    // kept (oldest swept first). From configuration: the asideLimit option, or
-    // the AGENT_BRIDGE_ASIDE_LIMIT env var; default 3.
+    // v0.7.0 Part 2 (#54), tightened by #142 (8, from the Windows PC's
+    // evidence): at most ONE staging-aside folder is kept — a locked staging
+    // folder is renamed aside so the check can continue, and every earlier
+    // aside is swept on the spot (oldest first; failures logged once per
+    // folder and retried on a later check). The asideLimit option stays
+    // injectable for tests; the default is 1.
     this.asideLimit = o.asideLimit ?? (() => {
       const v = Number.parseInt(process.env.AGENT_BRIDGE_ASIDE_LIMIT ?? "", 10);
-      return Number.isFinite(v) && v > 0 ? v : 3;
+      return Number.isFinite(v) && v > 0 ? v : 1;
     })();
     // v0.7.0 Part 2 (#54): aside paths already logged as undeletable (once per
     // folder, not once per check).
@@ -525,6 +658,53 @@ class Updater {
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   }
 
+  // --- policy (#142) ---
+
+  /**
+   * #142 (5) and (6): the retry cap and the disk floor. The maxStagingAttempts
+   * option, else policy updates.maxStagingAttempts, else the
+   * AGENT_BRIDGE_MAX_STAGING_ATTEMPTS env var, default 3: a version that
+   * failed N stagings is not retried until a newer tag appears or the owner
+   * asks. The diskFloorGB option, else policy updates.diskFloorGB, else the
+   * AGENT_BRIDGE_DISK_FLOOR_GB env var, default 10 GB: staging is refused
+   * below it and the lead and the owner are told once. Re-applied on every
+   * policy refresh, so a policy change takes effect on the next check.
+   */
+  _applyPolicyLimits() {
+    const u = this.policy?.updates;
+    this.maxStagingAttempts = this._optMaxStagingAttempts ?? (u?.maxStagingAttempts || undefined) ?? (() => {
+      const v = Number.parseInt(process.env.AGENT_BRIDGE_MAX_STAGING_ATTEMPTS ?? "", 10);
+      return Number.isFinite(v) && v > 0 ? v : 3;
+    })();
+    this.diskFloorGB = this._optDiskFloorGB ?? (Number.isFinite(u?.diskFloorGB) ? u.diskFloorGB : undefined) ?? (() => {
+      const v = Number.parseFloat(process.env.AGENT_BRIDGE_DISK_FLOOR_GB ?? "");
+      return Number.isFinite(v) && v >= 0 ? v : 10;
+    })();
+  }
+
+  /**
+   * #142 round 4 (review, HIGH): re-read the policy at the start of every
+   * check. A missing file means no policy (no pin, no pause). A file that
+   * exists but cannot be loaded or validated sets _policyError, which _check
+   * treats as PAUSED — before, policyFor returned undefined and pause, pin,
+   * cap and floor were all silently ignored. Without a getter (tests, the CLI
+   * path) the fixed o.policy stays.
+   */
+  _refreshPolicy() {
+    if (!this.policyGetter) return;
+    let pr;
+    try { pr = this.policyGetter(); } catch (e) { pr = { present: true, error: e && e.message ? e.message : String(e) }; }
+    if (pr && pr.error) {
+      this._policyError = pr.error;
+      this.policy = null;
+    } else {
+      this._policyError = null;
+      this._policyErrorTold = null;
+      this.policy = pr?.policy ?? null;
+    }
+    this._applyPolicyLimits();
+  }
+
   // --- state file (doctor reads it) ---
 
   writeState(entry) {
@@ -536,7 +716,10 @@ class Updater {
       // record written while a complete staged clone waits for its swap, so
       // recordResult's deferred-busy write cannot drop the reuse evidence.
       const staged = this._stagedRecord ? { ...this._stagedRecord } : {};
-      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...entry, ...attach }, null, 2) + "\n");
+      // #142 (5): the per-tag staging attempt counts ride along too, so the
+      // retry cap survives a process restart.
+      const attempts = Object.keys(this.stagingAttempts).length > 0 ? { stagingAttempts: this.stagingAttempts } : {};
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...attempts, ...entry, ...attach }, null, 2) + "\n");
     } catch (e) {
       this.log(`update state write failed: ${e.message}`);
     }
@@ -571,6 +754,14 @@ class Updater {
         this.writeState({ result: "OK", status: "skipped-locked", version, reason: STATUS_REASON["skipped-locked"] });
         return;
       }
+      // #142 round 3: disk-floor gets exactly ONE broadcast — the
+      // "UPDATE NOT STAGED" notice _check already sent (once, _diskFloorTold).
+      // Broadcasting a second "UPDATE FAILED ... below the floor" here told
+      // the lead/owner twice for one condition. Still recorded for doctor.
+      if (r.status === "disk-floor") {
+        this.writeState({ result: "WARN", status: r.status, version, reason });
+        return;
+      }
       const kind = r.status === "deferred-busy" ? "deferred" : "failed";
       const key = `${kind}:${r.status}:${version}`;
       if (!this.alerted.has(key)) {
@@ -591,7 +782,9 @@ class Updater {
   }
 
   async _check({ force = false } = {}) {
+    await journalReady; // v0.7.7: redactText needs the journal module loaded
     if (this.busy) return { status: "busy" };
+    this._refreshPolicy();
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
     // Item 11: the lock records pid/acquiredAt/phase; a stale one is taken over.
     const release = acquireLock(this.lockFile, {
@@ -615,6 +808,9 @@ class Updater {
     }
     this.busy = true;
     try {
+      // v0.7.7: a killed staged build leaves its TMPDIR folder behind; sweep
+      // stale ones first, under the lock (see sweepStagedScratch).
+      this.sweepStagedScratch();
       // #44: a previous swap whose VSIX never installed is retried here, before
       // anything else — the clone is already at the new version, so "up-to-date"
       // would otherwise hide a half-applied update forever.
@@ -648,7 +844,35 @@ class Updater {
       // reuse — apply() knows the target tag and re-verifies it there, so a
       // deferred run's finished staging is never deleted or re-cloned. Only
       // the aside sweep runs here (bounded, oldest first).
+      // #142 (7): the documented pause switch, checked BEFORE any fetch. When
+      // policy updates.paused is true the check stops here — no fetch, no
+      // staging, no build, nothing — and records why, so doctor shows it.
+      // The policy was re-read at the top of this check (_refreshPolicy, from
+      // the doorbell's policyGetter); absent (tests, the CLI path) means not
+      // paused.
+      // #142 round 4: a policy.json that exists but is invalid pauses too —
+      // the owner's pause/pin/cap/floor cannot be honoured from a file the
+      // bridge cannot read, so nothing is fetched or staged until it is fixed.
+      // The lead/owner are told once per distinct error; doctor shows it.
+      if (this._policyError) {
+        const reason = `policy.json is invalid (${this._policyError}): updates are paused until it is fixed`;
+        this.log(`updates are paused: ${reason}; no fetch, no staging`);
+        if (this._policyErrorTold !== this._policyError) {
+          this._policyErrorTold = this._policyError;
+          try { this.broadcast?.(`UPDATE PAUSED: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        }
+        this.writeState({ result: "WARN", status: "updates-paused", version: installedVersion(this.home), reason });
+        return { status: "updates-paused", current: installedVersion(this.home), reason };
+      }
+      if (this.policy?.updates?.paused === true) {
+        this.log("updates are paused by policy (updates.paused); no fetch, no staging, no test runs");
+        this.writeState({ result: "INFO", status: "updates-paused", version: installedVersion(this.home), reason: "policy.json updates.paused is true: the updater fetches and stages nothing until it is cleared" });
+        return { status: "updates-paused", current: installedVersion(this.home) };
+      }
       const stagedState = readJson(this.stateFile);
+      // #142 (5): restore the per-tag staging attempt counts (the retry cap
+      // survives a restart).
+      if (stagedState?.stagingAttempts && typeof stagedState.stagingAttempts === "object") this.stagingAttempts = stagedState.stagingAttempts;
       if (!stagedComplete(this.staging, stagedState?.stagedTag, stagedState)) {
         this.cleanDir(this.staging);
       } else {
@@ -670,11 +894,77 @@ class Updater {
       const latest = latestReleaseTag(tags);
       const current = installedVersion(this.home);
       if (!latest) return { status: "no-releases", current };
-      if (!force && compareVersions(latest, current) <= 0) return { status: "up-to-date", current, latest };
-      return await this.apply(latest, current);
+      // #142, v0.7.7: the policy pin holds this workspace at EXACTLY the
+      // pinned version. Below the pin, the pin's own tag is the target (never
+      // the newest, never above the pin); at the pin, nothing is staged; above
+      // it (installed before the pin was set), nothing either — the updater
+      // never downgrades. A pin with no release tag stages nothing and the
+      // lead/owner are told once per pin value.
+      let target = latest;
+      const pin = this.policy?.runtime?.pin;
+      if (pin) {
+        const pinTag = `v${String(pin).replace(/^v/, "")}`;
+        const vsPin = compareVersions(current, pinTag);
+        // v0.7.7 round 6 (review, LOW): above the pin is its own status —
+        // "pinned" (and its palette line, "Newest release X is above the
+        // pin") describes a workspace AT the pin with newer tags out.
+        if (vsPin > 0) {
+          this.log(`installed ${current} is above the policy pin ${pin}; the updater never downgrades (runtime.pin)`);
+          return { status: "above-pin", current, latest, pin };
+        }
+        if (vsPin === 0) {
+          if (compareVersions(latest, pinTag) <= 0) return { status: "up-to-date", current, latest, pin };
+          this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
+          return { status: "pinned", current, latest, pin };
+        }
+        if (!tags.map((t) => t.trim()).includes(pinTag)) {
+          const reason = `policy runtime.pin ${pin} names no release tag (${pinTag} is not on the remote); staging nothing until the pin names a release`;
+          this.log(reason);
+          if (this._pinMissingTold !== pinTag) {
+            this._pinMissingTold = pinTag;
+            try { this.broadcast?.(`UPDATE NOT STAGED ${pinTag}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+          }
+          this.writeState({ result: "WARN", status: "pin-missing", version: current, reason });
+          return { status: "pin-missing", current, latest, pin };
+        }
+        target = pinTag;
+        if (target !== latest) this.log(`policy runtime.pin ${pin}: staging ${target}, not the newest ${latest}`);
+      }
+      if (!force && compareVersions(target, current) <= 0) return { status: "up-to-date", current, latest: target };
+      // #142 (5): the retry cap. A tag whose failed stagings reached
+      // maxStagingAttempts is not retried until a newer tag appears or the
+      // owner asks. v0.7.7 (owner intent, #142 (5): "not retried until a
+      // newer tag appears or the owner asks"): a FORCED check is the owner
+      // asking — it bypasses the cap for that one check. It does NOT reset
+      // the count: a forced retry that fails again adds to it, so automatic
+      // checks stay capped; a staging that passes clears it.
+      const attempts = this.stagingAttempts[target] ?? 0;
+      if (!force && attempts >= this.maxStagingAttempts) {
+        const reason = `${target} failed its staging ${attempts} times (the cap, updates.maxStagingAttempts=${this.maxStagingAttempts}); not retried until a newer tag appears or the owner asks`;
+        this.log(reason);
+        this.writeState({ result: "WARN", status: "staging-capped", version: target, reason });
+        return { status: "staging-capped", current, latest: target, attempts };
+      }
+      // #142 (6): the disk floor. Refuse to stage when the free disk at the
+      // staging parent is below the floor; tell the lead and the owner ONCE.
+      const freeGB = this.freeDiskGB(path.dirname(this.staging));
+      if (Number.isFinite(freeGB) && freeGB < this.diskFloorGB) {
+        const reason = `free disk ${freeGB.toFixed(1)} GB is below the ${this.diskFloorGB} GB floor (updates.diskFloorGB); refusing to stage ${target}`;
+        this.log(reason);
+        if (!this._diskFloorTold) {
+          this._diskFloorTold = true;
+          try { this.broadcast?.(`UPDATE NOT STAGED ${target}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+        }
+        this.writeState({ result: "WARN", status: "disk-floor", version: target, reason });
+        return { status: "disk-floor", current, latest: target, freeGB };
+      }
+      return await this.apply(target, current);
     } catch (e) {
-      this.log(`update check failed: ${e.message}`);
-      return { status: "error", error: e.message, current: installedVersion(this.home) };
+      // v0.7.7: a failed command's message carries its real output (#142
+      // (10)); redact it before it reaches the log, the broadcast or the state.
+      const error = redactText(e.message);
+      this.log(`update check failed: ${error}`);
+      return { status: "error", error, current: installedVersion(this.home) };
     } finally {
       this.busy = false;
       release();
@@ -682,6 +972,42 @@ class Updater {
   }
 
   // --- staging cleanup (#30): retry, then rename aside, sweep older copies ---
+
+  /**
+   * v0.7.7: sweep the staged build's own TMPDIR folders that a KILLED process
+   * left behind. apply() makes them with fs.mkdtempSync(<staging parent>/
+   * abt-staged-) — mkdtemp appends six random characters — and removes them
+   * in a finally, which never runs when the process dies. Called at the start
+   * of every check, under the update lock (only one process stages per
+   * runtime root), and only for a folder past twice the staged-run time cap:
+   * a live run is killed at the cap and its finally removes its folder. Only
+   * DIRECTORIES named exactly abt-staged-<6 characters> in the staging
+   * parent are touched; nothing else, ever. Best-effort: never fails a check.
+   * Hand-rolled, justified per the owner rules §3: mailbox's sweepStaleTmp
+   * unlinks FILES named *.tmp-* and cannot remove a folder or match this
+   * name; this follows cleanDir's own aside sweep (this.rm, fs.rmSync).
+   */
+  sweepStagedScratch() {
+    const parent = path.dirname(this.staging);
+    const maxAgeMs = 2 * this.stagedRunTimeoutMs;
+    let names;
+    try { names = fs.readdirSync(parent); } catch { return []; }
+    const swept = [];
+    for (const name of names) {
+      if (!/^abt-staged-[A-Za-z0-9]{6}$/.test(name)) continue;
+      const p = path.join(parent, name);
+      try {
+        const st = fs.lstatSync(p);
+        if (!st.isDirectory() || Date.now() - st.mtimeMs < maxAgeMs) continue;
+        this.rm(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        swept.push(p);
+      } catch (e) {
+        this.log(`could not sweep the stale staged-build folder ${p} (${e.code || e.message}); retried on a later check`);
+      }
+    }
+    if (swept.length > 0) this.log(`swept ${swept.length} stale staged-build scratch folder(s): ${swept.join(", ")}`);
+    return swept;
+  }
 
   /**
    * Delete `dir` with fs.rmSync's own retry (maxRetries/retryDelay: Node retries
@@ -944,39 +1270,81 @@ class Updater {
       this.cleanDir(this.staging);
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
-    // #63: staged build/tests run with a clean env (no ELECTRON_RUN_AS_NODE or
-    // VSCODE_*, which make tests fail only under the extension host) and on the
-    // system node. A failing run's output is saved next to the state file and
-    // the failing test is named in the broadcast and the state record.
+    // #142 (owner ruling, 2026-11-01: "You shouldn't be running tests on other
+    // machines. These are live machines writing code and being used for
+    // business."): the staged run is BUILD + INTEGRITY CHECK ONLY — no test of
+    // any kind is spawned during staging. The tag-on-origin check (F2, above)
+    // and the version-match check (above) already ran; the build's expected
+    // outputs are checked below. The full test suite runs once in the dev
+    // workspace before the tag; workspaces only install.
+    // #63: staged build steps run with a clean env (no ELECTRON_RUN_AS_NODE or
+    // VSCODE_*, which make builds fail only under the extension host) and on
+    // the system node. A failing build's output is saved next to the state file.
+    // #113 (owner ruling, 2026-11-01): the staged build gets its own TMPDIR
+    // under the staging root, removed pass or fail — a build tool that honours
+    // the OS temp folder lands there and dies with the run.
     try {
-      // #100: the staged smoke run — the release's targeted check. AB_TEST_FILES
-      // selects the smoke suite's files (the runner's own env var), the run
-      // gets the time cap, and its process gets below-normal priority
-      // (lowerPriority: os.setPriority) so it never freezes the owner's machine
-      // alongside the workers. runOverride sees the command as it is run (the
-      // tests observe the system node).
-      const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: (this.smokeFiles ?? []).join(path.delimiter) };
-      for (const [cmd, args] of this.build) {
-        const realCmd = cmd === "node" ? systemNode() : cmd;
-        const opts = { cwd: this.staging, env: smokeEnv, timeout: this.stagedRunTimeoutMs };
-        if (this.runOverride) await this.runOverride(realCmd, args, opts);
-        else await run.call(this, realCmd, args, { ...opts, lowPriority: this.stagedPriority, setPriority: this.setPriority, log: (m) => this.log(m) });
+      const stagedTmp = fs.mkdtempSync(path.join(this.staging, "..", "abt-staged-"));
+      const buildEnv = { ...cleanEnv(), TMPDIR: stagedTmp, TMP: stagedTmp, TEMP: stagedTmp };
+      try {
+        for (const [cmd, args] of this.build) {
+          const realCmd = cmd === "node" ? systemNode() : cmd;
+          const opts = { cwd: this.staging, env: buildEnv, timeout: this.stagedRunTimeoutMs };
+          if (this.runOverride) await this.runOverride(realCmd, args, opts);
+          else await run.call(this, realCmd, args, { ...opts, lowPriority: this.stagedPriority, setPriority: this.setPriority, log: (m) => this.log(m) });
+        }
+        // #142: the integrity check — every expected build output exists and
+        // is non-empty. A release whose build produced none of them is
+        // refused: not a test run, a file check. It runs on the default build
+        // path and whenever the outputs are injected; an injected build with
+        // no injected outputs (other updater tests) skips it.
+        if (!this._buildInjected || this._outputsInjected) {
+          const missing = (this.expectedBuildOutputs ?? []).filter((rel) => {
+            try { return fs.statSync(path.join(this.staging, rel)).size <= 0; } catch { return true; }
+          });
+          if (missing.length > 0) throw new Error(`the staged build of ${tag} produced none of its expected outputs: ${missing.join(", ")} (#142 integrity check)`);
+          this.log(`staged integrity check passed: ${tag} is on origin/main, package.json matches the tag, and the build produced ${(this.expectedBuildOutputs ?? []).join(", ")}`);
+        }
+      } finally {
+        try { fs.rmSync(stagedTmp, { recursive: true, force: true }); } catch {}
       }
     } catch (e) {
       killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
       this.cleanDir(this.staging);
-      const failing = failingTestName(e.message);
+      // v0.7.7: every piece of staged output below (the failing test, the
+      // failing line, the integrity message, the saved log) is redacted with
+      // the journal's redact() before it reaches a log, broadcast or file.
+      const failingRaw = failingTestName(e.message);
+      const failing = failingRaw === null ? null : redactText(failingRaw);
       const outFile = path.join(path.dirname(this.stateFile), `staging-run-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
-      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, e.message ?? ""); } catch {}
-      this.log(`${tag} failed build/tests in staging; staying on ${current}${failing ? ` (failing test: ${failing})` : ""}; output saved to ${outFile}`);
-      const reason = failing ? `staged tests failed: ${failing} (full output: ${outFile})` : `staged build/tests failed (full output: ${outFile})`;
-      return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile };
+      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, redactText(e.message ?? "")); } catch {}
+      // #142 (5): count the failed staging for this tag; the cap (checked at
+      // the top of the next check) stops retrying it until a newer tag
+      // appears or the owner asks.
+      this.stagingAttempts[tag] = (this.stagingAttempts[tag] ?? 0) + 1;
+      this.log(`${tag} failed its staged build (attempt ${this.stagingAttempts[tag]} of ${this.maxStagingAttempts}); staying on ${current}${failing ? ` (failing step: ${failing})` : ""}; output saved to ${outFile}`);
+      // #142 round 3: when the failure IS the integrity check, the result's
+      // error names it (the test/v100 assertion matches /expected outputs/
+      // on r.error); every other failure keeps the attempt/output reason.
+      const integrity = /expected outputs/.test(e.message ?? "");
+      // #142 round 4: restore the pre-#142 behaviour (ce55dd1) — a failing
+      // run's broadcast and state name what failed, not just where its log is.
+      // v0.7.7: run() found the first failing line in the FULL output; an
+      // error without it (runOverride, a non-run throw) falls back to the message.
+      const rawFirst = typeof e.firstFailingLine === "string" ? e.firstFailingLine : firstFailingLine(e.message);
+      const firstLine = rawFirst ? redactText(rawFirst) : null;
+      const reason = integrity
+        ? `staged build failed the #142 integrity check: ${redactText(e.message)} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`
+        : `staged build failed${firstLine ? `: ${firstLine}` : ""} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`;
+      return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile, attempts: this.stagingAttempts[tag] };
     }
-    // v0.7.0 Part 2 (#54): the staged build/tests passed HERE. Recorded so a
+    // A successful staging clears the tag's attempt count.
+    delete this.stagingAttempts[tag];
+    // v0.7.0 Part 2 (#54): the staged build passed HERE. Recorded so a
     // later check (this run deferred at the idle wait) can tell a complete,
     // verified staging from a half-built one and reuse it.
     this._stagedRecord = { stagedTag: tag, stagedTestsPassed: true };
-    this.writeState({ result: "INFO", status: "staged", version: tag, reason: `staged and verified ${tag}; waiting for the swap` });
+    this.writeState({ result: "INFO", status: "staged", version: tag, reason: `staged and verified ${tag} (build + integrity check; no tests run on this machine); waiting for the swap` });
     // #69: carry every archive/live-* branch (this run's and any older one)
     // into the staged clone so it survives the swap and stays reachable in the
     // new live install. Never deleted by any later sweep or update.
@@ -1199,8 +1567,26 @@ class Updater {
   }
 }
 
+// #142: the effective update controls from policy (validated shape; a null
+// policy means no pin, no pause, the defaults).
+function policyUpdates(policy) {
+  if (!policy) return {};
+  const out = {};
+  if (policy.runtime?.pin) out.pin = policy.runtime.pin;
+  if (policy.updates?.paused === true) out.paused = true;
+  if (Number.isFinite(policy.updates?.maxStagingAttempts)) out.maxStagingAttempts = policy.updates.maxStagingAttempts;
+  if (Number.isFinite(policy.updates?.diskFloorGB)) out.diskFloorGB = policy.updates.diskFloorGB;
+  return out;
+}
+
 module.exports = {
   Updater,
+  policyUpdates,
+  EXPECTED_BUILD_OUTPUTS,
+  // #142 (10): exported for the tests (real-output tail-capping; run's
+  // failure message is pinned by test/v142-staging-safe-test.test.ts).
+  tailOutput,
+  run,
   parseVersion,
   compareVersions,
   latestReleaseTag,
@@ -1209,6 +1595,7 @@ module.exports = {
   cleanEnv,
   systemNode,
   failingTestName,
+  firstFailingLine,
   killTree,
   lowerPriority,
   asideFolders,
@@ -1242,14 +1629,23 @@ module.exports = {
       fs.rmSync(staging, { recursive: true, force: true });
       throw new Error(`tag ${tag} has package.json version ${staged}; refusing (tag and version must match)`);
     }
-    // #100: the same lighter staged run as the updater's own check — the
-    // release's TARGETED smoke suite (setup + a few files through
-    // AB_TEST_FILES), never the full 467-test suite inside a workspace
-    // install. The lead runs the full suite before the tag.
-    const smokeEnv = { ...cleanEnv(), AB_TEST_FILES: SMOKE_TEST_FILES.join(path.delimiter) };
-    for (const [cmd, args] of build ?? [["npm", ["run", "setup"]], ["npm", ["test"]]]) {
+    // #142 (owner ruling, 2026-11-01: "You shouldn't be running tests on
+    // other machines. These are live machines writing code and being used for
+    // business."): NO test of any kind runs on the install target — not
+    // here, not in the updater's staging. installRuntime builds (npm run
+    // setup) and checks the expected build outputs; the full test suite runs
+    // once in the dev workspace before the tag, and workspaces only install.
+    const buildEnv = { ...cleanEnv() };
+    for (const [cmd, args] of build ?? [["npm", ["run", "setup"]]]) {
       const realCmd = cmd === "node" ? systemNode() : cmd;
-      await runFn(realCmd, args, { cwd: staging, env: smokeEnv, lowPriority: true });
+      await runFn(realCmd, args, { cwd: staging, env: buildEnv, lowPriority: true });
+    }
+    const missing = INSTALL_RUNTIME_OUTPUTS.filter((rel) => {
+      try { return fs.statSync(path.join(staging, rel)).size <= 0; } catch { return true; }
+    });
+    if (missing.length > 0) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw new Error(`the install of ${tag} produced none of its expected outputs: ${missing.join(", ")} (#142 integrity check; installRuntime installs the workspace runtime, not the editor extension)`);
     }
     fs.mkdirSync(path.dirname(home), { recursive: true });
     fs.renameSync(staging, home);

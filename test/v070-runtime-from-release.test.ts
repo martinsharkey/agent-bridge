@@ -13,6 +13,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { execFileSync } from "node:child_process";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,7 +30,7 @@ function git(cwd: string, ...args: string[]) {
  * the updater's staged build/test path (npm run setup, npm test) runs offline.
  */
 function releaseOrigin(version = "0.6.8"): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-origin-"));
+  const base = mkdtemp("ab-rfr-origin-");
   const origin = path.join(base, "origin.git");
   const work = path.join(base, "work");
   git(base, "init", "-q", "--bare", "-b", "main", origin);
@@ -47,7 +49,7 @@ function releaseOrigin(version = "0.6.8"): string {
 
 /** A temp HOME holding a legacy v0.6.x install at ~/.agent-bridge. */
 function legacyHome(version = "0.6.7"): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-home-"));
+  const home = mkdtemp("ab-rfr-home-");
   const bridge = path.join(home, ".agent-bridge");
   fs.mkdirSync(path.join(bridge, "server", "build"), { recursive: true });
   fs.mkdirSync(path.join(bridge, "cli"), { recursive: true });
@@ -59,7 +61,7 @@ function legacyHome(version = "0.6.7"): string {
 
 /** A workspace set up the v0.6.x way: init marker, hosts recorded, configs pointing at HOME. */
 function legacyWorkspace(home: string): string {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-mig-"));
+  const ws = mkdtemp("ab-rfr-mig-");
   fs.mkdirSync(path.join(ws, ".agent-bridge"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".agent-bridge", "init.json"), JSON.stringify({ bridgeVersion: "0.6.7", hosts: ["claude-code", "zoo"], at: new Date().toISOString(), via: "init" }));
   fs.writeFileSync(path.join(ws, ".agent-bridge", "policy.json"), JSON.stringify({ workspace: "mig", initHosts: ["claude-code", "zoo"] }));
@@ -81,7 +83,7 @@ describe("v0.7.0 (brief v070-runtime-from-release): a fresh workspace's runtime 
   it("with a legacy HOME install, a fresh workspace's init installs the release tag from the origin, not the HOME copy", () => {
     const home = legacyHome("0.6.7");
     const origin = releaseOrigin("0.6.8");
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-ws-"));
+    const ws = mkdtemp("ab-rfr-ws-");
     const env = { ...process.env, HOME: home, USERPROFILE: home, AGENT_BRIDGE_ORIGIN: origin } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
     const r = runCli(["init", ws, "--hosts", "zoo"], env);
@@ -121,10 +123,10 @@ describe("v0.7.0 (brief v070-runtime-from-release): a fresh workspace's runtime 
 
   it("with no reachable release tag, init exits non-zero with a message naming the missing release", () => {
     const home = legacyHome("0.6.7");
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-empty-"));
+    const base = mkdtemp("ab-rfr-empty-");
     const emptyOrigin = path.join(base, "empty.git");
     git(base, "init", "-q", "--bare", "-b", "main", emptyOrigin);
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-rfr-ws2-"));
+    const ws = mkdtemp("ab-rfr-ws2-");
     const env = { ...process.env, HOME: home, USERPROFILE: home, AGENT_BRIDGE_ORIGIN: emptyOrigin } as Record<string, string>;
     delete env.VSCODE_EXTENSIONS_DIR;
     const r = runCli(["init", ws, "--hosts", "zoo"], env);

@@ -10,6 +10,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -57,14 +59,19 @@ class FakeZoo extends EventEmitter {
   // corpora/vendor/zoo-code/observed/approve-buttons-3.93.md).
   async pressPrimaryButton() { this.primaryPresses++; }
   async pressSecondaryButton() { this.secondaryPresses++; }
-  say(taskId: string, say: string, text: string) { this.emit("message", { taskId, message: { type: "say", say, text } }); }
-  ask(taskId: string, ask: string, text = "") { this.emit("message", { taskId, message: { type: "ask", ask, text } }); }
+  // Zoo ui messages carry a ts (epoch ms) set when the message is created
+  // (observed Zoo 3.91 bundle, corpora/vendor/zoo-code/observed/
+  // delegation-events-3.91.md). The "moved on" say in the changed-prompt
+  // test uses it: the doorbell's #97 rule keeps a pending approval only
+  // when a clearing message's ts is older than the ask's (or it has none).
+  say(taskId: string, say: string, text: string, ts = Date.now()) { this.emit("message", { taskId, message: { type: "say", say, text, ts } }); }
+  ask(taskId: string, ask: string, text = "", ts = Date.now()) { this.emit("message", { taskId, message: { type: "ask", ask, text, ts } }); }
 }
 
 // Notifications shown by the fake editor (owner notifications, #55).
 let shown: Array<{ kind: string; text: string; actions: string[] }> = [];
 function setup() {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-v066-"));
+  const ws = mkdtemp("ab-v066-");
   fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
   const zoo = new FakeZoo();
@@ -95,7 +102,7 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
   let current: any;
   const savedHome = process.env.AGENT_BRIDGE_HOME;
   before(() => {
-    process.env.AGENT_BRIDGE_HOME = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ab-home-")), "bridge-home");
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-"), "bridge-home");
     // Short approval alert (default 20 s) so the whole file stays inside the
     // per-file test timeout on Node 20, where these tests run serially.
     process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = "500";
@@ -199,7 +206,7 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
       await sleep(300);
       assert.strictEqual(h.zoo.primaryPresses, 0, "nothing is pressed on a stale hash");
       // A gone prompt is NOT APPLIED too.
-      h.zoo.emit("message", { taskId: "task-1", message: { type: "say", say: "text", text: "moved on" } });
+      h.zoo.emit("message", { taskId: "task-1", message: { type: "say", say: "text", text: "moved on", ts: Date.now() } });
       await sleep(200);
       const r2 = h.mb.decideApproval(h.ws, "claude", req.id, "approve", sha256("command:npm run danger"), "");
       assert.strictEqual(r2.applied, false);

@@ -23,6 +23,8 @@ import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp } from "./helpers/temp-dir.js";
 import { createRequire } from "node:module";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 
@@ -66,7 +68,7 @@ describe("#110: the front advertises exactly the bridge's tools", () => {
     // must really run, so the seeded runtime carries this tree's own built
     // server: the whole server/build directory plus the SDK, zod and yaml the
     // build resolves through server/node_modules.
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-b110-"));
+    const ws = mkdtemp("ab-b110-");
     const version = seedRuntime(ws);
     const runtime = path.join(ws, ".agent-bridge", "runtime", version);
     fs.cpSync(path.join(root, "server", "build"), path.join(runtime, "server", "build"), { recursive: true });
@@ -93,7 +95,7 @@ describe("#110: the front advertises exactly the bridge's tools", () => {
     // finding must still FAIL (the tool must be re-allowed), but say WHO
     // removed it: a host always-allow toggle (Zoo's updateServerToolList),
     // with the repair noted, never a bridge fault.
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-b110-doc-"));
+    const ws = mkdtemp("ab-b110-doc-");
     fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
     fs.writeFileSync(
       path.join(ws, ".roo", "mcp.json"),
@@ -134,7 +136,7 @@ describe("#109: the registry backlog.md entry matches what 1.55.3 ships", () => 
   });
 
   it("init writes the corrected backlog.md entry into host configs", () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-b109-init-"));
+    const ws = mkdtemp("ab-b109-init-");
     seedRuntime(ws);
     const r = runCli(ws, ["init", "--hosts", "claude-code,zoo"], { AGENT_BRIDGE_NPM_INSTALL: fakeNpmInstallModule, AB_V073_INSTALLS: "" });
     assert.strictEqual(r.code, 0, r.out);
@@ -161,7 +163,7 @@ describe("#109: the registry backlog.md entry matches what 1.55.3 ships", () => 
     // npm (which lays out cli.js exactly where `npm install --prefix` puts
     // it), then every arg of the catalog entry that names a file must exist
     // on disk in that installed layout.
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ab-b109-file-"));
+    const ws = mkdtemp("ab-b109-file-");
     seedRuntime(ws);
     const r = runCli(ws, ["init", "--hosts", "zoo"], { AGENT_BRIDGE_NPM_INSTALL: fakeNpmInstallModule, AB_V073_INSTALLS: "" });
     assert.strictEqual(r.code, 0, r.out);

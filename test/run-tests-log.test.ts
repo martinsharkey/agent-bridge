@@ -16,13 +16,15 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+// #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
+import { mkdtemp, shortDir } from "./helpers/temp-dir.js";
 import { fileURLToPath } from "node:url";
 import { parseTestSummary, resolveLogPath, runTestFiles, summaryLines } from "../scripts/run-tests.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 test("resolveLogPath: relative paths resolve against the package root, folders are made", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ab-log-"));
+  const tmp = mkdtemp("ab-log-");
   const rel = path.relative(root, path.join(tmp, "nested", "gate.txt"));
   const abs = resolveLogPath(rel, { root });
   assert.equal(abs, path.resolve(root, rel));
@@ -80,7 +82,7 @@ test("summaryLines: output with no summary lines still names the node version", 
 });
 
 test("the runner writes its own log and still prints the summary (real entry point)", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ab-log-"));
+  const tmp = mkdtemp("ab-log-");
   const log = path.join(tmp, "gate.txt");
   // A deliberately failing one-file suite through the runner's own function:
   // the exit code stays non-zero AND the log still gets written with the failure.
@@ -100,10 +102,23 @@ test("the runner writes its own log and still prints the summary (real entry poi
   // under the shell this call's own paths are quoted (the runner's inner npx call is not; #100 note).
   const win = process.platform === "win32";
   const q = (s: string) => (win ? `"${s}"` : s);
-  const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", q(root), "test", "--", "--log", q(logArg)], {
+  // #113 round 2: the CLI child must be a genuine TOP-LEVEL run. Under the
+  // #113 outer runner this process carries AGENT_BRIDGE_NESTED_RUNNER=1 and
+  // a TMPDIR pointing at the OUTER run's per-run folder; a child that kept
+  // either would judge the outer run's in-flight folders. Strip both and
+  // give the run its own isolated base. #142 round 3: AGENT_BRIDGE_TEST_RUN
+  // (the runner's own child marker) is stripped too — with it inherited, the
+  // child's runner would refuse to start.
+  const { AGENT_BRIDGE_NESTED_RUNNER, AGENT_BRIDGE_TEST_RUN, TMPDIR, TMP, TEMP, ...topEnv } = process.env;
+  // #142 round 4: `npm test` is the integrity check only; the runner's real
+  // entry point is `npm run test:full`.
+  // v0.7.7: the child's base is a SHORT tracked folder (shortDir) — a base
+  // under this test's TMPDIR (the outer per-run folder) is too long for tsx's
+  // pipe, and the runner now refuses instead of falling back.
+  const rr = spawnSync(win ? "npm.cmd" : "npm", ["--prefix", q(root), "run", "test:full", "--", "--log", q(logArg)], {
     cwd: tmp,
     encoding: "utf8",
-    env: { ...process.env, AB_TEST_FILES: pass },
+    env: { ...topEnv, AB_TEST_FILES: pass, AGENT_BRIDGE_TEST_TMP: shortDir("lg") },
     shell: win,
   });
   assert.equal(rr.status, 0, `runner exit 0, stdout: ${rr.stdout?.slice(-500)} stderr: ${rr.stderr?.slice(-500)}`);

@@ -1,5 +1,7 @@
 # Release claim: v0.6.1 (hotfix)
 
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 **Claimed by:** bob-briefcase, 2026-10-26, on the owner's instruction (relayed by opstrading, verbatim): "Ok ask the Bob briefcase to fix that urgently."
 
 | Issue | Change |

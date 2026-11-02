@@ -59,6 +59,24 @@ function classifyUpdateBroadcast(text) {
   return null;
 }
 
+/**
+ * The palette line for a manual update check's result, or undefined for a
+ * status that shows none. v0.7.7 round 6 (review, LOW): "above-pin" (the
+ * install is newer than runtime.pin) has its own line; it used to share
+ * "pinned"'s, which said the newest RELEASE was above the pin.
+ */
+function updateCheckMessage(r, home) {
+  return { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
+    "staging-failed": `Update ${r.latest} failed its staged build (attempt ${r.attempts ?? "?"}); staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
+    "staging-capped": `Update ${r.latest} failed its staging ${r.attempts} times; not retried until a newer tag appears or you ask again.`,
+    "disk-floor": `Update ${r.latest} not staged: free disk is below the floor. Free space and try again.`,
+    "updates-paused": "Updates are paused by policy (updates.paused); nothing is fetched or staged.",
+    "pinned": `Newest release ${r.latest} is above the policy runtime.pin ${r.pin}; staying on ${r.current}.`,
+    "above-pin": `The installed ${r.current} is above the policy runtime.pin ${r.pin}; nothing is staged and the updater never downgrades. Set the pin to ${r.current} or remove it.`,
+    "pin-missing": `The policy runtime.pin ${r.pin} names no release tag; nothing staged, staying on ${r.current}.`,
+    "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+}
+
 /** #55: one editor notification per owner-level event, with one action each.
  * Grounded in corpora/vendor/vscode/vscode-api.d.ts.md:11288-11306
  * (showInformationMessage(message, ...items) -> Thenable<item|undefined> on
@@ -85,7 +103,7 @@ function notifyOwner(kind, text, action, command) {
  * @property {Record<string, { current?: {
  *   msgId: string; taskId: string; childTaskId?: string;
  *   waitingSince?: number; question?: string;
- *   pendingApproval?: { kind: string; detail: string } | null;
+ *   pendingApproval?: { kind: string; detail: string; askTs: number } | null;
  *   approvalSince?: number | null; lastAt?: number;
  * } }>} seats
  */
@@ -165,6 +183,11 @@ async function start(ctx) {
   const registryFor = (w) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(w)?.hosts);
 
   // --- C (#32): self-heal on activation, on the workspace the shim chose ----
+  // #119 (owner ruling, 2026-11-01): the same activation self-heal also
+  // repairs hooks — repoints stale agent-bridge hook commands at the
+  // workspace runtime CLI and restores missing ones. The updater runs the
+  // identical repair after a swap (updater.js post-swap: `session-start`,
+  // which is runFix), so activation and update converge on the same hooks.
   let healRoot = ws;
   const serverEntryFor = (host) => {
     // Same shape the CLI writes. v0.6.8 (#53): one copy per workspace — the
@@ -215,6 +238,41 @@ async function start(ctx) {
   if (healed.length > 0) {
     out.appendLine(`self-heal: restored agent-bridge entries in ${ws}: ${healed.join(", ")}`);
     try { mb.sendMessage(ws, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch {}
+  }
+  // #119: the hook repair — the same writer the CLI's doctor --fix uses
+  // (writeHostHooks through runFix). The doorbell cannot import the CLI's
+  // module, so it runs the runtime's own CLI with `doctor --fix`, which
+  // repairs configs AND hooks, then reports only the hook-relevant lines.
+  // Runs on every activation and after a swap (the updater's post-swap
+  // session-start), converging on the workspace runtime CLI hooks.
+  try {
+    // `home` is resolved later in start(); resolve the runtime home here the
+    // same way the updater's runtimeHome does: <ws>/.agent-bridge/runtime/<this release>.
+    const thisVersion = (() => { try { return require("./package.json").version; } catch { return null; } })();
+    const healHome = process.env.AGENT_BRIDGE_HOME || (thisVersion ? path.join(ws, ".agent-bridge", "runtime", thisVersion) : null);
+    const cliPath = healHome && fs.existsSync(path.join(healHome, "cli", "agent-bridge.mjs"))
+      ? path.join(healHome, "cli", "agent-bridge.mjs")
+      : null;
+    if (cliPath) {
+      const { spawn } = require("node:child_process");
+      await new Promise((resolve) => {
+        const p = spawn(process.execPath, [cliPath, "--workspace", ws, "doctor", "--fix"], { stdio: ["ignore", "pipe", "pipe"], env: process.env });
+        let buf = "";
+        p.stdout?.on("data", (d) => { buf += String(d); });
+        p.stderr?.on("data", (d) => { buf += String(d); });
+        p.on("error", () => resolve());
+        p.on("close", () => {
+          for (const line of buf.split("\n")) {
+            if (/hooks restored|hook\(s\) missing|hooks-runtime/.test(line)) out.appendLine(`self-heal (hooks): ${line.trim()}`);
+          }
+          resolve();
+        });
+        // The repair must never block activation for long.
+        setTimeout(resolve, 30000).unref?.();
+      });
+    }
+  } catch (e) {
+    out.appendLine(`hooks self-heal failed: ${e && e.message ? e.message : e}`);
   }
   const registry = registryFor(ws);
   const policy = policyFor(ws);
@@ -533,6 +591,35 @@ async function start(ctx) {
       }
       return decideProvided;
     }
+    // #62 (v0.7.7): the effective command list's hash applied to the worker
+    // during THIS doorbell's lifetime. In memory on purpose: every doorbell
+    // start applies the list again; within one lifetime an unchanged hash is
+    // skipped.
+    // v0.7.7 round 6 (review, LOW): does Zoo keep a startNewTask
+    // configuration for later tasks? Per the vendor notes, yes — it is not
+    // per-task. createTask passes it to contextProxy.setValues and writes
+    // allowedCommands/deniedCommands to the editor's GLOBAL setting
+    // (corpora/vendor/zoo-code/observed/command-policy-3.91.md:30, setValues
+    // at :42); extension-api-3.91.md:14 records the configuration as
+    // "persisted into the user's settings". At activation Zoo copies that
+    // setting into its global state only when the state's list is empty
+    // (command-policy-3.91.md:12). The notes do NOT show that the list in
+    // force after a reload is the one this doorbell last applied (the owner
+    // or another window can change Zoo's lists in between), so the record on
+    // disk — written when a task applied the list — is not proof after a
+    // restart. On every doorbell start it is marked appliedThisStart: false;
+    // doctor (server/src/doctor.ts checkCommandPolicy) reports the list as
+    // not yet applied until the next task applies it and sets it true.
+    let appliedCommandsHash = null;
+    {
+      const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
+      try {
+        const rec = JSON.parse(fs.readFileSync(appliedFile, "utf8"));
+        if (rec && rec.appliedThisStart !== false) {
+          fs.writeFileSync(appliedFile, JSON.stringify({ ...rec, appliedThisStart: false }) + "\n");
+        }
+      } catch { /* no record (nothing applied yet) or unreadable: doctor already reports not applied */ }
+    }
 
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
@@ -768,7 +855,10 @@ async function start(ctx) {
         else await api.pressSecondaryButton();
         log(`pressed ${dec.decision} for request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
         current.pendingApproval = null;
-        current.approvalPressedAt = Date.now();
+        // #97 (seen live, 2026-11-01 20:52): the press ends the wait. Clearing
+        // waitingSince too stops the approval-notify tick firing a "not
+        // captured" alert milliseconds after every press.
+        current.waitingSince = null;
         current.approvalNotified = false;
         recordPendingApproval();
         try {
@@ -785,36 +875,120 @@ async function start(ctx) {
     const jr = (kind, input) => {
       try { mb.appendJournal(ws, SEAT, { kind, source: "bridge", ...input }); } catch {}
     };
-    on("message", ({ taskId, message }) => {
-      if (!current || !isTracked(taskId) || !message) return;
-      if (message.partial) {
-        current.lastAt = Date.now();
-        if (current.pendingApproval) {
-          current.pendingApproval = null;
-          current.approvalSince = null;
-          current.waitingSince = null;
-          current.approvalNotified = false;
-          recordPendingApproval();
-          log(`pending approval cleared: task ${taskId} is streaming output (host answered the ask itself)`);
-        }
-        return;
-      }
-      current.lastAt = Date.now();
-      current.stallNotified = false;
-      // #48: the last non-partial message text seen for the task — the
-      // fallback alert names it when no ask was captured.
-      if (message.text) current.lastSeenText = String(message.text);
-      if (message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)) {
+    // #97: the ask kinds whose prompt is a human approval (the same list the
+    // message handler records, named once here so every #97 path shares it).
+    const APPROVAL_ASKS = ["tool", "command", "use_mcp_server", "browser_action_launch"];
+    // #97: record a message (event or ui-log read) as the pending approval.
+    // The ask's own ts (epoch ms) is recorded with it: Zoo ui messages carry
+    // a ts set when the message is created (observed Zoo 3.91
+    // dist/extension.js, corpora/vendor/zoo-code/observed/
+    // delegation-events-3.91.md: a say is pushed as {type:"say",...,
+    // ts:Date.now()}, and the message event forwards that stored object).
+    // Only a non-ask message with a ts GREATER than this askTs may clear the
+    // record — partial or not (see the message handler).
+    function recordApprovalAsk97(message) {
+      const wasPending = Boolean(current.pendingApproval);
+      current.pendingApproval = {
+        kind: message.ask,
+        detail: message.text ?? "",
+        askTs: typeof message.ts === "number" ? message.ts : Date.now(),
+      };
+      if (!wasPending) {
+        current.approvalSince = Date.now();
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
-      const wasPending = Boolean(current.pendingApproval);
-      current.pendingApproval =
-        message.type === "ask" && ["tool", "command", "use_mcp_server", "browser_action_launch"].includes(message.ask)
-          ? { kind: message.ask, detail: message.text ?? "" }
-          : null;
-      if (current.pendingApproval && !wasPending) current.approvalSince = Date.now();
-      if (!current.pendingApproval) current.approvalSince = null;
       recordPendingApproval();
+    }
+    // #97 (seen live, 2026-11-01): the message event can miss an approval ask
+    // — after a decide-approve the NEXT ask goes unrecorded, and sometimes the
+    // first ask of a task does too, while the ask IS the task's last ui
+    // message. While a tracked task waits with no pendingApproval, re-read its
+    // ui messages through the host API (getTaskUiMessages / getTaskMessages,
+    // feature-detected — observed Zoo API, docs/zoo-api-observed.md O8 shows
+    // the task's ui messages are loadable per task) and record an
+    // approval-kind ask as the last message.
+    // NOTE (checked 2026-11-01): the installed Zoo 3.93 extension
+    // (dist/extension.js) exposes NEITHER getTaskUiMessages NOR
+    // getTaskMessages, so on real Zoo 3.93 this path never runs — it is kept
+    // behind the feature check below for a host that does expose one.
+    async function recaptureAsk97() {
+      if (!current || !current.taskId || current.pendingApproval || current.question) return;
+      let msgs;
+      try {
+        if (typeof api.getTaskUiMessages === "function") msgs = await api.getTaskUiMessages(current.taskId);
+        else if (typeof api.getTaskMessages === "function") msgs = await api.getTaskMessages(current.taskId);
+      } catch { return; }
+      if (!Array.isArray(msgs) || msgs.length === 0) return;
+      const last = msgs[msgs.length - 1];
+      if (!last || last.type !== "ask" || !APPROVAL_ASKS.includes(last.ask)) return;
+      recordApprovalAsk97(last);
+      if (!current.waitingSince) current.waitingSince = Date.now();
+      log(`recaptured a missed approval ask for task ${current.taskId} from the ui log (${last.ask})`);
+    }
+    on("message", ({ taskId, message }) => {
+      if (!current || !isTracked(taskId) || !message) return;
+      current.lastAt = Date.now();
+      // #97: an approval-kind ask is recorded even while its text is still
+      // streaming (partial) — the ask itself is the wait, and a partial ask
+      // was previously ignored outright (one recorded miss).
+      const isApprovalAsk = message.type === "ask" && APPROVAL_ASKS.includes(message.ask);
+      // #97 follow-up (seen live, 2026-11-01): stallNotified is NOT reset on
+      // every message any more — that re-sent the "possibly stuck" lease
+      // note on every message while a pendingApproval was wrongly held. It
+      // is reset only when pendingApproval is cleared or replaced by a
+      // different ask, or when the step really advances with no approval
+      // pending (which the lease block below decides).
+      // #48: the last non-partial message text seen for the task — the
+      // fallback alert names it when no ask was captured.
+      if (!message.partial && message.text) current.lastSeenText = String(message.text);
+      if (isApprovalAsk) {
+        const prev = current.pendingApproval;
+        recordApprovalAsk97(message);
+        // A different ask replaces the wait — kind, detail AND askTs are
+        // rewritten together, so the hash check always sees the current
+        // record. The lease note may fire once for the new wait too.
+        if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
+          current.stallNotified = false;
+        }
+      } else {
+        // #97 (v0.7.7, final rule): ANY non-ask message — partial or not —
+        // clears the pending approval when its own ts is GREATER than the
+        // ask's. The output of a command the host auto-approved starts
+        // AFTER the ask, so its ts is newer and it must clear (#29's false
+        // alerts were exactly that partial output). A message with ts <=
+        // the ask's started BEFORE the ask (Zoo keeps streaming partials of
+        // such messages long after the ask was recorded, seen live
+        // 2026-11-01 20:52) and never clears it. A message with no ts
+        // cannot clear either (fail-safe, logged once per task);
+        // taskActive still clears. Zoo ui messages carry a ts (epoch ms)
+        // set when the message is created — observed Zoo 3.91
+        // dist/extension.js, corpora/vendor/zoo-code/observed/
+        // delegation-events-3.91.md ({type:"say",...,ts:Date.now()}, and
+        // the message event forwards that stored object). This replaces the
+        // press-race time window (AGENT_BRIDGE_PRESS_RACE_MS, 6a3d875):
+        // there is no window left to expire.
+        if (current.pendingApproval) {
+          const msgTs = typeof message.ts === "number" ? message.ts : null;
+          const askTs = current.pendingApproval.askTs;
+          if (msgTs === null) {
+            if (!current.noTsClearLogged) {
+              current.noTsClearLogged = true;
+              log(`pending approval kept: task ${taskId} message carries no ts, so it cannot clear the recorded ask (#97 fail-safe)`);
+            }
+          } else if (msgTs <= askTs) {
+            log(`pending approval kept: task ${taskId} output predates the recorded ask (ts ${msgTs} <= ask ts ${askTs}, #97)`);
+          } else {
+            current.pendingApproval = null;
+            current.approvalSince = null;
+            current.stallNotified = false; // the wait ended: the lease may note a new one
+            recordPendingApproval();
+          }
+        } else {
+          // Progress with no approval pending re-arms the lease note (the
+          // lease block below decides whether it is really stalled).
+          current.stallNotified = false;
+        }
+      }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
       if (message.type === "ask" && message.ask === "followup" && !current.question) {
@@ -1021,6 +1195,12 @@ async function start(ctx) {
             }
           } catch {}
           await applyDecision();
+          // #97: re-read the task's ui messages for a missed approval ask
+          // (the live failure: the ask is in the host's own task log but the
+          // message event never reached the doorbell). Recaptured here on
+          // every periodic check that sees the request waiting with no
+          // pendingApproval, and before the not-captured alert below.
+          await recaptureAsk97();
           // #108: the watchdog checks progress before the approval wait, so
           // both alerts can quote the same prompt.
           runWatchdog();
@@ -1063,7 +1243,11 @@ async function start(ctx) {
                   log(`lease: possibly stuck note sent for ${current.msg.id} (${why})`);
                 } catch {}
               }
-            } else if (!stalled) {
+            } else if (!stalled && !current.pendingApproval) {
+              // #97 follow-up: only a real step advance with NO approval
+              // pending re-arms the lease note. While a wait is pending,
+              // stallNotified is reset only by the message handler when the
+              // wait is cleared or replaced by a different ask.
               current.stallNotified = false;
             }
           }
@@ -1106,6 +1290,7 @@ async function start(ctx) {
         // told to name the worktree instead.
         const layout98 = mb.gitLayout ? mb.gitLayout(ws) : null;
         let pin98 = null; // the worktree the request names, when it names one
+        let pinMain98 = layout98 ? layout98.main : null; // that worktree's own main checkout
         if (layout98) {
           // The policy read here is the same file the worker instructions
           // come from below; unset git means "not none", so the guard holds.
@@ -1118,8 +1303,14 @@ async function start(ctx) {
           const has98 = typeof mb.containsPath === "function" ? mb.containsPath : containsPath98;
           const namesMain = has98(next.body, layout98.main);
           const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
+          // #135: a worktree of a NESTED clone inside the workspace is not in
+          // the workspace repo's list; git resolves it to its own repo.
+          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body) : null;
           if (namedWorktree) {
             pin98 = namedWorktree;
+          } else if (nested135) {
+            pin98 = nested135.worktree;
+            pinMain98 = nested135.main;
           } else if (namesMain && pol98WorkerGit !== "none") {
             try {
               mb.replyTo(ws, SEAT, next.id,
@@ -1144,8 +1335,13 @@ async function start(ctx) {
         // the pin states the worktree AND the main checkout it must never run
         // in, so the model cannot read "work in the workspace" as permission
         // to run git in the main folder.
+        // #135: a nested clone's worktree has two main checkouts to stay out
+        // of — the workspace's (the owner's uncommitted work) and the clone's.
+        const mains98 = pin98 && pinMain98 !== layout98.main
+          ? `the main checkouts (${layout98.main} and ${pinMain98})`
+          : `the main checkout (${pinMain98})`;
         const pin98Text = pin98
-          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, the main checkout (${layout98.main}); the owner's uncommitted work lives there. `
+          ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, ${mains98}; the owner's uncommitted work lives there. `
           : "";
         // #95: every worker task preamble points at the generated GUIDE — the
         // workspace's tools (the board), the rules and the ADLC process — so a
@@ -1169,20 +1365,23 @@ async function start(ctx) {
         // this workspace's own policy additions — through startNewTask's
         // configuration, never setConfiguration (which re-saves the provider
         // profile; corpora/vendor/zoo-code/observed/command-policy-3.91.md).
-        // Only in a workspace whose bridge provides decide (rulebook §1), and
-        // only when the policy's hash changed since the last application.
+        // Only in a workspace whose bridge provides decide (rulebook §1) and
+        // whose policy has command lists. v0.7.7 (#62): ONE hash — the
+        // effective list's — is both recorded (applied-commands-<seat>.json,
+        // which doctor compares against the same effective hash) and compared
+        // (appliedCommandsHash, this doorbell lifetime's). Before, the skip
+        // compared the POLICY hash with the recorded EFFECTIVE hash (never
+        // equal), and the record on disk outlived the reload that drops the
+        // worker's in-memory list, so a reloaded worker never got it back.
         const appliedFile = path.join(ws, ".agent-bridge", `applied-commands-${SEAT}.json`);
-        let appliedHash;
-        try { appliedHash = JSON.parse(fs.readFileSync(appliedFile, "utf8")).hash; } catch {}
         let cmdHash;
         let configuration = {};
-        const policyHash = mb.commandsHash(pol);
-        if (policyHash && workspaceHasDecide() && policyHash !== appliedHash) {
+        if (mb.commandsHash(pol) && workspaceHasDecide()) {
           try {
             const shared = mb.loadApprovedCommands(__dirname);
             const eff = mb.effectiveCommands(shared, pol.workers.commands);
             cmdHash = createHash("sha256").update(JSON.stringify({ allow: eff.allow, deny: eff.deny })).digest("hex");
-            if (cmdHash !== appliedHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
+            if (cmdHash !== appliedCommandsHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
           } catch (e) { log(`approved worker commands not applied: ${e && e.message ? e.message : e}`); }
         }
         current.taskId = await api.startNewTask({ configuration, text });
@@ -1190,8 +1389,9 @@ async function start(ctx) {
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
         if (configuration.allowedCommands) {
+          appliedCommandsHash = cmdHash;
           try {
-            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString() }) + "\n");
+            fs.writeFileSync(appliedFile, JSON.stringify({ hash: cmdHash, at: new Date().toISOString(), appliedThisStart: true }) + "\n");
             mb.appendAudit(ws, { event: "command-policy-applied", seat: SEAT, hash: cmdHash, allow: configuration.allowedCommands.length, deny: configuration.deniedCommands.length });
             mb.sendMessage(ws, SEAT, "*", `COMMAND POLICY APPLIED to ${SEAT} (${product}): ${configuration.allowedCommands.length} allowed, ${configuration.deniedCommands.length} denied (effective list ${cmdHash.slice(0, 8)})`, { subject: "command-policy" });
             log(`applied the effective command list ${cmdHash.slice(0, 8)} to ${product}`);
@@ -1540,8 +1740,18 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
       return busy;
     } catch { return []; }
   };
+  // #142 (owner ruling, 2026-11-01): the updater honours the workspace
+  // policy — runtime.pin stages nothing past the pin, updates.paused stops
+  // every check before any fetch, and the retry cap / disk floor defaults
+  // come from updates.maxStagingAttempts / updates.diskFloorGB when set.
+  // #142 round 4 (review, HIGH): a getter, not a one-time read — the updater
+  // re-reads the policy at the start of every check, so a pause takes effect
+  // without a reload, and gets loadPolicy's full result (not policyFor's
+  // undefined-on-error) so an invalid policy.json pauses updates instead of
+  // silently dropping pause/pin/cap/floor.
   const updater = new Updater({
     home,
+    ...(ws ? { policyGetter: () => mb.loadPolicy(ws) } : {}),
     log: (s) => out.appendLine(`[${new Date().toISOString()}] ${s}`),
     isIdle: () => doorbells.every((d) => d.isIdle()),
     workspaces: () => (ws ? [ws] : []),
@@ -1596,9 +1806,7 @@ function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
     const r = await updater.check();
     out.appendLine(`[${new Date().toISOString()}] update check: ${JSON.stringify(r)}`);
     if (manual) {
-      const msg = { "up-to-date": `Agent Bridge is up to date (${r.current}).`, "no-releases": "No release tags found on the remote.",
-        "staging-failed": `Update ${r.latest} failed its tests; staying on ${r.current}.`, "another-window-updating": "Another window is already updating.",
-        "deferred-busy": `Update ${r.latest} deferred; a doorbell task is open.`, "not-a-git-install": `${home} is not a git clone; cannot self-update.`, "error": `Update check failed: ${r.error}` }[r.status];
+      const msg = updateCheckMessage(r, home);
       if (msg) vscode.window.showInformationMessage(msg);
     }
     return r;
@@ -1738,4 +1946,5 @@ module.exports = {
   _notifyOwner: notifyOwner,
   _ownerNotified: ownerNotified,
   _classifyUpdateBroadcast: classifyUpdateBroadcast,
+  _updateCheckMessage: updateCheckMessage,
 };

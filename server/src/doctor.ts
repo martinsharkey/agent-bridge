@@ -34,7 +34,7 @@ const require = createRequire(import.meta.url);
 import { isPidAlive, listAgents, doorbellState } from "./mailbox.js";
 // SDK-free (front-state, not front: doctor must load in a tree without
 // server/node_modules — a temp repo, a stripped install).
-import { newestRuntimeRelease, readFrontState, frontStateFile } from "./front-state.js";
+import { newestRuntimeRelease, readFrontState, frontStateFile, cmpVersions } from "./front-state.js";
 export { frontStateFile };
 import { readFileSync } from "node:fs";
 
@@ -50,6 +50,12 @@ import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
 import { configuredHosts, isStray } from "./workspace.js";
+// #119 follow-up (2026-11-01): the ONE shared predicate that decides whether a
+// hook command is an agent-bridge CLI call — used by this checker and by the
+// CLI's writeHostHooks writer alike, so what FAILs here is exactly what the
+// repair replaces (hook-command.ts).
+import { isAgentBridgeHookCommand } from "./hook-command.js";
+export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command.js";
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -295,6 +301,159 @@ export function checkMcpConfigs(
   return ok("mcp-configs", `${entries.length} agent-bridge config(s) resolve: ${[...new Set(entries.map((e) => path.relative(ws, e.file)))].join(", ")}`);
 }
 
+// --- #119: runtime versions in configs and hooks ----------------------------
+
+/**
+ * #119 point 2: every MCP config must point at the NEWEST runtime installed
+ * under .agent-bridge/runtime/ (or exactly at a `runtime.pin` in policy — the
+ * pin is the only way an older version is held). A config on an older runtime
+ * is a downgrade: it is how a stale home CLI's self-heal left the workspace
+ * (issue #119), and it FAILs with the fix. Reuses cmpVersions from
+ * front-state.ts (never a second comparator) and findMcpEntries' registry
+ * shape, comparing the version the config names through a
+ * `/runtime/<version>/` segment against the newest installed folder.
+ */
+export function checkMcpConfigVersions(ws: string, root?: string): CheckResult {
+  const installed = installedRuntimeVersions(ws);
+  if (installed.length === 0) {
+    return ok("mcp-config-versions", "no runtime installed in this workspace; nothing to compare");
+  }
+  const newest = installed[installed.length - 1];
+  const pin = (() => {
+    try {
+      const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+      return pol?.runtime?.pin && /^\d+\.\d+\.\d+$/.test(pol.runtime.pin) ? pol.runtime.pin : null;
+    } catch {
+      return null;
+    }
+  })();
+  const entries = findMcpEntries(ws, root);
+  const stale: string[] = [];
+  for (const e of entries) {
+    const v = runtimeVersionInArgs(e.args);
+    if (!v) continue; // no version segment: a path shape the other checks cover
+    if (pin ? v === pin : v === newest) continue;
+    stale.push(`${path.relative(ws, e.file)} points at runtime ${v} (newest installed ${newest}${pin ? `, runtime.pin ${pin}` : ""})`);
+  }
+  if (stale.length > 0) {
+    const why = pin
+      ? `the pin (${pin}) is the version every config must name`
+      : `holding a workspace at an older release is a policy pin (runtime.pin), never a config edit`;
+    return fail(
+      "mcp-config-versions",
+      `${stale.length} of ${entries.length} agent-bridge config(s) on an older runtime: ${stale.join("; ")}`,
+      `run agent-bridge doctor --fix to repoint every config at runtime ${pin ?? newest}; ${why}`,
+    );
+  }
+  return ok("mcp-config-versions", `${entries.length} config(s) point at runtime ${pin ?? newest} (${pin ? `runtime.pin ${pin}` : "the newest installed"})`);
+}
+
+/**
+ * #119 point 1: every host with a hooksPath must run the workspace runtime's
+ * CLI in its hook commands — the path cliFor() builds,
+ * <workspace>/.agent-bridge/runtime/<newest-or-pin>/cli/agent-bridge.mjs (the
+ * CLI's own variable for its workspace: ${CLAUDE_PROJECT_DIR} for the
+ * claude-code-hooks API, "." for the bob api). A hook running any other
+ * agent-bridge CLI — a stale home copy (0.6.1), an older runtime — FAILs,
+ * naming the hook file and the command: that hook's self-heal runs the OLD
+ * code (the #119 downgrade). The fix is `agent-bridge doctor --fix`, which the
+ * BRIDGE runs (the owner ruling of 2026-11-01: "The bridge changes hooks not
+ * me. I've never changed a hook ever." — the bridge owns the repair, on the
+ * doorbell's activation and after an update, not the owner). Commands that are
+ * not agent-bridge CLI calls are the host's own and are never judged here.
+ */
+export function checkHooksRuntime(ws: string, root?: string): CheckResult {
+  const hosts = workspaceRegistry(ws, root).hosts.filter((h) => h.hooksPath);
+  if (hosts.length === 0) return ok("hooks-runtime", "no host with a hooks file registered here");
+  const installed = installedRuntimeVersions(ws);
+  const target = (() => {
+    if (installed.length === 0) return null;
+    try {
+      const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+      return pol?.runtime?.pin && installed.includes(pol.runtime.pin) ? pol.runtime.pin : installed[installed.length - 1];
+    } catch {
+      return installed[installed.length - 1];
+    }
+  })();
+  const stale: string[] = [];
+  let checked = 0;
+  for (const host of hosts) {
+    const file = path.join(ws, ...host.hooksPath!.split("/"));
+    let cfg: any;
+    try {
+      cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue; // no hooks file: the hooks-missing check covers it
+    }
+    // The variable the CLI's own hook writer uses for this host's workspace
+    // (writeHostHooks): the claude-code-hooks api's documented env var, else a
+    // plain relative path (the api schema value, never a seat).
+    const cliVar = host.api === "claude-code-hooks" ? "${CLAUDE_PROJECT_DIR}" : ".";
+    for (const ev of Object.keys(cfg.hooks ?? {})) {
+      for (const g of cfg.hooks[ev] ?? []) {
+        for (const h of g?.hooks ?? []) {
+          // The shared predicate (hook-command.ts): quoted paths and any
+          // home-variable form count as ours; everything else is skipped.
+          if (!isAgentBridgeHookCommand(h?.command)) continue;
+          checked++;
+          if (target && !h.command.includes(`.agent-bridge/runtime/${target}/cli/agent-bridge.mjs`)) {
+            stale.push(`${host.hooksPath}: "${h.command}" does not run the workspace runtime CLI (${cliVar}/.agent-bridge/runtime/${target}/cli/agent-bridge.mjs)`);
+          }
+        }
+      }
+    }
+  }
+  if (stale.length > 0) {
+    return fail(
+      "hooks-runtime",
+      `${stale.length} hook command(s) run a stale agent-bridge CLI: ${stale.join("; ")}`,
+      "the bridge repairs this itself: `agent-bridge doctor --fix` rewrites every agent-bridge hook to the workspace runtime CLI (the doorbell runs the same repair on activation and after an update)",
+    );
+  }
+  return ok(
+    "hooks-runtime",
+    checked > 0
+      ? `${checked} agent-bridge hook command(s) run the workspace runtime CLI${target ? ` (runtime ${target})` : ""}`
+      : "no agent-bridge hook commands in this workspace's hook files",
+  );
+}
+
+/**
+ * The runtime versions installed under <ws>/.agent-bridge/runtime/ (folders
+ * with an agent-bridge package.json), oldest-first. The comparator is the
+ * front's own cmpVersions (front-state.ts), never a second one.
+ */
+function installedRuntimeVersions(ws: string): string[] {
+  const runtime = path.join(ws, ".agent-bridge", "runtime");
+  let versions: string[] = [];
+  try {
+    versions = fs
+      .readdirSync(runtime)
+      .filter((d) => {
+        if (d === "staging" || d === "previous" || !/^\d+\.\d+\.\d+$/.test(d)) return false;
+        try {
+          const p = JSON.parse(fs.readFileSync(path.join(runtime, d, "package.json"), "utf8")) as { name?: string };
+          return p?.name === "agent-bridge";
+        } catch {
+          return false;
+        }
+      })
+      .sort(cmpVersions);
+  } catch {
+    return [];
+  }
+  return versions;
+}
+
+/** The `<version>` in a `/runtime/<version>/` segment of an arg, if any. */
+function runtimeVersionInArgs(args: string[]): string | undefined {
+  for (const a of args) {
+    const m = /\/runtime\/(\d+\.\d+\.\d+)\//.exec(String(a));
+    if (m) return m[1];
+  }
+  return undefined;
+}
+
 // --- alwaysAllow, per configured host (registry-driven) --------------------
 
 /**
@@ -519,6 +678,11 @@ export function checkPolicy(ws: string): CheckResult {
 /**
  * #62: has the owner's approved command policy reached each roo-family seat?
  * The doorbell records the hash it applied in .agent-bridge/applied-commands-<seat>.json.
+ * v0.7.7 round 6 (#62): every doorbell start marks that record
+ * appliedThisStart: false (extension/doorbell.js, the appliedCommandsHash
+ * comment cites the Zoo evidence); such a record is not yet applied until the
+ * next task re-applies the list — round 7: reported as information, not a
+ * WARN. Only a recorded hash that differs from the effective list WARNs.
  */
 export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   const pr = loadPolicy(ws);
@@ -544,10 +708,19 @@ export function checkCommandPolicy(ws: string, repo?: string): CheckResult {
   let reg: Registry;
   try { reg = mergeHosts(loadRegistry(repo), pr.policy?.hosts); } catch { return warn("command-policy", "registry unreadable", "run agent-bridge doctor from the bridge install"); }
   const seats = [...new Set(configuredHosts(ws, reg).filter((h) => h.api === "roo-family").map((h) => h.defaultSeat))];
-  const pending = seats.filter((seat) => {
-    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")).hash !== effHash; } catch { return true; }
-  });
-  if (pending.length === 0) return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}`);
+  const recorded = (seat: string) => {
+    try { return JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", `applied-commands-${seat}.json`), "utf8")); } catch { return null; }
+  };
+  const pending = seats.filter((seat) => recorded(seat)?.hash !== effHash);
+  // v0.7.7 round 7: right hash, not yet re-applied since this doorbell start —
+  // normal until the worker's first task (or when a second window starts a
+  // doorbell for the same seat). Information only; doctor has no INFO level,
+  // so it is an OK with an "info:" note.
+  const sinceStart = seats.filter((seat) => !pending.includes(seat) && recorded(seat)?.appliedThisStart === false);
+  if (pending.length === 0) {
+    const note = sinceStart.length ? `; info: not yet applied to ${sinceStart.join(", ")} since the doorbell started (normal until the worker's next task)` : "";
+    return ok("command-policy", `effective list ${effHash.slice(0, 8)} applied to ${seats.join(", ") || "no roo-family seats"}${note}`);
+  }
   return warn("command-policy", `effective list ${effHash.slice(0, 8)} not yet applied to ${pending.join(", ")}`, "it is applied with the next request the doorbell delivers to that seat");
 }
 
@@ -981,6 +1154,9 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkEnvironment(input.env ?? process.env),
     checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
     checkMcpConfigs(ws, input.repo),
+    // #119: the runtime versions the configs and hook commands actually use.
+    checkMcpConfigVersions(ws, input.repo),
+    checkHooksRuntime(ws, input.repo),
     checkAlwaysAllow(ws, input.repo),
     checkSeats(ws),
     checkSeatServers(ws),
@@ -1031,15 +1207,18 @@ function readJsonOrUndefined(file: string): any {
  * - the agent-bridge entry in each *recorded* host's MCP config (policy.json
  *   `initHosts`); never adds hosts beyond that set, never touches other servers;
  * - `.agent-bridge/` in .gitignore (the init append, cli/agent-bridge.mjs:140-142);
- * - alwaysAllow for the bridge tools in roo-format configs.
- * Hooks are NOT written here (rules §9: only the owner changes hooks) unless
- * `withHooks` is set, which only the owner passes (`doctor --fix --hooks`).
+ * - alwaysAllow for the bridge tools in roo-format configs;
+ * - the hook files: repointed and restored through the same writer init uses
+ *   (#119, the owner ruling of 2026-11-01: the bridge repairs a stale or
+ *   missing hook itself — `doctor --fix` needs no --hooks gate, and the
+ *   doorbell runs the same repair on activation and after an update).
  * `serverFor(hostHomeVar, hostWsVar)` builds the entry exactly as init would.
  */
 export function runDoctorFix(
   ws: string,
   opts: {
     root?: string;
+    /** Kept for older callers' shape; hooks are now always repaired (#119). */
     withHooks?: boolean;
     /** Builds the server entry the same way init's configFor does. */
     entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
@@ -1047,7 +1226,7 @@ export function runDoctorFix(
     ensureGitignore: () => boolean;
     /** v0.6.8 (M5): git rm --cached the given config paths; returns those removed. */
     untrackConfigs?: (paths: string[]) => string[];
-    /** Restores the SessionStart hook for a host (owner-only path, --hooks). */
+    /** Restores every bridge hook for a host (the shared writeHostHooks writer). */
     ensureHooks?: (host: HostEntry) => void;
     /** Broadcasts `BRIDGE HEALED <what>` to the workspace's seats. */
     broadcast?: (what: string) => void;
@@ -1093,6 +1272,32 @@ export function runDoctorFix(
     const serversKey = Object.keys(mutate)[0];
     const entryName = Object.keys(mutate[serversKey])[0];
     const existing = before?.[serversKey]?.[entryName];
+    // #119: the no-downgrade guard. The entry the repair would write points at
+    // the newest installed runtime (the caller's activeRuntimeVersion, the
+    // same target cliFor()/serverFor() build — ensureRuntime already prefers a
+    // `runtime.pin`). When the config on disk names a NEWER runtime than that
+    // target, rewriting it is the #119 downgrade (a stale CLI healing the
+    // workspace down to its own release): the config is left byte-identical
+    // and a WARN names what was kept and why. A `runtime.pin` is the only
+    // override and is applied upstream (ensureRuntime), so a pinned repair
+    // still converges the config to the pinned version — including its
+    // alwaysAllow — and never moves it to the newest.
+    const wantedVersion = runtimeVersionInArgs(((mutate[serversKey][entryName]?.args ?? []) as unknown[]).map(String));
+    if (wantedVersion && existing) {
+      let pin: string | null = null;
+      try {
+        const pol = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+        pin = pol?.runtime?.pin && /^\d+\.\d+\.\d+$/.test(pol.runtime.pin) ? pol.runtime.pin : null;
+      } catch {
+        /* no policy: no pin */
+      }
+      const haveVersion = runtimeVersionInArgs(((existing.args ?? []) as unknown[]).map(String));
+      if (haveVersion && !pin && cmpVersions(haveVersion, wantedVersion) > 0) {
+        // Keep the newer entry: never rewrite down.
+        warns.push(`${file}: agent-bridge entry points at runtime ${haveVersion}, newer than the repair target ${wantedVersion} — left untouched; installing the runtime it names (or setting runtime.pin to ${haveVersion}) makes the repair converge (#119 no-downgrade guard)`);
+        continue;
+      }
+    }
     let changed = false;
     if (!existing) {
       changed = true;
@@ -1138,28 +1343,17 @@ export function runDoctorFix(
     }
   }
   if (opts.ensureGitignore()) repairs.push(".gitignore: .agent-bridge/ line restored");
-  if (opts.withHooks) {
-    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
-      const abs = path.join(ws, ...host.hooksPath!.split("/"));
-      const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
-      opts.ensureHooks?.(host);
-      if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
-        repairs.push(`${host.hooksPath}: SessionStart hook restored`);
-      }
-    }
-  } else {
-    // Rules §9: hooks change only from the owner. Report, never write.
-    // v0.6.9 Part 4: every event the bridge installs is checked and named —
-    // not only SessionStart (the Part-4 review found the WARN as partial as
-    // the repair was). The event list is the CLI's own HOOK_EVENTS, mirrored
-    // here once (cli/agent-bridge.mjs writeHostHooks).
-    for (const host of reg.hosts.filter((h) => h.hooksPath)) {
-      const file = path.join(ws, ...host.hooksPath!.split("/"));
-      const cfg = readJsonOrUndefined(file);
-      const missing = ["SessionStart", "PostToolUse", "UserPromptSubmit", "Stop"].filter((ev) => !Array.isArray(cfg?.hooks?.[ev]));
-      if (missing.length > 0) {
-        warns.push(`${host.hooksPath}: ${missing.join(", ")} hook(s) missing — run agent-bridge doctor --fix --hooks yourself (only the owner restores hooks)`);
-      }
+  // #119 (owner ruling, 2026-11-01: "The bridge changes hooks not me. I've
+  // never changed a hook ever."): the repair always restores hooks — no
+  // --hooks gate. A stale or missing hook is repaired, not only reported, and
+  // the report names the bridge as the actor. The repair only runs where a
+  // hooks writer exists (a recorded host with a hooksPath).
+  for (const host of reg.hosts.filter((h) => h.hooksPath)) {
+    const abs = path.join(ws, ...host.hooksPath!.split("/"));
+    const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+    opts.ensureHooks?.(host);
+    if (fs.existsSync(abs) && fs.readFileSync(abs, "utf8") !== before) {
+      repairs.push(`${host.hooksPath}: hooks restored (repointed to the workspace runtime CLI by the bridge)`);
     }
   }
   return { repairs, warns, error };
