@@ -13,7 +13,8 @@
 // machines only FETCH, BUILD (npm run setup), INSTALL and CHECK INTEGRITY (tag on
 // origin, expected build outputs, version matches package.json under the tag). The
 // full test suite runs ONCE, in the DEV WORKSPACE, before the tag; workspaces only
-// install. Staging also honours policy: runtime.pin stages nothing past the pin,
+// install. Staging also honours policy: runtime.pin holds the workspace at
+// exactly the pinned version (v0.7.7: below it the pin tag is staged, never past it),
 // updates.paused stops every check before any fetch, updates.maxStagingAttempts
 // (default 3) stops retrying a version until a newer tag appears or the owner asks,
 // and updates.diskFloorGB (default 10) refuses to stage below the free-disk floor
@@ -42,6 +43,24 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const { execFile, execFileSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+
+// v0.7.7: staged output that reaches a broadcast, the state file or the saved
+// staging log goes through the journal's OWN redact() (server/src/journal.ts,
+// built to journal.mjs beside this file) — loaded the way doorbell.js loads
+// it (journalMod), never a second redactor. _check awaits journalReady
+// before anything can fail; if the module cannot load, the text is withheld
+// rather than passed through unredacted.
+let journalMod = null;
+const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)
+  .then((m) => { journalMod = m; })
+  .catch(() => { /* redactText withholds instead */ });
+
+/** The journal's redaction of `text`; a placeholder when that module is unavailable. */
+function redactText(text) {
+  if (typeof journalMod?.redact !== "function") return "[output withheld: the journal's redaction is unavailable]";
+  return journalMod.redact(String(text ?? "")).text;
+}
 
 // #63: the updater may run inside a VS Code extension host, where the process
 // env carries ELECTRON_RUN_AS_NODE and VSCODE_* variables that change how child
@@ -88,12 +107,20 @@ function failingTestName(output) {
  * is skipped: it names the command, not what went wrong inside it. Same
  * hand-rolled-parsing justification as failingTestName above (the runner's
  * own stable output format; no reporter gives this as a value).
+ * v0.7.7: "npm ERR!" is matched without a trailing \b (none exists between
+ * "!" and the space after it), and an `npm warn` line is only the last
+ * resort — a real error line wins over a warning that happens to say
+ * "failed". run() calls this on the FULL output (before tail-capping) and
+ * carries the result on the error as `firstFailingLine`.
  */
 function firstFailingLine(output) {
   const lines = String(output ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const body = lines.length > 0 && / failed \(exit [^)]*\):$/.test(lines[0]) ? lines.slice(1) : lines;
+  const looksFailed = (l) => /\b(error|failed|failure|fatal)\b|\bERR!/i.test(l);
+  const isWarn = (l) => /^npm warn\b/i.test(l);
   return body.find((l) => /^not ok \d+/.test(l))
-    ?? body.find((l) => /\b(error|ERR!|failed|failure|fatal)\b/i.test(l))
+    ?? body.find((l) => looksFailed(l) && !isWarn(l))
+    ?? body.find(looksFailed)
     ?? null;
 }
 
@@ -156,8 +183,12 @@ function run(cmd, args, opts = {}) {
       if (err) {
         // #142 (10): the failure message keeps the command's REAL output —
         // stdout and stderr together, tail-capped — never just "failed".
-        const real = tailOutput(`${stderr || ""}\n${stdout || ""}`.trim() || err.message);
-        reject(new Error(`${cmd} ${args.join(" ")} failed (exit ${err.code ?? "?"}):\n${real}`));
+        const full = `${stderr || ""}\n${stdout || ""}`.trim() || err.message;
+        const failure = new Error(`${cmd} ${args.join(" ")} failed (exit ${err.code ?? "?"}):\n${tailOutput(full)}`);
+        // v0.7.7: the first failing line comes from the FULL output — the
+        // tail cap above can cut an early `not ok` / error line off.
+        failure.firstFailingLine = firstFailingLine(full);
+        reject(failure);
       }
       else resolve(stdout.toString());
     });
@@ -376,7 +407,8 @@ const STATUS_REASON = {
   "staging-capped": "the version failed its staging the maximum number of times; not retried until a newer tag appears or the owner asks (#142)",
   "disk-floor": "free disk is below the floor; staging refused until space is freed (#142)",
   "updates-paused": "policy.json updates.paused is true: the updater fetches and stages nothing until it is cleared (#142)",
-  "pinned": "the newest tag is above the policy runtime.pin; nothing is staged past the pin (#142)",
+  "pinned": "the workspace is at (or above) the policy runtime.pin; nothing is staged past the pin (#142)",
+  "pin-missing": "the policy runtime.pin names no release tag on the remote; nothing is staged until it does (v0.7.7)",
   "local-changes": "the live clone has uncommitted changes or local commits",
   "tag-not-on-main": "the release tag's commit is not on origin/main",
   "deferred-busy": "a doorbell task is open; the update will be applied when it ends",
@@ -760,6 +792,7 @@ class Updater {
   }
 
   async _check({ force = false } = {}) {
+    await journalReady; // v0.7.7: redactText needs the journal module loaded
     if (this.busy) return { status: "busy" };
     this._refreshPolicy();
     if (!fs.existsSync(path.join(this.home, ".git"))) return { status: "not-a-git-install" };
@@ -785,6 +818,9 @@ class Updater {
     }
     this.busy = true;
     try {
+      // v0.7.7: a killed staged build leaves its TMPDIR folder behind; sweep
+      // stale ones first, under the lock (see sweepStagedScratch).
+      this.sweepStagedScratch();
       // #44: a previous swap whose VSIX never installed is retried here, before
       // anything else — the clone is already at the new version, so "up-to-date"
       // would otherwise hide a half-applied update forever.
@@ -868,45 +904,71 @@ class Updater {
       const latest = latestReleaseTag(tags);
       const current = installedVersion(this.home);
       if (!latest) return { status: "no-releases", current };
-      if (!force && compareVersions(latest, current) <= 0) return { status: "up-to-date", current, latest };
-      // #142: the policy pin. runtime.pin holds this workspace at the pinned
-      // version — a newest tag ABOVE the pin stages nothing.
+      // #142, v0.7.7: the policy pin holds this workspace at EXACTLY the
+      // pinned version. Below the pin, the pin's own tag is the target (never
+      // the newest, never above the pin); at the pin, nothing is staged; above
+      // it (installed before the pin was set), nothing either — the updater
+      // never downgrades. A pin with no release tag stages nothing and the
+      // lead/owner are told once per pin value.
+      let target = latest;
       const pin = this.policy?.runtime?.pin;
       if (pin) {
-        let pinnedNewer = false;
-        try { pinnedNewer = compareVersions(latest, pin) > 0; } catch { pinnedNewer = `v${pin}` !== latest; }
-        if (pinnedNewer) {
-          this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
+        const pinTag = `v${String(pin).replace(/^v/, "")}`;
+        const vsPin = compareVersions(current, pinTag);
+        if (vsPin >= 0) {
+          if (vsPin > 0) this.log(`installed ${current} is above the policy pin ${pin}; the updater never downgrades (runtime.pin)`);
+          else if (compareVersions(latest, pinTag) > 0) this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
+          if (vsPin === 0 && compareVersions(latest, pinTag) <= 0) return { status: "up-to-date", current, latest, pin };
           return { status: "pinned", current, latest, pin };
         }
+        if (!tags.map((t) => t.trim()).includes(pinTag)) {
+          const reason = `policy runtime.pin ${pin} names no release tag (${pinTag} is not on the remote); staging nothing until the pin names a release`;
+          this.log(reason);
+          if (this._pinMissingTold !== pinTag) {
+            this._pinMissingTold = pinTag;
+            try { this.broadcast?.(`UPDATE NOT STAGED ${pinTag}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+          }
+          this.writeState({ result: "WARN", status: "pin-missing", version: current, reason });
+          return { status: "pin-missing", current, latest, pin };
+        }
+        target = pinTag;
+        if (target !== latest) this.log(`policy runtime.pin ${pin}: staging ${target}, not the newest ${latest}`);
       }
+      if (!force && compareVersions(target, current) <= 0) return { status: "up-to-date", current, latest: target };
       // #142 (5): the retry cap. A tag whose failed stagings reached
       // maxStagingAttempts is not retried until a newer tag appears or the
-      // owner asks (a forced check resets the count for that tag).
-      const attempts = this.stagingAttempts[latest] ?? 0;
+      // owner asks. v0.7.7 (owner intent, #142 (5): "not retried until a
+      // newer tag appears or the owner asks"): a FORCED check is the owner
+      // asking — it bypasses the cap for that one check. It does NOT reset
+      // the count: a forced retry that fails again adds to it, so automatic
+      // checks stay capped; a staging that passes clears it.
+      const attempts = this.stagingAttempts[target] ?? 0;
       if (!force && attempts >= this.maxStagingAttempts) {
-        const reason = `${latest} failed its staging ${attempts} times (the cap, updates.maxStagingAttempts=${this.maxStagingAttempts}); not retried until a newer tag appears or the owner asks`;
+        const reason = `${target} failed its staging ${attempts} times (the cap, updates.maxStagingAttempts=${this.maxStagingAttempts}); not retried until a newer tag appears or the owner asks`;
         this.log(reason);
-        this.writeState({ result: "WARN", status: "staging-capped", version: latest, reason });
-        return { status: "staging-capped", current, latest, attempts };
+        this.writeState({ result: "WARN", status: "staging-capped", version: target, reason });
+        return { status: "staging-capped", current, latest: target, attempts };
       }
       // #142 (6): the disk floor. Refuse to stage when the free disk at the
       // staging parent is below the floor; tell the lead and the owner ONCE.
       const freeGB = this.freeDiskGB(path.dirname(this.staging));
       if (Number.isFinite(freeGB) && freeGB < this.diskFloorGB) {
-        const reason = `free disk ${freeGB.toFixed(1)} GB is below the ${this.diskFloorGB} GB floor (updates.diskFloorGB); refusing to stage ${latest}`;
+        const reason = `free disk ${freeGB.toFixed(1)} GB is below the ${this.diskFloorGB} GB floor (updates.diskFloorGB); refusing to stage ${target}`;
         this.log(reason);
         if (!this._diskFloorTold) {
           this._diskFloorTold = true;
-          try { this.broadcast?.(`UPDATE NOT STAGED ${latest}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+          try { this.broadcast?.(`UPDATE NOT STAGED ${target}: ${reason}`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
         }
-        this.writeState({ result: "WARN", status: "disk-floor", version: latest, reason });
-        return { status: "disk-floor", current, latest, freeGB };
+        this.writeState({ result: "WARN", status: "disk-floor", version: target, reason });
+        return { status: "disk-floor", current, latest: target, freeGB };
       }
-      return await this.apply(latest, current);
+      return await this.apply(target, current);
     } catch (e) {
-      this.log(`update check failed: ${e.message}`);
-      return { status: "error", error: e.message, current: installedVersion(this.home) };
+      // v0.7.7: a failed command's message carries its real output (#142
+      // (10)); redact it before it reaches the log, the broadcast or the state.
+      const error = redactText(e.message);
+      this.log(`update check failed: ${error}`);
+      return { status: "error", error, current: installedVersion(this.home) };
     } finally {
       this.busy = false;
       release();
@@ -914,6 +976,42 @@ class Updater {
   }
 
   // --- staging cleanup (#30): retry, then rename aside, sweep older copies ---
+
+  /**
+   * v0.7.7: sweep the staged build's own TMPDIR folders that a KILLED process
+   * left behind. apply() makes them with fs.mkdtempSync(<staging parent>/
+   * abt-staged-) — mkdtemp appends six random characters — and removes them
+   * in a finally, which never runs when the process dies. Called at the start
+   * of every check, under the update lock (only one process stages per
+   * runtime root), and only for a folder past twice the staged-run time cap:
+   * a live run is killed at the cap and its finally removes its folder. Only
+   * DIRECTORIES named exactly abt-staged-<6 characters> in the staging
+   * parent are touched; nothing else, ever. Best-effort: never fails a check.
+   * Hand-rolled, justified per the owner rules §3: mailbox's sweepStaleTmp
+   * unlinks FILES named *.tmp-* and cannot remove a folder or match this
+   * name; this follows cleanDir's own aside sweep (this.rm, fs.rmSync).
+   */
+  sweepStagedScratch() {
+    const parent = path.dirname(this.staging);
+    const maxAgeMs = 2 * this.stagedRunTimeoutMs;
+    let names;
+    try { names = fs.readdirSync(parent); } catch { return []; }
+    const swept = [];
+    for (const name of names) {
+      if (!/^abt-staged-[A-Za-z0-9]{6}$/.test(name)) continue;
+      const p = path.join(parent, name);
+      try {
+        const st = fs.lstatSync(p);
+        if (!st.isDirectory() || Date.now() - st.mtimeMs < maxAgeMs) continue;
+        this.rm(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+        swept.push(p);
+      } catch (e) {
+        this.log(`could not sweep the stale staged-build folder ${p} (${e.code || e.message}); retried on a later check`);
+      }
+    }
+    if (swept.length > 0) this.log(`swept ${swept.length} stale staged-build scratch folder(s): ${swept.join(", ")}`);
+    return swept;
+  }
 
   /**
    * Delete `dir` with fs.rmSync's own retry (maxRetries/retryDelay: Node retries
@@ -1217,9 +1315,13 @@ class Updater {
     } catch (e) {
       killTree(this._lastRunChild); // #54: no staged-run child keeps a handle into staging
       this.cleanDir(this.staging);
-      const failing = failingTestName(e.message);
+      // v0.7.7: every piece of staged output below (the failing test, the
+      // failing line, the integrity message, the saved log) is redacted with
+      // the journal's redact() before it reaches a log, broadcast or file.
+      const failingRaw = failingTestName(e.message);
+      const failing = failingRaw === null ? null : redactText(failingRaw);
       const outFile = path.join(path.dirname(this.stateFile), `staging-run-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
-      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, e.message ?? ""); } catch {}
+      try { fs.mkdirSync(path.dirname(outFile), { recursive: true }); fs.writeFileSync(outFile, redactText(e.message ?? "")); } catch {}
       // #142 (5): count the failed staging for this tag; the cap (checked at
       // the top of the next check) stops retrying it until a newer tag
       // appears or the owner asks.
@@ -1231,9 +1333,12 @@ class Updater {
       const integrity = /expected outputs/.test(e.message ?? "");
       // #142 round 4: restore the pre-#142 behaviour (ce55dd1) — a failing
       // run's broadcast and state name what failed, not just where its log is.
-      const firstLine = firstFailingLine(e.message);
+      // v0.7.7: run() found the first failing line in the FULL output; an
+      // error without it (runOverride, a non-run throw) falls back to the message.
+      const rawFirst = typeof e.firstFailingLine === "string" ? e.firstFailingLine : firstFailingLine(e.message);
+      const firstLine = rawFirst ? redactText(rawFirst) : null;
       const reason = integrity
-        ? `staged build failed the #142 integrity check: ${e.message} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`
+        ? `staged build failed the #142 integrity check: ${redactText(e.message)} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`
         : `staged build failed${firstLine ? `: ${firstLine}` : ""} (attempt ${this.stagingAttempts[tag]}/${this.maxStagingAttempts}; full output: ${outFile})`;
       return { status: "staging-failed", current, latest: tag, error: reason, failingTest: failing ?? null, output: outFile, attempts: this.stagingAttempts[tag] };
     }
@@ -1494,6 +1599,7 @@ module.exports = {
   cleanEnv,
   systemNode,
   failingTestName,
+  firstFailingLine,
   killTree,
   lowerPriority,
   asideFolders,
