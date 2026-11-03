@@ -244,7 +244,7 @@ describe("v066: doctor reports a deleted bundle item as WARN", () => {
     const check = doctor.checkBundles(ws, path.join(root, "extension"));
     assert.strictEqual(check.status, "WARN");
     assert.match(check.detail, /config\.yml/);
-    assert.match(check.fix ?? "", /Restore them yourself/i);
+    assert.match(check.fix ?? "", /Restore or edit them yourself/i);
     // Nothing was reinstalled by the check.
     assert.ok(!fs.existsSync(cfg), "doctor reinstalled a deleted file");
   });

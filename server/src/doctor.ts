@@ -56,6 +56,11 @@ import { configuredHosts, isStray } from "./workspace.js";
 // repair replaces (hook-command.ts).
 import { isAgentBridgeHookCommand } from "./hook-command.js";
 export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command.js";
+// #79 stage 2 (spec test 14): the source-library corpus loader, for the
+// catalogue sha256 check. corpus.ts uses only node: crypto/fs/path (no SDK),
+// so doctor still loads in a tree without server/node_modules.
+import { loadCorpusIndex, profileCorpusRoots, profileHasSourceLibrary } from "./source-library/corpus.js";
+export { profileCorpusRoots, profileHasSourceLibrary };
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
 
@@ -863,6 +868,12 @@ export interface DoctorInput {
   installedVsix?: string;
   /** Environment (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
+  /**
+   * #79 fix 4: the `--version` runner for the system-tools check, injected so
+   * tests never spawn a real pandoc or python3. Defaults to running
+   * `<command> --version` and reading stdout (checkSystemTools' own default).
+   */
+  runVersion?: (command: string) => string | null;
 }
 
 export interface DoctorReport {
@@ -1149,7 +1160,53 @@ export function checkToolset(ws: string, repo?: string): CheckResult {
   return ok("toolset", `installed: ${present.join(", ") || "none"}${guideNote}${guide ? "; GUIDE.md present" : ""}`);
 }
 
+// --- #79 stage 2: source-library catalogue sha256 (spec §4 test 14) ----------
+
+/**
+ * The source library's catalogue integrity for this workspace (spec §3.5
+ * item 4 / §4 test 14): only when the workspace profile has the
+ * `source-library` registry entry (the same opt-in that registers the
+ * server — profileHasSourceLibrary), load the index and report FAIL for
+ * each structured integrity record (a source file that no longer matches
+ * its catalogue entry), with the fix. A workspace without the entry
+ * changes nothing. `loadIndex` is injected so tests need no real profile
+ * (the same injection pattern as the other checks' runners) and returns
+ * the index's structured `integrity` list — doctor never parses warning
+ * text (owner rules §3). Any load failure is a WARN, never a crash.
+ */
+export function checkSourceLibrary(ws: string, loadIndex?: (ws: string) => { integrity?: Array<{ sourceId: string; expected: string; actual: string }> }): CheckResult {
+  // The opt-in is the profile's registry entry itself; its roots may still
+  // be absent or skipped — that is the corpus check's business, not a FAIL.
+  if (!profileHasSourceLibrary(ws)) {
+    return ok("source-library", "no source-library registry entry in this workspace's profile; nothing to check");
+  }
+  let index: { integrity?: Array<{ sourceId: string; expected: string; actual: string }> } | undefined;
+  try {
+    const loader = loadIndex ?? loadCorpusIndex;
+    index = loader(ws);
+  } catch (err) {
+    return warn("source-library", `the source library index failed to load: ${String(err)}`, "fix the load error the source-library server reports (see its warnings), then re-run doctor");
+  }
+  const mismatches = index?.integrity ?? [];
+  if (mismatches.length > 0) {
+    const ids = mismatches.map((m) => m.sourceId).join(", ");
+    return fail(
+      "source-library",
+      `${mismatches.length} catalogue sha256 mismatch(es): ${ids}`,
+      "a source file no longer matches the sha256 in its sources.json catalogue entry: re-verify the file against the edition it was retrieved from, then update its catalogue sha256 (or restore the original file) in the workspace's sources.json",
+    );
+  }
+  return ok("source-library", "source-library catalogue sha256 checks pass");
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
+  // #79 fix 4: the system-tools check runs only for the tools the workspace's
+  // profile opted into (`workspace_tools`), through the injected
+  // `--version` runner — no real binary is ever spawned by a test.
+  // Fix 11 (lead review, spec §3.4 about :81): a workspace with no system
+  // tools opted in gets NO system-tool check at all — no OK row, nothing.
+  const pins = systemToolsForWorkspace(ws, input.repo);
+  const systemTools = pins.length ? checkSystemTools(pins, input.runVersion) : null;
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
     checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
@@ -1176,6 +1233,13 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkBundles(ws, path.join(input.repo, "extension")),
     checkVendoredCopy(ws, input.repo),
     checkToolset(ws, input.repo),
+    ...(systemTools ? [systemTools] : []),
+    // #79 stage 2 (spec test 14): catalogue sha256 mismatches, only for
+    // workspaces that opted in with the source-library registry entry —
+    // a workspace without the entry gets NO source-library row at all
+    // (the bridge lead's condition 1, like stage 1's no-pins system-tools
+    // omission).
+    ...(profileHasSourceLibrary(ws) ? [checkSourceLibrary(ws)] : []),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
@@ -1359,6 +1423,155 @@ export function runDoctorFix(
   return { repairs, warns, error };
 }
 
+// --- #79 (spec §3.4): system registry tools ----------------------------------
+
+export interface SystemToolPin {
+  id: string;
+  command: string;
+  minVersion: string;
+  licence?: string;
+  source?: string;
+}
+
+/**
+ * #79 (spec §3.4, test 10a): the version from a `--version` output's first
+ * line — the first `major.minor` or `major.minor.patch` on it — or null when
+ * the first line has none.
+ *
+ * Hand-rolled parsing, justified per the owner rules §3 (the owner approved
+ * it on 2026-10-31, "Approve parsing, versions and licence reasoning"): what
+ * was checked — no installed library exposes "version from a --version
+ * output"; the comparator stays the updater's own compareVersions. Why it
+ * falls short: version extraction from arbitrary program output is not a
+ * semver parse, and the shipped floors (3.12, 3.9) may lack a patch part.
+ * The extension of the vendor's own code tried: none exists to extend; this
+ * reads one line and is the only new parsing in #79.
+ */
+export function systemToolVersion(stdout: string): string | null {
+  const first = String(stdout ?? "").split(/\r?\n/, 1)[0] ?? "";
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(first);
+  return m ? `${m[1]}.${m[2]}${m[3] !== undefined ? `.${m[3]}` : ""}` : null;
+}
+
+/** The shipped registry's `install: "system"` pins (registry/tools.json). */
+export function systemToolPins(repo?: string): SystemToolPin[] {
+  try {
+    const file = path.join(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."), "registry", "tools.json");
+    const tools = (JSON.parse(fs.readFileSync(file, "utf8")) as { tools?: Array<Record<string, unknown>> }).tools ?? [];
+    return tools.filter((t) => t.install === "system").map((t) => ({
+      id: String(t.id),
+      command: String(t.command ?? t.id),
+      minVersion: String(t.minVersion ?? "0.0.0"),
+      licence: t.licence === undefined ? undefined : String(t.licence),
+      source: t.source === undefined ? undefined : String(t.source),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * #79 (spec §3.4, fix 4): only the system tools the workspace's profile lists
+ * under `workspace_tools` are checked — not every shipped pin in every
+ * workspace. A workspace that lists none gets NO system-tool check at all
+ * (fix 11: runDoctor omits the check, rather than reporting an OK "no system
+ * tools pinned").
+ */
+export function systemToolsForWorkspace(ws: string, repo?: string): SystemToolPin[] {
+  let profile: any = {};
+  try {
+    profile = JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8"));
+  } catch {
+    return [];
+  }
+  const listed = new Set(
+    (Array.isArray(profile.workspace_tools) ? profile.workspace_tools : [])
+      .map((t: unknown) => (typeof t === "string" ? { id: t } : (t as any)))
+      .filter((t: any) => t && t.id && t.optOut !== true)
+      .map((t: any) => String(t.id)),
+  );
+  if (listed.size === 0) return [];
+  return systemToolPins(repo).filter((p) => listed.has(p.id));
+}
+
+/**
+ * #79 (spec §3.4, test 10): check every `install: "system"` registry pin.
+ * `runVersion(command)` returns the tool's `--version` stdout (injected in
+ * tests; the default runs `<command> --version` and reads stdout, treating a
+ * non-zero exit as a missing tool). The comparison reuses the updater's
+ * compareVersions (extension/updater.js) — never a second comparator. OK at
+ * or above minVersion; WARN below it or when the tool is missing, with the
+ * pin's source URL in the fix. The bridge never installs a system tool.
+ * A compareVersions THROW is reported as an error in the detail, never as
+ * "below the pin" (fix 9); source URLs are matched to warnings by exact id
+ * (fix 9).
+ */
+export function checkSystemTools(
+  pins: SystemToolPin[],
+  runVersion: (command: string) => string | null = (command) => {
+    try {
+      return execFileSync(command, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15000 });
+    } catch {
+      return null;
+    }
+  }
+): CheckResult {
+  const { compareVersions } = require("../../extension/updater.js") as { compareVersions: (a: string, b: string) => number };
+  // The updater's comparator takes strict major.minor.patch; the pins' floors
+  // and the tools' --version output may be two-part. Pad with .0 before
+  // comparing — the comparator itself stays the updater's, never a new one.
+  const pad3 = (v: string): string => `${v}.0.0`.split(".").slice(0, 3).join(".");
+  const oks: string[] = [];
+  const warns: string[] = [];
+  // Fix 9: track the ids that warned, so each source URL is matched by exact
+  // id, not by a startsWith on the warning text.
+  const warnedIds = new Set<string>();
+  for (const pin of pins) {
+    let out: string | null;
+    try { out = runVersion(pin.command); } catch { out = null; }
+    if (out === null || out === undefined) {
+      warns.push(`${pin.id}: not found on this machine`);
+      warnedIds.add(pin.id);
+      continue;
+    }
+    const version = systemToolVersion(out);
+    if (!version) {
+      warns.push(`${pin.id}: no version in \`${pin.command} --version\` output`);
+      warnedIds.add(pin.id);
+      continue;
+    }
+    let below = false;
+    let threw: string | null = null;
+    try {
+      below = compareVersions(pad3(version), pad3(pin.minVersion)) < 0;
+    } catch (e) {
+      // A comparator throw is an error, not "below the pin" (fix 9).
+      threw = String((e as Error)?.message ?? e);
+    }
+    if (threw !== null) {
+      warns.push(`${pin.id}: could not compare ${version} with ${pin.minVersion}: ${threw}`);
+      warnedIds.add(pin.id);
+    } else if (below) {
+      warns.push(`${pin.id} ${version} is below the pinned ${pin.minVersion}`);
+      warnedIds.add(pin.id);
+    } else {
+      oks.push(`${pin.id} ${version} (>= ${pin.minVersion})`);
+    }
+  }
+  if (warns.length > 0) {
+    const sources = pins
+      .filter((p) => warnedIds.has(p.id))
+      .map((p) => `${p.id}: ${p.source ?? "see registry/tools.json"}`)
+      .join("; ");
+    return warn(
+      "system-tools",
+      warns.join("; "),
+      `install or upgrade these tools yourself from the registry pins' sources: ${sources}`,
+    );
+  }
+  return ok("system-tools", oks.join(", "));
+}
+
 // --- v0.6.6: bundles check ---------------------------------------------------
 
 /**
@@ -1386,22 +1599,57 @@ export function checkBundles(ws: string, extensionRoot: string): CheckResult {
   }
   const optedIn = integ.profileBundles(ws) ?? [];
   const deleted: string[] = [];
+  const held: string[] = [];
+  const skipped: string[] = [];
+  const noValidator: string[] = [];
   for (const host of optedIn) {
     const bundleDir = integ.pickBundle(bundlesRoot, host, null);
     if (!bundleDir) continue;
     // The dry check: installBundle never rewrites a deleted item (it reports
     // it), so running it here is read-only for the owner's deletions.
-    const r = integ.installBundle({ ws, bundleDir, host, optIn: true });
-    for (const a of r.actions) if (a.result === "deleted") deleted.push(`${host}: ${a.item}`);
+    // #79 fix 2: NO validatePolicy is injected here, so (fix 1) policyKeys
+    // write nothing and are reported `skipped` — doctor NEVER writes
+    // policy.json. Doctor itself never has a validator, so a skip whose
+    // error is exactly "no validator" is EXPECTED here and informational
+    // (fix 3): the policy part is applied by the install path, not doctor.
+    // WARN on deleted, held-for-owner, and skipped with any OTHER error.
+    // Fix 2 (lead review): a throw from installBundle becomes a FAIL check
+    // with the error text, never a doctor crash.
+    let r: { actions: Array<{ item: string; result: string; error?: string }> };
+    try {
+      r = integ.installBundle({ ws, bundleDir, host, optIn: true });
+    } catch (e) {
+      return fail(
+        "bundles",
+        `checking ${host} threw: ${String((e as Error)?.message ?? e)}`,
+        "run agent-bridge init to reinstall the bundle, or inspect .agent-bridge/integrations/ by hand",
+      );
+    }
+    for (const a of r.actions) {
+      if (a.result === "deleted") deleted.push(`${host}: ${a.item}`);
+      else if (a.result === "held-for-owner") held.push(`${host}: ${a.item}`);
+      else if (a.result === "skipped" && a.item.includes("policy.json")) {
+        if ((a.error ?? "") === "no validator") noValidator.push(`${host}: ${a.item}`);
+        else skipped.push(`${host}: ${a.item}${a.error ? ` (${a.error})` : ""}`);
+      }
+    }
   }
-  if (deleted.length) {
+  const attention = [...deleted, ...held, ...skipped];
+  if (attention.length) {
+    const bits: string[] = [];
+    if (deleted.length) bits.push(`deleted by the owner, left as-is: ${deleted.join("; ")}`);
+    if (held.length) bits.push(`held for the owner: ${held.join("; ")}`);
+    if (skipped.length) bits.push(`skipped (policy.json untouched): ${skipped.join("; ")}`);
     return warn(
       "bundles",
-      `deleted by the owner, left as-is: ${deleted.join("; ")}`,
-      "these items were removed after the bundle installed them; the bridge respects that and will not reinstall them. Restore them yourself (or remove the bundle from .workspace-profile.json) if you want them back",
+      bits.join("; "),
+      "these items are not applied: deletions are the owner's, held items loosen a rule and wait for the owner, and the skipped policy keys failed their check. Restore or edit them yourself (or remove the bundle from .workspace-profile.json) if you want them back",
     );
   }
-  return ok("bundles", optedIn.length ? `opted-in bundles intact: ${optedIn.join(", ")}` : "no bundles opted in");
+  const info = noValidator.length
+    ? ` (policy keys checked informationally by the install path, not doctor: ${noValidator.join("; ")})`
+    : "";
+  return ok("bundles", optedIn.length ? `opted-in bundles intact: ${optedIn.join(", ")}${info}` : "no bundles opted in");
 }
 
 // --- v0.6.8 Part 3: a vendored bridge copy committed in the workspace tree ---
