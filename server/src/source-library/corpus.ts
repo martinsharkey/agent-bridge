@@ -36,6 +36,13 @@ export interface Chunk {
 
 export type SourceForm = "full-text" | "read-log";
 
+/**
+ * Per-source chunking mode (v0.7.9): `markdown` (the default, unchanged —
+ * split at headings 1–4) or `paragraphs` (for heading-less plain-text
+ * sources: split on blank lines into windows of whole paragraphs).
+ */
+export type SourceChunking = "markdown" | "paragraphs";
+
 export interface SourceMeta {
   id: string;
   title: string;
@@ -58,6 +65,8 @@ export interface SourceMeta {
   form: SourceForm;
   /** For `read-log` sources: the reader's note shown on hits (never stored text). */
   notes?: string;
+  /** `markdown` (default) or `paragraphs` (v0.7.9: heading-less plain-text sources). */
+  chunking?: SourceChunking;
 }
 
 export interface CorpusIndex {
@@ -166,6 +175,126 @@ export function chunkMarkdown(sourceId: string, markdown: string): Chunk[] {
   return chunks;
 }
 
+/**
+ * Character cap for one paragraph-mode chunk (v0.7.9, TASK-1.3.15): the
+ * maximum number of characters of body text a single paragraph window may
+ * hold before it is closed and the next window starts.
+ *
+ * Why 2,000: the corpus is searched by BM25 over a BM25_K1/B term-frequency
+ * model whose ranking degrades on very long documents (a whole-file chunk
+ * buries a rare phrase among thousands of tokens), and by `search_text`,
+ * whose per-hit excerpt is echoed whole into tool output — an excerpt of a
+ * multi-hundred-kilobyte Project Gutenberg text would flood the reader.
+ * 2,000 characters is roughly 300–400 words, in the same range as the
+ * heading-anchored chunks markdown sources with normal section lengths
+ * produce, so both ranking and excerpt size stay comparable across modes.
+ * A window may exceed the cap only when a single paragraph is itself longer
+ * than the cap: paragraphs are never split, so no line of the file ever
+ * lands in two chunks or none.
+ */
+export const PARAGRAPH_CHUNK_CHAR_CAP = 2000;
+
+/**
+ * Paragraph chunking (v0.7.9, TASK-1.3.15) for heading-less plain-text
+ * sources: `chunkMarkdown` drops every line before the first heading, so a
+ * .txt source with no markdown headings indexed as 0 chunks. In paragraph
+ * mode the normalised text is split on blank lines into paragraphs, and
+ * paragraphs are packed greedily into windows of at most
+ * `PARAGRAPH_CHUNK_CHAR_CAP` characters (joined by a blank line — the same
+ * separator that split them). Every content line of the file lands in
+ * exactly one chunk; the blank separator lines are what the chunks join on,
+ * and leading blank lines keep their line numbers (see below).
+ *
+ * The cap is measured on exactly the text the chunk stores: the window's
+ * paragraphs joined with "\n\n" and their lines with "\n", normalised the
+ * way `flush` normalises the stored text. Before a paragraph is added to a
+ * non-empty window, the window is flushed when that joined text plus "\n\n"
+ * plus the new paragraph would exceed the cap, so a multi-paragraph window
+ * never overshoots. A single paragraph longer than the cap lands in a
+ * window on its own (paragraphs are never split).
+ *
+ * Chunk ids are `l<startLine>` — the 1-based line number, in the
+ * LF-normalised file, of the window's first non-blank line — so ids are
+ * stable across loads for unchanged files, and citations
+ * `[S:src#l123@hash]` validate through the existing validator (each chunk
+ * carries its own sha256, exactly as in markdown mode). The heading field
+ * is the window's first line trimmed (a hint for the reader; matched by
+ * `search_text` as a haystack like any heading).
+ */
+export function chunkParagraphs(sourceId: string, text: string): Chunk[] {
+  // CRLF-normalised but NOT trimmed: `normalise` would trim leading blank
+  // lines away and shift every l<startLine> id off the file's real line
+  // numbers, breaking citations into lines the reader cannot find. Only the
+  // line endings are normalised; the first content line keeps its number.
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const chunks: Chunk[] = [];
+
+  // Pass 1: split the lines into paragraphs, each with the 0-based index of
+  // its first line. A paragraph is a maximal run of non-blank lines.
+  const paragraphs: Array<{ startLine: number; lines: string[] }> = [];
+  let current: { startLine: number; lines: string[] } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") {
+      current = null; // blank lines separate paragraphs, never chunk content
+      continue;
+    }
+    if (current === null) {
+      current = { startLine: i, lines: [lines[i]] };
+      paragraphs.push(current);
+    } else {
+      current.lines.push(lines[i]);
+    }
+  }
+
+  /** Line index (0-based) of the current window's first paragraph's first line. */
+  let windowStart = -1;
+  /** Paragraphs of the current window. */
+  let windowParas: Array<{ startLine: number; lines: string[] }> = [];
+  /** The window's stored text so far: paragraphs joined with "\n\n" (untrimmed). */
+  let windowText = "";
+
+  const flush = (): void => {
+    if (windowStart === -1) return;
+    const stored = normalise(windowText);
+    chunks.push({
+      sourceId,
+      chunkId: `l${windowStart + 1}`,
+      heading: windowParas[0].lines[0].trim(),
+      text: stored,
+      sha256: crypto.createHash("sha256").update(stored, "utf-8").digest("hex"),
+    });
+    windowStart = -1;
+    windowParas = [];
+    windowText = "";
+  };
+
+  // Pass 2: pack paragraphs greedily into windows. The cap check measures
+  // the same joined text the chunk will store ("paragraphs joined with
+  // \n\n, lines joined with \n, normalised"), so a window that passes the
+  // check stores at most that many characters.
+  for (const para of paragraphs) {
+    const paraText = para.lines.join("\n");
+    if (windowStart !== -1) {
+      // Would the window plus this paragraph exceed the cap as stored?
+      if (normalise(`${windowText}\n\n${paraText}`).length > PARAGRAPH_CHUNK_CHAR_CAP) flush();
+    }
+    if (windowStart === -1) {
+      // Empty window (or flush() just closed it): this paragraph starts it.
+      // A paragraph longer than the cap still starts a window — alone, since
+      // anything added after it would exceed the cap and flush first.
+      windowStart = para.startLine;
+      windowParas = [para];
+      windowText = paraText;
+    } else {
+      windowParas.push(para);
+      windowText += `\n\n${paraText}`;
+    }
+  }
+  flush();
+
+  return chunks;
+}
+
 interface RawSource {
   id: string;
   title?: string;
@@ -180,6 +309,7 @@ interface RawSource {
   lastLine?: unknown;
   form?: unknown;
   notes?: unknown;
+  chunking?: unknown;
 }
 
 /**
@@ -397,7 +527,24 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
         lastLine: typeof s.lastLine === "number" && Number.isFinite(s.lastLine) ? s.lastLine : undefined,
         form: s.form === "read-log" ? "read-log" : "full-text",
         notes: str(s.notes),
+        // The default ("markdown") is left ABSENT, not written: catalogue
+        // entries are compared with deepStrictEqual by existing tests, so a
+        // markdown source's entry must stay byte-for-byte as it was before
+        // v0.7.9. Only the opted-in paragraph mode carries the key — set by
+        // conditional spread, never as an undefined-valued key (deepStrictEqual
+        // fails on an extra key even when its value is undefined).
+        ...(s.chunking === "paragraphs" ? { chunking: "paragraphs" as const } : {}),
       };
+
+      // Chunking mode (v0.7.9): only "markdown" and "paragraphs" are known.
+      // An absent, null or non-string value means the default ("markdown",
+      // byte-for-byte unchanged behaviour). Anything else is a catalogue
+      // error: warn and skip the source — never index it under a guessed
+      // mode, never crash the load.
+      if (s.chunking !== undefined && s.chunking !== null && s.chunking !== "markdown" && s.chunking !== "paragraphs") {
+        warn(`source-library: ${owner}: source ${JSON.stringify(s.id)} has an unknown chunking value ${JSON.stringify(String(s.chunking))} — expected "markdown" or "paragraphs" — skipped`);
+        continue;
+      }
 
       // Whole-file bytes: the catalogue's sha256 pins the file as retrieved
       // (owner rules §4), not any chunk hash.
@@ -429,7 +576,8 @@ export function loadCorpusIndex(workspaceRoot: string): CorpusIndex {
       }
 
       const chunks: Record<string, Chunk> = {};
-      for (const chunk of chunkMarkdown(s.id, bytes.toString("utf-8"))) {
+      const chunker = meta.chunking === "paragraphs" ? chunkParagraphs : chunkMarkdown;
+      for (const chunk of chunker(s.id, bytes.toString("utf-8"))) {
         chunks[chunk.chunkId] = chunk;
       }
       index.sources[s.id] = { meta, chunks };
@@ -627,6 +775,8 @@ export interface CatalogueEntry {
   lastLine?: number;
   form: SourceForm;
   notes?: string;
+  /** `markdown` | `paragraphs` (v0.7.9); absent from pre-0.7.9 entries. */
+  chunking?: SourceChunking;
 }
 
 /** The catalogue entry for a source, as every hit and `catalogue()` reports it. */
@@ -645,6 +795,10 @@ export function catalogueEntry(meta: SourceMeta): CatalogueEntry {
     lastLine: meta.lastLine,
     form: meta.form,
     notes: meta.notes,
+    // Only the opted-in paragraph mode carries the key (conditional spread):
+    // a markdown source's entry keeps exactly the pre-0.7.9 keys, because
+    // deepStrictEqual fails on an extra `chunking: undefined` key too.
+    ...(meta.chunking === "paragraphs" ? { chunking: "paragraphs" as const } : {}),
   };
 }
 
