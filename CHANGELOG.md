@@ -2,6 +2,19 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.8 (2026-11-03) — workspace-kind bundles and an opt-in source library (#79)
+
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+
+**Lead actions:**
+- None to perform. Nothing changes for a workspace that doesn't opt in.
+- A creative-writing workspace opts in through its `.workspace-profile.json` (the bundle and the `source-library` registry entry); see `registry/source-library/README.md`.
+
+Changes:
+- **Workspace-kind bundles (#79 stage 1).** A workspace whose profile names a kind (creative writing first) gets that kind's bundle: policy keys merged whole-file (validated once, written only if the merged copy passes, failing closed when no validator is available), and system tools the workspace opts into checked by doctor. System tools are never installed by the bridge, only checked. Items the owner deleted are never restored, and doctor reports them as WARN with how to restore them by hand. Validator rejections are always reported.
+- **Source library, opt-in (#79 stage 2).** A port of the evidence corpus server, built with the bridge's own server (no second `node_modules`) and registered only when the workspace's profile has a `source-library` registry entry. It's not in the default tool list, and its self-test runs only in the dev gate. Tools: `query_corpus` (BM25 over chunk text, unchanged from the prior art for ASCII), `search_text` (a literal phrase, case-insensitive, NFC and accent-folded; headings are matched as a separate haystack, lead ruling pending owner approval), `search_meaning` (reports the open gap until an embedding model is approved), `catalogue`, `validate_handback`, `record_handback` and `verify_ledger`. A Unicode tokenizer uses `Intl.Segmenter`, so "cafe", "Café" and "café" find the same chunk. Each source's whole-file sha256 is checked, and doctor FAILs on a mismatch (opted-in workspaces only). A source that is a symlink, or that escapes its corpus root, is refused.
+- **Citations** are `[S:<source>#<chunk>@<8 hex>]`, validated against the chunk's current hash, with the citation before the full stop, as in the prior art. Read-log sources (licence forbids copying) have no chunks: they're found through `catalogue` and `search_text`, and can't ground a COMPLETED claim. Use `[UNVERIFIED]` and name the read log in the handback notes (lead ruling, pending owner approval).
+
 ## 0.7.7 (2026-11-02) — updaters run no tests; the lead decides every approval; the bridge repairs hooks itself
 
 Dogfooded: this release ran live in the lead's workspace before the tag (owner rule, 2026-11-01), including a live check that `updates.paused` stops the doorbell's updater before any fetch. Gate: the full suite on a clean clone, Node 24 and Node 20.12.2, 684/684 each, nothing skipped, nothing left behind. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
