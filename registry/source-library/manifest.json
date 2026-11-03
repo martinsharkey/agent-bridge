@@ -1,0 +1,40 @@
+{
+  "id": "source-library",
+  "version": "0.7.8",
+  "description": "Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace.",
+  "toolCount": 7,
+  "runtime": "node",
+  "source": "server/src/source-library/index.ts",
+  "dataPath": ".agent-bridge/source-library",
+  "startArgs": "--workspace ${workspace}",
+  "tools": [
+    {
+      "name": "query_corpus",
+      "description": "Search the workspace's configured source-library corpora (BM25 over heading chunks) and return chunks with ready-to-paste citation strings [S:<sourceId>#<chunkId>@<hash-prefix>]."
+    },
+    {
+      "name": "search_text",
+      "description": "Exact-phrase search over the source-library index: a literal, case-insensitive, NFC-normalised substring over chunk text, also matched against the folded (accent-less) form; never across chunk boundaries. Every hit returns its citation string and the source's catalogue entry."
+    },
+    {
+      "name": "search_meaning",
+      "description": "Semantic (by-meaning) search — NOT BUILT: an open gap pending the owner's embedding-model decision. Returns the gap object."
+    },
+    {
+      "name": "catalogue",
+      "description": "List every indexed source's catalogue entry (id, title, licence, attribution, path, edition, version, url, retrieved, sha256, lastLine, form, notes) and report the meaning-search open gap."
+    },
+    {
+      "name": "validate_handback",
+      "description": "Deterministic grounding validation: every [S:source#chunk@hash] citation is checked against the corpus index; [UNVERIFIED] and uncited sentences are counted."
+    },
+    {
+      "name": "record_handback",
+      "description": "Record a handback in the source-library ledger. Refuses Outcome: COMPLETED when grounding validation fails."
+    },
+    {
+      "name": "verify_ledger",
+      "description": "Verify the hash-chained source-library ledger at .agent-bridge/source-library/ledger.jsonl."
+    }
+  ]
+}

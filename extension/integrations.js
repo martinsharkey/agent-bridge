@@ -42,6 +42,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const crypto = require("node:crypto");
 const YAML = require("yaml");
 
@@ -96,7 +97,7 @@ function pickBundle(root, host, version) {
  * A `deleted` item is one the owner removed after we wrote it: it stays
  * deleted (never reinstalled) and is reported so doctor can WARN.
  */
-function installBundle({ ws, bundleDir, host, notify, optIn }) {
+function installBundle({ ws, bundleDir, host, notify, optIn, validatePolicy, sendLead }) {
   const allowed = profileBundles(ws, { optIn });
   if (allowed && !allowed.includes(host)) {
     return { actions: [], changed: [] }; // not opted in: nothing happens
@@ -107,6 +108,7 @@ function installBundle({ ws, bundleDir, host, notify, optIn }) {
   state.files = state.files || {};
   state.modes = state.modes || {};
   state.configKeys = state.configKeys || {};
+  state.policyKeys = state.policyKeys || {};
   const actions = [];
   const note = (item, result) => actions.push({ item, result });
 
@@ -255,6 +257,156 @@ function installBundle({ ws, bundleDir, host, notify, optIn }) {
     }
   }
 
+  // #79 (spec §3.2): policyKeys — a per-key merge into .agent-bridge/policy.json,
+  // the JSON twin of configKeys. Only the listed keys are owned; seats and
+  // names come from the handshake and init, never from a bundle. The merged
+  // result must pass the injected validatePolicy before anything is written;
+  // a change that LOOSENS a rule is held for the owner (one notification
+  // through the injected notify, one bridge message through sendLead).
+  // Fail closed (#79 lead review, fix 1): with no validatePolicy injected,
+  // NOTHING is written — every owned key is reported `skipped` ("no
+  // validator"). There is no structural-copy fallback.
+  const pk = manifest.policyKeys;
+  // The body is a function (not an inline block) so its early `return`s —
+  // e.g. a fresh install whose merged policy fails validation — exit only
+  // policyKeys, never installBundle: the actions list and the state file
+  // still get written for the parts that did run.
+  const applyPolicyKeys = () => {
+    const file = ".agent-bridge/policy.json";
+    const target = path.join(ws, ...file.split("/"));
+    const template = JSON.parse(fs.readFileSync(path.join(bundleDir, pk.template), "utf8"));
+    // Declared ABOVE the no-validator guard (fix 1): the guard reads `text`
+    // and `note`, so declaring them below it threw a TDZ ReferenceError on
+    // every no-validator call (the doctor path included).
+    const text = readOr(target, null);
+    const item = (k) => `${file}#${k}`;
+    const note = (k, result, error) => actions.push(error === undefined ? { item: item(k), result } : { item: item(k), result, error });
+    // Fail closed: no validator injected → write nothing (fix 1). The one
+    // read-only outcome still reported is `deleted` (the policy file is gone
+    // and we wrote keys before): doctor WARNs on it without writing.
+    if (typeof validatePolicy !== "function") {
+      if (text === null && Object.keys(state.policyKeys).length > 0) {
+        for (const k of pk.keys) if (state.policyKeys[k]) note(k, "deleted");
+      } else {
+        for (const k of pk.keys) note(k, "skipped", "no validator");
+      }
+      return;
+    }
+    const validate = validatePolicy;
+    const getAt = (obj, dotted) => dotted.split(".").reduce((o, part) => (o == null ? undefined : o[part]), obj);
+    const setAt = (obj, dotted, value) => {
+      const parts = dotted.split(".");
+      let o = obj;
+      for (let i = 0; i < parts.length - 1; i++) o = o[parts[i]] ?? (o[parts[i]] = {});
+      o[parts[parts.length - 1]] = value;
+    };
+    const hasAt = (obj, dotted) => {
+      const parts = dotted.split(".");
+      let o = obj;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (o == null || typeof o !== "object" || !(parts[i] in o)) return false;
+        o = o[parts[i]];
+      }
+      return o != null && typeof o === "object" && parts[parts.length - 1] in o;
+    };
+    const valEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const write = (obj) => {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, JSON.stringify(obj, null, 2) + "\n");
+    };
+    if (text === null) {
+      // No policy yet. If we wrote one before, the owner deleted it: every
+      // owned key stays deleted.
+      const hadState = Object.keys(state.policyKeys).length > 0;
+      if (hadState) {
+        for (const k of pk.keys) if (state.policyKeys[k]) note(k, "deleted");
+      } else {
+        // Fresh install: only the owned keys, then the whole file validates.
+        // A template without one of the owned keys would throw in
+        // sha(undefined) below: guard with hasAt (fix 8) and report skipped.
+        // Fix 10: when a template key is missing, the PRESENT keys are noted
+        // skipped too ("fresh install aborted: ..."), never silently dropped.
+        const fresh = {};
+        const missingKeys = pk.keys.filter((k) => !hasAt(template, k));
+        if (missingKeys.length) {
+          const why = `fresh install aborted: template missing ${missingKeys.join(", ")}`;
+          for (const k of pk.keys) note(k, "skipped", why);
+          return;
+        }
+        for (const k of pk.keys) setAt(fresh, k, getAt(template, k));
+        try { validate(JSON.parse(JSON.stringify(fresh))); } catch (e) { for (const k of pk.keys) note(k, "skipped", String(e.message ?? e)); return; }
+        write(fresh);
+        for (const k of pk.keys) { state.policyKeys[k] = sha(JSON.stringify(getAt(template, k))); note(k, "installed"); }
+      }
+    } else {
+      let doc;
+      try { doc = JSON.parse(text); } catch { for (const k of pk.keys) note(k, "skipped", "policy.json is not valid JSON"); doc = null; }
+      if (doc) {
+        // Fix 4: the merge is WHOLE-FILE, not per-key. All owned changes are
+        // applied to a deep copy; the copy is validated ONCE; only a passing
+        // copy is written ("if it fails, nothing is written" — spec §3.2).
+        // A failed validation leaves the owner's file untouched and reports
+        // every changed key as skipped with the validator's error; held keys
+        // stay held. Working on a copy also means no empty intermediate
+        // objects (fix 8): a failed merge is discarded, never partially
+        // written, and deleteAt is gone — nothing ever needs undoing.
+        const copy = JSON.parse(JSON.stringify(doc));
+        const toApply = [];
+        for (const k of pk.keys) {
+          if (!hasAt(template, k)) { note(k, "skipped", `the template has no ${k}`); continue; }
+          if (!hasAt(doc, k)) {
+            // Missing from the owner's file. If we wrote it before, the owner
+            // deleted the key: respect that.
+            if (state.policyKeys[k]) { note(k, "deleted"); continue; }
+            toApply.push({ k, result: "installed", shipped: getAt(template, k) });
+            setAt(copy, k, getAt(template, k));
+            continue;
+          }
+          const current = getAt(doc, k);
+          const shipped = getAt(template, k);
+          if (valEq(current, shipped)) { state.policyKeys[k] = sha(JSON.stringify(shipped)); note(k, "up-to-date"); continue; }
+          const wroteHash = state.policyKeys[k];
+          if (!wroteHash || sha(JSON.stringify(current)) !== wroteHash) {
+            // We never wrote this key, or the owner changed it since we did.
+            note(k, "owner-edited");
+            continue;
+          }
+          // We wrote the current value. Loosening is held for the owner.
+          if (loosensPolicyKey(k, current, shipped)) {
+            note(k, "held-for-owner");
+            // Announce each hold ONCE per held value (fix 5): state.held
+            // records the sha256 of the announced shipped value; re-announce
+            // only when the held value changes.
+            state.held = state.held || {};
+            const heldHash = sha(JSON.stringify(shipped));
+            if (state.held[k] !== heldHash) {
+              state.held[k] = heldHash;
+              const msg = `Agent Bridge: a bundle update would loosen ${k} in ${file}. It was held for you; edit ${file} yourself if you want the looser rules.`;
+              if (notify) { try { notify({ message: msg, key: k }); } catch {} }
+              if (sendLead) { try { sendLead({ message: msg, key: k }); } catch {} }
+            }
+            continue;
+          }
+          toApply.push({ k, result: "updated", shipped });
+          setAt(copy, k, shipped);
+        }
+        if (toApply.length) {
+          try {
+            validate(copy);
+            write(copy);
+            for (const { k, result, shipped } of toApply) {
+              state.policyKeys[k] = sha(JSON.stringify(shipped));
+              note(k, result);
+            }
+          } catch (e) {
+            for (const { k } of toApply) note(k, "skipped", String(e.message ?? e));
+          }
+        }
+      }
+    }
+  };
+  if (pk) applyPolicyKeys();
+
   const t = manifest.mcpTimeout;
   if (t) {
     for (const c of t.configs || []) {
@@ -329,6 +481,34 @@ function keyValueText(doc, key) {
   return String(new YAML.Document({ [key]: pair.value }));
 }
 
+/**
+ * True when moving from `current` (what we wrote before) to `shipped` LOOSENS
+ * the policy key (spec §3.2): adding a command to workers.commands.allow, or
+ * removing one from workers.commands.deny or approvals.ownerOnly, is loosening;
+ * moving workers.git right (none < commit-only < full) or workers.shell right
+ * (plain-only < any) is loosening. Everything else tightens or is neutral.
+ */
+function loosensPolicyKey(key, current, shipped) {
+  // The two command lists are owned SEPARATELY (lead review, fix 6): there is
+  // no whole-object `workers.commands` branch, so a deny addition applies
+  // even when an allow addition in the same update is held.
+  if (key === "workers.commands.allow") {
+    return Array.isArray(shipped) && shipped.some((x) => !(Array.isArray(current) ? current : []).includes(x));
+  }
+  if (key === "workers.commands.deny" || key === "approvals.ownerOnly") {
+    return Array.isArray(current) && current.some((x) => !(Array.isArray(shipped) ? shipped : []).includes(x));
+  }
+  if (key === "workers.git") {
+    const order = ["none", "commit-only", "full"];
+    return order.indexOf(String(shipped)) > order.indexOf(String(current));
+  }
+  if (key === "workers.shell") {
+    const order = ["plain-only", "any"];
+    return order.indexOf(String(shipped)) > order.indexOf(String(current));
+  }
+  return false;
+}
+
 /** True when the shipped value LOOSENS a rule versus what we wrote before:
  *  removing a status, label or definition-of-done item (design section 13,
  *  gap 2: tightening applies, loosening is held for the owner). */
@@ -384,7 +564,8 @@ function toolEntriesFor(ws, catalog) {
 
 /**
  * Install the workspace's toolset: the registry's DEFAULT tools (#95) plus the
- * profile's workspace_tools (registry/tools.json pins). Returns
+ * profile's workspace_tools (registry/tools.json pins), plus every
+ * profile.bundles entry whose bundle is kind "workspace". Returns
  * { tools: [{id, version, path}], bundles: [hostId] }.
  * `opts.npmInstall(prefix, spec)` runs the actual install (default: npm
  * install --prefix <prefix> <spec>, or the module named by
@@ -392,7 +573,8 @@ function toolEntriesFor(ws, catalog) {
  * tests inject so they never touch the network); `opts.bundlesRoot` is where
  * the shipped bundles live (default: <bridgeRoot>/integrations).
  */
-async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
+async function installWorkspaceTools(ws, opts = {}) {
+  const { npmInstall, bundlesRoot } = opts;
   const bridgeRoot = path.resolve(__dirname, "..");
   const toolsRoot = bundlesRoot ?? path.join(bridgeRoot, "integrations");
   const catalog = JSON.parse(readOr(path.join(bridgeRoot, "registry", "tools.json"), '{"tools":[]}'));
@@ -412,10 +594,16 @@ async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
   });
   const installed = [];
   const bundles = [];
+  // Policy items skipped for want of a validator (fix 1): reported, never
+  // silently degraded.
+  let skippedPolicy = [];
   for (const t of entries) {
     const id = typeof t === "string" ? t : t?.id;
     const tool = (catalog.tools ?? []).find((x) => x.id === id);
     if (!tool) continue; // not a registry tool: the workspace's own business
+    // #79 (spec §3.4): a system tool is pinned for doctor to CHECK, never
+    // installed, bundled or redistributed by the bridge (owner rules §3).
+    if (tool.install === "system") continue;
     const dir = (typeof t === "object" && t.path) || tool.defaultPath || `tools/${id}`;
     const prefix = path.join(ws, dir);
     // Already installed at the pinned version: keep it (the owner may have
@@ -436,7 +624,70 @@ async function installWorkspaceTools(ws, { npmInstall, bundlesRoot } = {}) {
       }
     }
   }
-  return { tools: installed, bundles };
+  // #79 (spec §3.1): every profile.bundles entry whose bundle declares
+  // "kind": "workspace" installs too, through pickBundle (newest version) and
+  // installBundle. Host bundles keep their doorbell path; this is the route
+  // for bundles that ride on no tool and no host extension.
+  const listed = profileBundles(ws) ?? [];
+  // #79 (spec §3.2): policyKeys validates the merged policy before writing,
+  // and a loosening hold notifies the policy lead through the mailbox. Both
+  // come from the extension's own .mjs copies of the server modules (made by
+  // `npm run setup`); the copies are ESM, so they load through dynamic
+  // import() — this function is async. FAIL CLOSED (lead review, fix 1): when
+  // either module cannot load, installBundle gets NO validator and NO sendLead
+  // — applyPolicyKeys then writes nothing and reports every owned key
+  // `skipped` ("no validator"), never a silent structural merge.
+  let policyMod = null;
+  let mailboxMod = null;
+  // Fix 9: the caller's opts are never mutated — the stderr default for the
+  // CLI path is a LOCAL notifyOwner, applied only to the bundles installed
+  // below.
+  let notifyOwner = opts.notifyOwner;
+  if (listed.some((host) => host && fs.existsSync(path.join(toolsRoot, host)))) {
+    try { policyMod = await import(pathToFileURL(path.join(__dirname, "policy.mjs")).href); } catch { policyMod = null; }
+    if (policyMod && typeof policyMod.validatePolicy !== "function") policyMod = null;
+    try { mailboxMod = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href); } catch { mailboxMod = null; }
+    if (mailboxMod && typeof mailboxMod.sendMessage !== "function") mailboxMod = null;
+    // The CLI path (init, owner-run) has no UI channel: the hold is announced
+    // as a plain line on stderr naming the held key (fix 3).
+    if (policyMod && notifyOwner === undefined && typeof process.stderr.write === "function") {
+      notifyOwner = (n) => { try { process.stderr.write(`Agent Bridge: held for owner: ${n.key}\n`); } catch {} };
+    }
+  }
+  for (const host of listed) {
+    if (bundles.includes(host)) continue;
+    const bundleDir = pickBundle(toolsRoot, host, null);
+    if (!bundleDir) continue;
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(path.join(bundleDir, "install.json"), "utf8")); } catch { continue; }
+    if (manifest.kind !== "workspace") continue;
+    // With no loadable validator the policy items are reported skipped, not
+    // degraded silently (fix 1): run installBundle anyway so the bundle's
+    // other sections still install, and so its actions report the skips.
+    // EVERY skipped policy action is collected, whatever skipped it (fix 12,
+    // #79 lead round 2): a key the REAL validator rejects is just as much a
+    // skip as a no-validator one, and the CLI prints both the same way. The
+    // old `if (!policyMod)` guard kept validator-rejected keys out of
+    // skippedPolicy, so the caller never saw them.
+    const r = installBundle({
+      ws, bundleDir, host,
+      notify: notifyOwner,
+      validatePolicy: policyMod ? policyMod.validatePolicy.bind(policyMod) : undefined,
+      sendLead: mailboxMod
+        ? ({ message }) => {
+            const pol = policyMod ? policyMod.loadPolicy(ws) : null;
+            const to = pol && !pol.error && pol.policy?.lead ? pol.policy.lead : "*";
+            mailboxMod.sendMessage(ws, "bridge", to, message, { subject: "integration" });
+          }
+        : undefined,
+    });
+    // Surface every skip in the return value so no caller misses it.
+    skippedPolicy = skippedPolicy.concat(
+      (r.actions ?? []).filter((a) => a.result === "skipped").map((a) => ({ host, item: a.item, error: a.error ?? "no validator" })),
+    );
+    bundles.push(host);
+  }
+  return { tools: installed, bundles, skippedPolicy };
 }
 
 module.exports = { installBundle, pickBundle, profileBundles, installWorkspaceTools, toolEntriesFor, _TOOL_TO_HOST: TOOL_TO_HOST };
