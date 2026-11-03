@@ -126,9 +126,9 @@ describe("source library v0.7.9: paragraph chunking", () => {
     try {
       const q = await server.call("query_corpus", { query: "zephyr-tail beacon", limit: 10 });
       assert.ok(!q.isError, `query_corpus errored: ${q.content[0].text}`);
-      const qBody = JSON.parse(q.content[0].text) as { chunks: Array<{ sourceId: string; text: string }> };
+      const qBody = JSON.parse(q.content[0].text) as { chunks: Array<{ sourceId: string; excerpt: string }> };
       assert.ok(
-        qBody.chunks.some((c) => c.sourceId === "plain-1" && c.text.includes("zephyr-tail beacon")),
+        qBody.chunks.some((c) => c.sourceId === "plain-1" && c.excerpt.includes("zephyr-tail beacon")),
         "query_corpus over MCP did not find the last-line phrase"
       );
       const t = await server.call("search_text", { phrase: "zephyr-tail beacon", limit: 10 });
