@@ -21,7 +21,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadRegistry, mergeHosts, type HostEntry, type Registry } from "./hosts.js";
+import { isWorkspaceMcpHost, loadRegistry, mergeHosts, type HostEntry, type Registry } from "./hosts.js";
 import { loadPolicy } from "./policy.js";
 
 export const INIT_FILE = "init.json";
@@ -67,6 +67,7 @@ export function registryFor(ws: string): Registry {
 /** Registry hosts whose config in `ws` has an agent-bridge server entry. */
 export function configuredHosts(ws: string, reg: Registry): HostEntry[] {
   return reg.hosts.filter((host) => {
+    if (!isWorkspaceMcpHost(host)) return false;
     try {
       const cfg = JSON.parse(fs.readFileSync(path.join(ws, ...host.mcpConfig.path.split("/")), "utf8"));
       return Boolean((cfg?.servers ?? cfg?.mcpServers ?? {})["agent-bridge"]);

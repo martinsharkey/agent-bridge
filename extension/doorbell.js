@@ -223,6 +223,9 @@ async function start(ctx) {
     for (const id of ids) {
       const host = reg.hosts.find((h) => h.id === id);
       if (!host) continue;
+      // User-scoped clients (Codex) are repaired by the CLI's doctor --fix
+      // through the client's own CLI, never by treating them as workspace JSON.
+      if (host.mcpConfig.scope === "user" || !host.mcpConfig.path) continue;
       const abs = path.join(ws, ...host.mcpConfig.path.split("/"));
       let cfg;
       try { cfg = JSON.parse(fs.readFileSync(abs, "utf8")); } catch { cfg = undefined; }

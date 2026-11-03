@@ -28,9 +28,9 @@ const cli = path.join(root, "cli", "agent-bridge.mjs");
 const tmp = (p: string) => mkdtemp(p);
 
 describe("host registry (part R)", () => {
-  it("ships a registry with evidence-backed entries for Claude Code, Zoo, Roo, IBM Bob and VS Code", () => {
+  it("ships evidence-backed entries for Claude Code, Zoo, Roo, IBM Bob, Codex and VS Code", () => {
     const reg = loadRegistry();
-    for (const id of ["claude-code", "zoo", "roo", "ibm-bob", "vscode"]) {
+    for (const id of ["claude-code", "zoo", "roo", "ibm-bob", "vscode", "codex"]) {
       const h = hostById(reg, id);
       assert.ok(h, `registry has ${id}`);
       assert.ok(h!.source, `${id} cites its vendor evidence`);
@@ -53,6 +53,12 @@ describe("host registry (part R)", () => {
     const vscode = hostById(reg, "vscode")!;
     assert.strictEqual(vscode.mcpConfig.path, ".vscode/mcp.json");
     assert.strictEqual(vscode.mcpConfig.format, "vscode");
+    const codex = hostById(reg, "codex")!;
+    assert.strictEqual(codex.api, "mcp-only");
+    assert.strictEqual(codex.mcpConfig.scope, "user");
+    assert.strictEqual(codex.mcpConfig.path, undefined);
+    assert.strictEqual(codex.mcpConfig.format, "codex-cli");
+    assert.strictEqual(codex.mcpConfig.serverName, "agent-bridge");
   });
 
   it("policy `hosts` entries merge over the registry and need no code change", () => {
@@ -83,7 +89,7 @@ describe("host registry (part R)", () => {
     assert.deepStrictEqual([...toolsList()].sort(), [...doctor.BRIDGE_TOOLS].sort());
   });
 
-  it("mcpConfigFor writes each format: claude, roo, bob, vscode", () => {
+  it("mcpConfigFor writes workspace formats and rejects native user-scoped Codex", () => {
     const reg = loadRegistry();
     const server = "/srv/index.js";
     const tools = toolsList();
@@ -97,6 +103,7 @@ describe("host registry (part R)", () => {
     assert.ok(bob.mutate.mcpServers["agent-bridge"].alwaysAllow);
     const vscode = mcpConfigFor(hostById(reg, "vscode")!, { server, tools });
     assert.deepStrictEqual(vscode.mutate.servers, { "agent-bridge": { command: "node", args: [server, "--workspace", "${workspaceFolder}"] } });
+    assert.throws(() => mcpConfigFor(hostById(reg, "codex")!, { server, tools }), /user-scoped MCP configuration/);
   });
 
   it("detects installed hosts from the workspace's MCP configs", () => {
@@ -106,6 +113,7 @@ describe("host registry (part R)", () => {
     const reg = loadRegistry();
     const ids = detectInstalledHosts(reg, [ws]).map((h) => h.id);
     assert.ok(ids.includes("zoo"), `zoo detected from .roo/mcp.json, got ${ids}`);
+    assert.ok(!ids.includes("codex"), "user-scoped Codex registration is not inferred from workspace JSON");
     const empty = detectInstalledHosts(reg, [tmp("ab-hosts-det2-")]);
     assert.deepStrictEqual(empty, []);
   });

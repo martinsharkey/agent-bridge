@@ -39,12 +39,12 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 
 ## Adding a compatible agent
 
-No agent is hard-coded in the bridge. Every host it knows — and any new one — is an entry in
-[`hosts/registry.json`](hosts/registry.json) (shipped, each entry citing its vendor evidence in
-`source`) or in the workspace's `.agent-bridge/policy.json` under `hosts: [...]` (overrides the
-registry by `id`). Adding an agent is a data change, never a code change: `agent-bridge init
---hosts <id>` then writes its MCP config from the entry, and the VS Code extension drives every
-installed extension the entry matches. "Compatible" means one of three `api` types:
+No agent is hard-coded in the bridge. Hosts are described in [`hosts/registry.json`](hosts/registry.json)
+or the workspace's `.agent-bridge/policy.json` under `hosts: [...]`. Hosts using an existing
+workspace-config writer can be added as registry data; a host requiring a native user-scoped CLI
+writer also needs that integration code. `agent-bridge init --hosts <id>` configures the selected
+host, and the VS Code extension drives every installed extension the entry matches. "Compatible"
+means one of these `api` types:
 
 | `api` | What the agent needs | How the bridge reaches it |
 |---|---|---|
@@ -65,7 +65,7 @@ The entry to add (in `hosts/registry.json` for a permanent addition, or
   "hooksPath": ".myfork/settings.json",                  // only for claude-code-hooks
   "mcpConfig": {
     "path": ".myfork/mcp.json",                          // where init writes the server entry
-    "format": "roo",                                     // "roo" | "claude" | "vscode" | "bob"
+    "format": "roo",                                     // workspace JSON format; native user scope uses codex-cli
     "workspaceVar": "${workspaceFolder}",                // the host's workspace variable, or null
     "homeVar": "${env:HOME}",                            // the host's home variable, or null
     "alwaysAllowKey": "alwaysAllow"                      // or null when the host has none
@@ -77,8 +77,15 @@ Formats are grounded in vendor docs: Claude Code `.mcp.json` (mcpServers), Zoo/R
 (mcpServers, alwaysAllow, `${workspaceFolder}`/`${env:VAR}`), IBM Bob `.bob/mcp.json`
 (mcpServers, alwaysAllow), VS Code `.vscode/mcp.json` (`servers`). The registry ships entries only
 where vendor or observed evidence exists (each `source` field names it); Cline, Kilo and others are
-deliberately absent until evidence is added. `agent-bridge init` with no `--hosts` configures the
-hosts already present in the workspace, else Claude Code + Zoo — today's behaviour unchanged.
+deliberately absent until evidence is added. A native user-scoped host uses `"scope": "user"`,
+`"format": "codex-cli"`, and a `serverName`, with no workspace `path`. Init and doctor call the
+host CLI instead of editing its config file. Codex currently uses a single global `agent-bridge`
+registration per user, so setup refuses to redirect an entry already owned by a different workspace.
+The native entry also sets `AGENT_BRIDGE_NAME` to the host's `defaultSeat`, avoiding reliance on
+an unverified Codex handshake name. Use `--hosts codex` to configure it explicitly.
+
+`agent-bridge init` with no `--hosts` configures hosts detected in workspace configs plus those
+recorded by a prior init; if neither exists it uses Claude Code + Zoo.
 
 ## Seats
 
@@ -209,13 +216,14 @@ variable, so this workaround is no longer needed.
 
 ## Set up a workspace
 
-`agent-bridge init /path/to/your/project` (the per-workspace step above) writes, merging with anything
-already there:
+`agent-bridge init /path/to/your/project` (the per-workspace step above) writes workspace files,
+merging with anything already there, and can configure native client entries through their own CLIs:
 
-| File | Purpose |
+| Config | Purpose |
 |---|---|
 | `.mcp.json` | Claude Code → `agent-bridge`; the seat comes from the handshake (workspace from `CLAUDE_PROJECT_DIR`) |
 | `.roo/mcp.json` | Zoo → `agent-bridge`, `--workspace ${workspaceFolder}`, timeout 3600 s; seat from the handshake |
+| Codex user MCP config | Codex → `agent-bridge`; configured with `codex mcp add`, global per user, bound to this workspace |
 | `.claude/settings.json` | SessionStart hook: bridge status + reminder to re-arm the watcher |
 | `.roo/commands/listen.md` | Fallback `/listen` command for Zoo |
 | `.gitignore` | ignores the `.agent-bridge/` mailbox |
@@ -224,7 +232,8 @@ Paths use the host's own workspace variable (`${CLAUDE_PROJECT_DIR}` for Claude 
 for the roo/bob/vscode formats) into the workspace's own runtime, so the config works on any machine with
 the repository checked out anywhere.
 
-Then restart Claude Code in that workspace and approve the `agent-bridge` project MCP server.
+Then restart the configured agents and approve the `agent-bridge` MCP server where the client asks.
+Codex is MCP-only: no idle/closed-session wake hook is implemented or verified.
 
 ## Workspace policy, handles and doctor (v0.6.0)
 

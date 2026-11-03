@@ -30,6 +30,7 @@ const tmp = (p: string) => mkdtemp(p);
 describe("H (#42): init writes the shared tool list into every alwaysAllow host", () => {
   const reg = loadRegistry(root);
   for (const host of reg.hosts.filter((h) => h.mcpConfig.alwaysAllowKey)) {
+    if (!host.mcpConfig.path || host.mcpConfig.scope === "user") continue;
     it(`init --hosts ${host.id}: alwaysAllow equals toolsList()`, () => {
       const ws = tmp("ab-42-");
       seedRuntime(ws);

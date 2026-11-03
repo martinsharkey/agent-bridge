@@ -62,7 +62,10 @@ Both files are merged; global always runs. Workspace hooks apply only to the cur
 
 Claude Code (2.1.x) supports `asyncRewake: true` on command hooks. A command with `asyncRewake: true` runs in the background after `Stop` fires. If the command exits with code 2, Claude Code **wakes the current session** and shows the command's stderr/stdout as a system reminder.
 
-This means: Zoo or Codex can write a pending task to a state file → the `asyncRewake` background process polls until work arrives → exits with code 2 → Claude wakes itself.
+This means an external process that writes the pending-task file can wake the
+Claude session. It does not imply that Codex can be woken or has a matching
+Stop hook; the Codex integration remains MCP-only unless a separate wake
+mechanism is verified.
 
 Proposed hook (not yet configured):
 ```json

@@ -55,6 +55,7 @@ import { configuredHosts, isStray } from "./workspace.js";
 // CLI's writeHostHooks writer alike, so what FAILs here is exactly what the
 // repair replaces (hook-command.ts).
 import { isAgentBridgeHookCommand } from "./hook-command.js";
+import { codexCliPath, codexMcpMatches, getCodexMcpServer, isCodexMcpOwnedByWorkspace, type CodexCommandRunner } from "./codex-mcp.js";
 export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command.js";
 // #79 stage 2 (spec test 14): the source-library corpus loader, for the
 // catalogue sha256 check. corpus.ts uses only node: crypto/fs/path (no SDK),
@@ -234,6 +235,7 @@ export function workspaceRegistry(ws: string, root?: string): Registry {
 export function findMcpEntries(ws: string, root?: string): McpEntry[] {
   const byFile = new Map<string, HostEntry>();
   for (const h of workspaceRegistry(ws, root).hosts) {
+    if (!h.mcpConfig.path || h.mcpConfig.scope === "user") continue;
     const file = path.join(ws, ...h.mcpConfig.path.split("/"));
     if (!byFile.has(file)) byFile.set(file, h);
   }
@@ -263,6 +265,13 @@ export function checkMcpConfigs(
 ): CheckResult {
   const entries = findMcpEntries(ws, root);
   if (entries.length === 0) {
+    const recorded = new Set(recordedHosts(ws) ?? []);
+    const nativeHosts = workspaceRegistry(ws, root).hosts.filter((host) =>
+      host.mcpConfig.scope === "user" && recorded.has(host.id)
+    );
+    if (nativeHosts.length > 0) {
+      return ok("mcp-configs", "no workspace JSON MCP config; native user-scoped MCP host(s) checked separately: " + nativeHosts.map((host) => host.displayName).join(", "));
+    }
     return warn("mcp-configs", "no MCP config in this workspace names agent-bridge", `run agent-bridge init ${ws} to configure the hosts you use`);
   }
   const problems: string[] = [];
@@ -304,6 +313,66 @@ export function checkMcpConfigs(
     return fail("mcp-configs", `${entries.length} agent-bridge config(s); ${problems.length} problem(s)`, `fix or regenerate: ${problems.join("; ")} (agent-bridge init rewrites them)`);
   }
   return ok("mcp-configs", `${entries.length} agent-bridge config(s) resolve: ${[...new Set(entries.map((e) => path.relative(ws, e.file)))].join(", ")}`);
+}
+
+/** Check the native Codex registration only for hosts init recorded here. */
+export function checkCodexMcpConfigs(
+  ws: string,
+  root?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  run?: CodexCommandRunner,
+): CheckResult | undefined {
+  const recorded = new Set(recordedHosts(ws) ?? []);
+  const hosts = workspaceRegistry(ws, root).hosts.filter((host) =>
+    host.mcpConfig.scope === "user" && recorded.has(host.id)
+  );
+  if (hosts.length === 0) return undefined;
+  const checks = hosts.map((host) => checkCodexMcpConfig(ws, host, env, run));
+  const detail = checks.map((check) => check.detail).join("; ");
+  const fixes = checks.map((check) => check.fix).filter(Boolean).join("; ");
+  if (checks.some((check) => check.status === "FAIL")) return fail("codex-mcp", detail, fixes);
+  if (checks.some((check) => check.status === "WARN")) return warn("codex-mcp", detail, fixes);
+  return ok("codex-mcp", detail);
+}
+
+/** Doctor check for a native, user-scoped Codex MCP server. */
+export function checkCodexMcpConfig(
+  ws: string,
+  host: HostEntry,
+  env: NodeJS.ProcessEnv = process.env,
+  run?: CodexCommandRunner,
+): CheckResult {
+  const name = host.mcpConfig.serverName ?? "agent-bridge";
+  const cli = codexCliPath(host.cliPath, env);
+  let current;
+  try {
+    current = getCodexMcpServer(cli, name, run);
+  } catch (error) {
+    return warn("codex-mcp", "Codex user MCP \"" + name + "\" could not be checked with " + cli + ": " + String(error), "ensure the Codex CLI is available at " + cli + ", then run agent-bridge init " + ws + " --hosts " + host.id);
+  }
+  if (!current) {
+    return warn("codex-mcp", "Codex user MCP \"" + name + "\" is not registered", "run agent-bridge init " + ws + " --hosts " + host.id);
+  }
+  if (!isCodexMcpOwnedByWorkspace(current, ws)) {
+    return fail("codex-mcp", "Codex user MCP \"" + name + "\" does not target this workspace; the global entry may belong to another workspace", "do not overwrite the existing Codex entry automatically; choose which workspace should own this user's single global \"" + name + "\" registration");
+  }
+
+  const versions = installedRuntimeVersions(ws);
+  let targetVersion = versions.at(-1);
+  try {
+    const policy = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "policy.json"), "utf8")) as { runtime?: { pin?: string } };
+    if (policy.runtime?.pin && versions.includes(policy.runtime.pin)) targetVersion = policy.runtime.pin;
+  } catch { /* no pin */ }
+  const runtime = targetVersion ? path.join(ws, ".agent-bridge", "runtime", targetVersion) : "";
+  const front = runtime ? path.join(runtime, "server", "build", "front.js") : "";
+  const serverScript = front && fs.existsSync(front) ? front : runtime ? path.join(runtime, "server", "build", "index.js") : "";
+  if (!serverScript || !fs.existsSync(serverScript)) {
+    return fail("codex-mcp", "Codex user MCP \"" + name + "\" targets this workspace, but its expected runtime server is missing", "run agent-bridge doctor --fix to restore the workspace runtime and Codex registration");
+  }
+  if (!codexMcpMatches(current, serverScript, ws, host.defaultSeat)) {
+    return fail("codex-mcp", "Codex user MCP \"" + name + "\" is bound to this workspace but does not match runtime " + targetVersion, "run agent-bridge doctor --fix to refresh the Codex entry for this workspace");
+  }
+  return ok("codex-mcp", "Codex user MCP \"" + name + "\" resolves to .agent-bridge/runtime/" + targetVersion + "/server/build/" + path.basename(serverScript));
 }
 
 // --- #119: runtime versions in configs and hooks ----------------------------
@@ -475,13 +544,13 @@ export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
   // .roo/mcp.json). De-duplicate by file path: one file, one finding.
   const byFile = new Map<string, HostEntry>();
   for (const host of reg.hosts) {
-    if (!host.mcpConfig.alwaysAllowKey) continue;
+    if (!host.mcpConfig.alwaysAllowKey || !host.mcpConfig.path || host.mcpConfig.scope === "user") continue;
     const file = path.join(ws, ...host.mcpConfig.path.split("/"));
     if (!byFile.has(file)) byFile.set(file, host);
   }
   for (const host of byFile.values()) {
     const key = host.mcpConfig.alwaysAllowKey!;
-    const file = path.join(ws, ...host.mcpConfig.path.split("/"));
+    const file = path.join(ws, ...host.mcpConfig.path!.split("/"));
     let cfg: any;
     try {
       cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -507,6 +576,9 @@ export function checkAlwaysAllow(ws: string, root?: string): CheckResult {
     }
   }
   if (checked === 0) {
+    const recorded = new Set(recordedHosts(ws) ?? []);
+    const hasNativeMcpHost = reg.hosts.some((host) => recorded.has(host.id) && host.mcpConfig.scope === "user");
+    if (hasNativeMcpHost) return ok("alwaysAllow", "no workspace alwaysAllow config is expected for the recorded native MCP host");
     return warn("alwaysAllow", "no host config with an alwaysAllow key in this workspace", `run agent-bridge init ${ws}, or ignore this if no such host is used here`);
   }
   if (incomplete > 0) {
@@ -874,6 +946,8 @@ export interface DoctorInput {
    * `<command> --version` and reading stdout (checkSystemTools' own default).
    */
   runVersion?: (command: string) => string | null;
+  /** Codex CLI runner, injected so native MCP checks never mutate a user's config in tests. */
+  runCodex?: CodexCommandRunner;
 }
 
 export interface DoctorReport {
@@ -1207,10 +1281,12 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   // tools opted in gets NO system-tool check at all — no OK row, nothing.
   const pins = systemToolsForWorkspace(ws, input.repo);
   const systemTools = pins.length ? checkSystemTools(pins, input.runVersion) : null;
+  const codexMcp = checkCodexMcpConfigs(ws, input.repo, input.env ?? process.env, input.runCodex);
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
     checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
     checkMcpConfigs(ws, input.repo),
+    ...(codexMcp ? [codexMcp] : []),
     // #119: the runtime versions the configs and hook commands actually use.
     checkMcpConfigVersions(ws, input.repo),
     checkHooksRuntime(ws, input.repo),
@@ -1286,6 +1362,8 @@ export function runDoctorFix(
     withHooks?: boolean;
     /** Builds the server entry the same way init's configFor does. */
     entryFor: (host: HostEntry) => { file: string; mutate: Record<string, any> };
+    /** Repairs a native user-scoped MCP registration through its host CLI. */
+    ensureUserMcp?: (host: HostEntry) => "added" | "updated" | "unchanged";
     /** The init .gitignore append, reused verbatim. */
     ensureGitignore: () => boolean;
     /** v0.6.8 (M5): git rm --cached the given config paths; returns those removed. */
@@ -1306,8 +1384,9 @@ export function runDoctorFix(
   const outsideBefore = new Set(
     recorded
       .map((id) => reg.hosts.find((h) => h.id === id))
-      .filter((h): h is HostEntry => Boolean(h))
+      .filter((h): h is HostEntry => Boolean(h) && Boolean(h && h.mcpConfig.scope !== "user" && h.mcpConfig.path))
       .map((h) => h.mcpConfig.path)
+      .filter((rel): rel is string => typeof rel === "string")
       .filter((rel) => {
         const abs = path.join(ws, ...rel.split("/"));
         let cfg: any;
@@ -1328,6 +1407,27 @@ export function runDoctorFix(
     const host = reg.hosts.find((h) => h.id === id);
     if (!host) {
       warns.push(`recorded host "${id}" is not in the registry or policy hosts; cannot repair it`);
+      continue;
+    }
+    if (host.mcpConfig.scope === "user") {
+      if (!opts.ensureUserMcp) {
+        warns.push(`recorded host "${id}" is user-scoped and no native MCP repair is available`);
+        continue;
+      }
+      try {
+        const result = opts.ensureUserMcp(host);
+        if (result !== "unchanged") {
+          const label = (host.mcpConfig.serverName ?? "agent-bridge") + " (" + host.displayName + ")";
+          repairs.push("Codex user MCP " + label + ": " + result);
+          opts.broadcast?.("Codex user MCP " + label);
+        }
+      } catch (error) {
+        warns.push("Codex user MCP for " + host.displayName + " was not changed: " + String(error));
+      }
+      continue;
+    }
+    if (!host.mcpConfig.path) {
+      warns.push(`recorded host "${id}" has no workspace MCP path and is not marked user-scoped; cannot repair it`);
       continue;
     }
     const { file, mutate } = opts.entryFor(host);
@@ -1383,8 +1483,9 @@ export function runDoctorFix(
   if (opts.untrackConfigs) {
     const tracked = recorded
       .map((id) => reg.hosts.find((h) => h.id === id))
-      .filter((h): h is HostEntry => Boolean(h))
+      .filter((h): h is HostEntry => Boolean(h) && Boolean(h && h.mcpConfig.scope !== "user" && h.mcpConfig.path))
       .map((h) => h.mcpConfig.path)
+      .filter((rel): rel is string => typeof rel === "string")
       .filter((rel) => {
         if (!outsideBefore.has(rel)) {
           // The pre-fix read missed it (absent or unreadable before repair):

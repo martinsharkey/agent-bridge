@@ -111,18 +111,15 @@
       },
       "defaultSeat": "codex",
       "api": "mcp-only",
-      "hooksNote": "Codex 0.153.x supports asyncRewake: true on Stop hooks — same pattern as claude-code-hooks. Hook config path not yet confirmed on this install, so no hooksPath is declared (a declared hooksPath must be workspace-relative; the candidate ~/.codex/settings.json is outside the workspace and is never joined onto it — v0.6.6, one copy per workspace). Integration: integrations/codex/0.153/README.md",
+      "hooksNote": "No Codex wake hook is implemented or verified. Keep this host mcp-only; the bridge can exchange messages only while Codex is active and connected. Integration: integrations/codex/0.153/README.md",
       "cliPath": "~/.local/bin/codex",
-      "wakeCli": "~/.local/bin/codex --resume latest --approval-policy auto-edit -q '<prompt>'",
       "mcpConfig": {
-        "path": ".mcp.json",
-        "format": "claude",
-        "workspaceVar": null,
-        "homeVar": "${HOME}",
-        "alwaysAllowKey": null
+        "scope": "user",
+        "format": "codex-cli",
+        "serverName": "agent-bridge"
       },
-      "source": "openai.codex-audio@26.1021.22027 confirmed installed 2026-10-29; CLI 0.153.4 at ~/.local/bin/codex",
-      "apiNote": "codex-hooks is proposed, not implemented; asyncRewake not yet verified on this install."
+      "source": "openai.codex-audio@26.1021.22027 and Codex CLI 0.153.4 verified 2026-11-03; codex mcp get --json returns the user-scoped stdio command registration.",
+      "apiNote": "MCP only. A Stop/idle wake hook is not implemented or verified; Codex CLI MCP registration is global per user."
     },
     {
       "id": "vscode",

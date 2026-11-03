@@ -23,7 +23,10 @@ const reg = loadRegistry(root);
 
 describe("J: fresh install is accepted for every registry host", () => {
   for (const host of reg.hosts) {
-    it(`${host.id}: init then doctor --json reports no FAIL`, { timeout: 60000 }, () => {
+    it(`${host.id}: init then doctor --json reports no FAIL`, {
+      timeout: 60000,
+      skip: host.id === "codex" && process.platform === "win32" ? "native CLI shim fixture is POSIX-only" : false,
+    }, () => {
       const ws = mkdtemp(`ab-fresh-${host.id}-`);
       // A temp HOME with this host's extension folder and an installed VSIX,
       // so findInstalledVsix resolves the way it would on the owner's machine.
@@ -36,6 +39,19 @@ describe("J: fresh install is accepted for every registry host", () => {
       }
       const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
       delete env.VSCODE_EXTENSIONS_DIR;
+      if (host.id === "codex") {
+        // Codex registration is user-scoped and must use Codex's own CLI.
+        // Give the fresh synthetic home a fake CLI rather than accidentally
+        // consulting the developer's real user registration.
+        const fakeCli = path.join(root, "test", "fixtures", "fake-codex-cli.mjs");
+        const codexState = path.join(home, "fake-codex-state.json");
+        const codexExecutable = path.join(home, ...host.cliPath!.replace(/^~[\\/]/, "").split(/[\\/]/));
+        fs.mkdirSync(path.dirname(codexExecutable), { recursive: true });
+        const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+        fs.writeFileSync(codexExecutable, "#!/bin/sh\nexec " + shellQuote(process.execPath) + " " + shellQuote(fakeCli) + " \"$@\"\n");
+        fs.chmodSync(codexExecutable, 0o755);
+        env.AB_FAKE_CODEX_STATE = codexState;
+      }
       // v0.6.8 (#53): init writes workspace-runtime paths, so the workspace
       // needs the runtime the release installs (server entry + CLI), as setup
       // puts there. Seeded from this tree's own build.

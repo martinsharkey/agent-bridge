@@ -36,13 +36,13 @@ When an extension is upgraded, create a new `<version>/` subfolder alongside the
 | [zoo-code](zoo-code/3.83/README.md) | 3.83.100486 | `zoocodeorganization.zoo-code` | `roo-family` | IPC Unix socket — `StartNewTask` JSON | ✅ |
 | [claude-code](claude-code/2.1/README.md) | 2.1.310 | `anthropic.claude-code` | `claude-code-hooks` | `asyncRewake: true` Stop hook | ✅ |
 | [ibm-bob](ibm-bob/2.3/README.md) | 2.3.0-insider.3 | `ibm.bob-code` | `bob-ide-hooks` | `bobide-insiders chat --reuse-window` | ✅ |
-| [codex](codex/0.153/README.md) | CLI 0.153.4 / ext 26.1021 | `openai.codex-audio` | `codex-hooks` | `codex --resume <id>` or `--bg` dispatch | ✅ |
+| [codex](codex/0.153/README.md) | CLI 0.153.4 / ext 26.1021 | `openai.codex-audio` | `mcp-only` | No idle wake mechanism verified; start/resume Codex manually | ✅ |
 
 ---
 
 ## MCP tool: `lookup_integration`
 
-The agent-bridge MCP server exposes a `lookup_integration` tool so agents can discover how to wake a peer:
+The agent-bridge MCP server exposes a `lookup_integration` tool so agents can inspect the documented integration and its verified availability mechanisms:
 
 ```
 Tool:   lookup_integration

@@ -51,4 +51,4 @@ registry/
 
 ## Relationship to `hosts/registry.json`
 
-`hosts/registry.json` is the **agent host catalogue** — it describes the IDE/agent clients that connect to the bridge (Claude Code, Zoo Code, IBM Bob, VS Code). The `registry/` here is the **MCP server catalogue** — it describes the tools a workspace can use. They are complementary, not the same thing.
+`hosts/registry.json` is the **agent host catalogue** — it describes the IDE/agent clients that connect to the bridge (Claude Code, Zoo Code, IBM Bob, Codex, VS Code). The `registry/` here is the **MCP server catalogue** — it describes the tools a workspace can use. They are complementary, not the same thing.

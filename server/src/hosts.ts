@@ -18,13 +18,13 @@
  *   - "bob-api": an editor extension exporting setChatContent/startTask
  *     (IBM Bob IDE); the doorbell wakes it through extension/bob-wake.js using
  *     the entry's `wake` settings.
- * and how its MCP config is written (`mcpConfig`: path, format, variable
- * syntax, alwaysAllow key). Formats are grounded in vendored vendor docs
- * (see each entry's `source`).
+ * and how its MCP config is written (`mcpConfig`: workspace JSON or native
+ * user-scoped client registration). Formats are grounded in vendored vendor
+ * docs (see each entry's `source`).
  *
  * The tool list lives here too, once: the server registers exactly these
- * tools, the extension repairs exactly these in alwaysAllow, and init writes
- * them into every host config.
+ * tools, the extension repairs them in hosts that expose alwaysAllow, and init
+ * writes them into workspace configs that support that key.
  */
 
 import * as fs from "node:fs";
@@ -72,16 +72,20 @@ export function toolsList(): string[] {
 export type HostApi = "roo-family" | "claude-code-hooks" | "mcp-only" | "bob-api";
 
 export interface McpConfigSpec {
-  /** Workspace-relative config path, e.g. ".roo/mcp.json". */
-  path: string;
-  /** "roo" | "claude" | "vscode" | "bob": which JSON shape to write. */
-  format: "roo" | "claude" | "vscode" | "bob";
+  /** The config's scope. Omitted means a workspace-local config. */
+  scope?: "workspace" | "user";
+  /** Workspace-relative path; user-scoped Codex MCP config has no workspace file. */
+  path?: string;
+  /** JSON formats are workspace-scoped; Codex's own CLI manages user TOML. */
+  format: "roo" | "claude" | "vscode" | "bob" | "codex-cli";
   /** The variable the host substitutes for the workspace folder, or null. */
   workspaceVar?: string | null;
   /** The variable the host substitutes for the home folder, or null. */
   homeVar?: string | null;
   /** Key inside a server entry that lists always-approved tools, or null. */
   alwaysAllowKey?: string | null;
+  /** User-scoped Codex registration name, managed with `codex mcp add`. */
+  serverName?: string;
 }
 
 export interface HostEntry {
@@ -120,6 +124,8 @@ export interface HostEntry {
    */
   extensionsDirs?: string[];
   mcpConfig: McpConfigSpec;
+  /** Optional native client CLI location; `~` is resolved using the current user's home. */
+  cliPath?: string;
   /** Where the entry's facts came from (vendored docs / observation). */
   source?: string;
 }
@@ -187,6 +193,20 @@ export interface McpConfigResult {
   mutate: Record<string, any>;
 }
 
+export function isUserMcpHost(host: HostEntry): boolean {
+  return host.mcpConfig.scope === "user";
+}
+
+export function isWorkspaceMcpHost(
+  host: HostEntry,
+): host is HostEntry & { mcpConfig: McpConfigSpec & { path: string } } {
+  return !isUserMcpHost(host) && typeof host.mcpConfig.path === "string";
+}
+
+export function workspaceMcpPath(host: HostEntry): string | undefined {
+  return isWorkspaceMcpHost(host) ? host.mcpConfig.path : undefined;
+}
+
 /**
  * The agent-bridge server entry for a host, in that host's own config shape.
  * `server` is the already-substituted server script path (absolute or
@@ -197,6 +217,9 @@ export function mcpConfigFor(
   host: HostEntry,
   opts: { server: string; tools: string[]; serverName?: string }
 ): McpConfigResult {
+  if (isUserMcpHost(host) || !host.mcpConfig.path) {
+    throw new Error(`${host.displayName} uses a user-scoped MCP configuration, not a workspace JSON file`);
+  }
   const name = opts.serverName ?? "agent-bridge";
   const wsVar = host.mcpConfig.workspaceVar ?? null;
   const entry: Record<string, any> = { command: "node", args: [opts.server] };
@@ -214,6 +237,7 @@ export function mcpConfigFor(
 export function detectInstalledHosts(reg: Registry, workspaceFolders: string[]): HostEntry[] {
   const found: HostEntry[] = [];
   for (const host of reg.hosts) {
+    if (!isWorkspaceMcpHost(host)) continue;
     for (const ws of workspaceFolders) {
       let cfg: any;
       try {

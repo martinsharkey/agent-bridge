@@ -214,7 +214,15 @@ export function validatePolicy(raw: unknown): Policy {
       if (typeof e.defaultSeat !== "string" || e.defaultSeat.trim() === "") throw new Error(`hosts entry "${e.id}" needs a defaultSeat`);
       if (typeof e.api !== "string" || !["roo-family", "claude-code-hooks", "mcp-only", "bob-api"].includes(e.api)) throw new Error(`hosts entry "${e.id}" api must be one of roo-family | claude-code-hooks | mcp-only | bob-api`);
       if (!e.match || typeof e.match !== "object" || Array.isArray(e.match)) throw new Error(`hosts entry "${e.id}" needs a match object`);
-      if (!e.mcpConfig || typeof e.mcpConfig !== "object" || typeof (e.mcpConfig as any).path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig with a path`);
+      if (!e.mcpConfig || typeof e.mcpConfig !== "object" || Array.isArray(e.mcpConfig)) throw new Error(`hosts entry "${e.id}" needs mcpConfig`);
+      const mcp = e.mcpConfig as Record<string, unknown>;
+      const scope = mcp.scope ?? "workspace";
+      if (scope !== "workspace" && scope !== "user") throw new Error(`hosts entry "${e.id}" mcpConfig.scope must be workspace or user`);
+      if (scope === "workspace" && typeof mcp.path !== "string") throw new Error(`hosts entry "${e.id}" needs mcpConfig.path for workspace scope`);
+      if (scope === "user" && mcp.format !== "codex-cli") throw new Error(`hosts entry "${e.id}" user-scoped mcpConfig.format must be codex-cli`);
+      if (scope !== "user" && mcp.format === "codex-cli") throw new Error(`hosts entry "${e.id}" codex-cli format requires user scope`);
+      if (mcp.serverName !== undefined && (typeof mcp.serverName !== "string" || mcp.serverName.trim() === "")) throw new Error(`hosts entry "${e.id}" mcpConfig.serverName must be a non-empty string`);
+      if (e.cliPath !== undefined && (typeof e.cliPath !== "string" || e.cliPath.trim() === "")) throw new Error(`hosts entry "${e.id}" cliPath must be a non-empty string`);
     }
     out.hosts = p.hosts;
   }

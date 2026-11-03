@@ -233,6 +233,9 @@ const hostsTools = (await import(pathToFileURL(path.join(HOME_DIR, "server/build
 
 /** The agent-bridge server entry for one host, in that host's own config shape. */
 function configFor(host) {
+  if (host.mcpConfig.scope === "user" || !host.mcpConfig.path) {
+    throw new Error(`${host.displayName} uses native user-scoped MCP registration, not a workspace JSON file`);
+  }
   const tools = hostsTools();
   const wsVar = host.mcpConfig.workspaceVar ?? null;
   // v0.6.8: claude-code has no workspaceVar in the registry but understands
@@ -252,6 +255,45 @@ function configFor(host) {
   if (host.mcpConfig.alwaysAllowKey) entry[host.mcpConfig.alwaysAllowKey] = tools;
   const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
   return { file: host.mcpConfig.path, mutate: { [section]: { "agent-bridge": entry } } };
+}
+
+const workspaceHosts = (hosts) => hosts.filter((host) => host.mcpConfig.scope !== "user" && typeof host.mcpConfig.path === "string");
+const userMcpHosts = (hosts) => hosts.filter((host) => host.mcpConfig.scope === "user");
+
+function nativeMcpServerScript(wsDir) {
+  const serverScript = path.join(
+    wsDir, ".agent-bridge", "runtime", activeRuntimeVersion, "server", "build",
+    frontJsShipped() ? "front.js" : "index.js",
+  );
+  if (!fs.existsSync(serverScript)) {
+    throw new Error(`workspace runtime server does not exist: ${serverScript}`);
+  }
+  return serverScript;
+}
+
+async function ensureUserMcpHost(host, wsDir) {
+  if (host.mcpConfig.format !== "codex-cli") {
+    throw new Error(`${host.displayName} has unsupported user-scoped MCP format ${host.mcpConfig.format}`);
+  }
+  const codexMcp = await import(pathToFileURL(path.join(HOME_DIR, "server/build/codex-mcp.js")).href);
+  return codexMcp.ensureCodexMcpConfigured({
+    cli: codexMcp.codexCliPath(host.cliPath, process.env),
+    workspace: wsDir,
+    serverScript: nativeMcpServerScript(wsDir),
+    seat: host.defaultSeat,
+    name: host.mcpConfig.serverName ?? "agent-bridge",
+  });
+}
+
+function previouslyConfiguredHosts(wsDir) {
+  for (const file of [path.join(wsDir, ".agent-bridge", "init.json"), path.join(wsDir, ".agent-bridge", "policy.json")]) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, "utf8"));
+      const ids = file.endsWith("init.json") ? data.hosts : data.initHosts;
+      if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) return ids;
+    } catch { /* try the legacy policy location */ }
+  }
+  return [];
 }
 
 // Legacy default when --hosts is not given and nothing is detected: today's hosts.
@@ -339,7 +381,16 @@ async function init(ws, opts = {}) {
     }
   }
   const hosts = opts.hosts; // resolved HostEntry[]
-  for (const host of hosts) {
+  const localHosts = workspaceHosts(hosts);
+  for (const host of userMcpHosts(hosts)) {
+    try {
+      const result = await ensureUserMcpHost(host, ws);
+      console.log(`agent-bridge: ${host.displayName}: user-scoped MCP registration ${result} (${host.mcpConfig.serverName ?? "agent-bridge"})`);
+    } catch (error) {
+      throw new Error(`could not register ${host.displayName}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  for (const host of localHosts) {
     const { file, mutate } = configFor(host);
     mergeJson(path.join(ws, ...file.split("/")), (d) => {
       for (const [section, servers] of Object.entries(mutate)) {
@@ -395,7 +446,7 @@ async function init(ws, opts = {}) {
       .filter(Boolean);
     const profile = (() => { try { return JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8")); } catch { return null; } })();
     const optedOut = new Set((profile?.workspace_tools ?? []).map((t) => (typeof t === "object" && t?.optOut ? String(t.id) : null)).filter(Boolean));
-    for (const host of hosts) {
+    for (const host of localHosts) {
       const { file } = configFor(host);
       mergeJson(path.join(ws, ...file.split("/")), (d) => {
         const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
@@ -461,7 +512,7 @@ async function init(ws, opts = {}) {
     }
   }
   // roo-family fallback listener (only needed if the VS Code extension is not installed).
-  for (const host of hosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
+  for (const host of localHosts.filter((h) => h.api === "roo-family" && h.mcpConfig.format === "roo")) {
     const dir = path.dirname(path.join(ws, ...host.mcpConfig.path.split("/")));
     fs.mkdirSync(path.join(dir, "commands"), { recursive: true });
     fs.copyFileSync(path.join(HOME_DIR, "templates/listen.md"), path.join(dir, "commands", "listen.md"));
@@ -495,7 +546,7 @@ async function init(ws, opts = {}) {
   const cur = fs.existsSync(gi) ? fs.readFileSync(gi, "utf8") : "";
   let giNew = cur;
   if (!/^\/?\.agent-bridge\/?$/m.test(giNew)) giNew += `${giNew.endsWith("\n") || giNew === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
-  for (const host of hosts) {
+  for (const host of localHosts) {
     const rel = host.mcpConfig.path;
     if (trackedInGit(rel) && carriesOthers(rel)) {
       // #89: tracked and shared — leave .gitignore alone for it and say so.
@@ -544,12 +595,16 @@ async function init(ws, opts = {}) {
       }
     }
   });
+  const hostConfigLines = [
+    ...localHosts.map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`),
+    ...userMcpHosts(hosts).map((h) => `  Codex user MCP (global) ${h.mcpConfig.serverName ?? "agent-bridge"} -> agent-bridge (agent "${h.defaultSeat}")`),
+  ].join("\n");
   console.log(`agent-bridge initialised in ${ws}
- ${[...new Map(hosts.map((h) => [h.mcpConfig.path, h])).values()].map((h) => `  ${h.mcpConfig.path.padEnd(20)} ${h.displayName} -> agent-bridge (agent "${h.defaultSeat}")`).join("\n")}
+ ${hostConfigLines}
  ${hookHosts.map((h) => `  ${h.hooksPath}  hooks ${opts.noHooks ? "UNCHANGED (--no-hooks; the bridge arms them with init or doctor --fix)" : "armed"} (${h.displayName})`).join("\n")}
  ${hosts.some((h) => h.api === "roo-family") ? '  commands/listen.md       (fallback listener for roo-family hosts without the extension)\n' : ""}  .gitignore           .agent-bridge/
 #84: editor windows already open in this folder attach automatically (no window reload needed).
-Next: restart the configured agents in this workspace (approve the project MCP servers), and install the extension once per VS Code:
+Next: restart the configured agents in this workspace (approve the MCP server where the client asks), and install the extension once per VS Code:
   code --install-extension ${path.join(ws, ".agent-bridge", "runtime", activeRuntimeVersion, "extension", "agent-bridge.vsix")}`);
 }
 
@@ -648,7 +703,9 @@ if (cmd === "init") {
     // Default: hosts already configured in this workspace, else today's default set.
     const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
     const detected = hostsMod.detectInstalledHosts(reg, [wsDir]).map((h) => h.id);
-    const ids = detected.length > 0 ? detected : DEFAULT_INIT_HOSTS;
+    const prior = previouslyConfiguredHosts(wsDir);
+    const ids = [...new Set([...detected, ...prior])];
+    if (ids.length === 0) ids.push(...DEFAULT_INIT_HOSTS);
     selected = ids.map(byId);
   }
   opts.hosts = selected;
@@ -782,10 +839,20 @@ const runFix = async (wsDir, _opts = {}) => {
       if (p?.name === "agent-bridge" && !pkg.startsWith(path.join(wsDir, ".agent-bridge"))) { vendoredNote = dir; break; }
     } catch { /* not a vendored copy */ }
   }
+  const codexMcp = await import(pathToFileURL(path.join(HOME_DIR, "server/build/codex-mcp.js")).href);
   const result = await doctor.runDoctorFix(wsDir, {
     ...(runtimeHome ? { runtimeHome } : {}),
     root: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
     entryFor: configFor,
+    ensureUserMcp: (host) => {
+      return codexMcp.ensureCodexMcpConfigured({
+        cli: codexMcp.codexCliPath(host.cliPath, process.env),
+        workspace: wsDir,
+        serverScript: nativeMcpServerScript(wsDir),
+        seat: host.defaultSeat,
+        name: host.mcpConfig.serverName ?? "agent-bridge",
+      });
+    },
     ensureGitignore: () => {
       // The exact write init uses: the mailbox plus every bridge-owned host
       // config (v0.6.8: the configs are generated, so they are git-ignored;
@@ -796,6 +863,7 @@ const runFix = async (wsDir, _opts = {}) => {
       if (!/^\/?\.agent-bridge\/?$/m.test(next)) next += `${next.endsWith("\n") || next === "" ? "" : "\n"}# agent-bridge mailbox\n.agent-bridge/\n`;
       for (const host of regHostsForFix) {
         const rel = host.mcpConfig.path;
+        if (!rel || host.mcpConfig.scope === "user") continue;
         if (!new RegExp(`^${rel.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}$`, "m").test(next)) next += `${next.endsWith("\n") ? "" : "\n"}${rel}\n`;
       }
       if (next === cur) return false;
