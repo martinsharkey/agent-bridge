@@ -2,10 +2,15 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
-## 0.7.9 (unreleased) — paragraph chunking for heading-less sources
+## 0.7.9 (2026-11-03) — paragraph chunking for heading-less sources
+
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR); the new paragraph-chunking tests were seen failing on v0.7.8 (7 of 8) before the fix. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+
+**Lead actions:**
+- None unless your workspace uses the source library. If it does and some sources are plain text with no markdown headings, add `"chunking": "paragraphs"` to those entries in `sources.json`; markdown sources need no change.
 
 Changes:
-- **Paragraph chunking in the source library (TASK-1.3.15).** `chunkMarkdown` drops all text before the first heading, so heading-less plain-text sources (55 of the 61 `.txt` files in the creative-writing corpus) indexed as 0 chunks. `sources.json` now takes a per-source `"chunking": "markdown" | "paragraphs"` field (default `markdown`; markdown mode is unchanged, byte for byte). In paragraph mode the file is split on blank lines into windows of whole paragraphs, each up to `PARAGRAPH_CHUNK_CHAR_CAP` (2,000) characters; every line lands in exactly one chunk. Chunk ids are `l<startLine>` (1-based, stable across loads) and each chunk carries its own sha256, so `[S:src#l123@hash]` citations validate through the existing validator and go stale when the paragraph changes. An unknown `chunking` value warns and skips the source at load; it never crashes.
+- **Paragraph chunking in the source library.** `chunkMarkdown` drops all text before the first heading, so heading-less plain-text sources (for example public-domain `.txt` books) indexed as 0 chunks and could not be searched. `sources.json` now takes a per-source `"chunking": "markdown" | "paragraphs"` field (default `markdown`; markdown mode is unchanged, byte for byte). In paragraph mode the file is split on blank lines into windows of whole paragraphs, each up to `PARAGRAPH_CHUNK_CHAR_CAP` (2,000) characters; every line lands in exactly one chunk. Chunk ids are `l<startLine>` (1-based, stable across loads) and each chunk carries its own sha256, so `[S:src#l123@hash]` citations validate through the existing validator and go stale when the paragraph changes. An unknown `chunking` value warns and skips the source at load; it never crashes.
 
 ## 0.7.8 (2026-11-03) — workspace-kind bundles and an opt-in source library (#79)
 
