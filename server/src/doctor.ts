@@ -1199,6 +1199,73 @@ export function checkSourceLibrary(ws: string, loadIndex?: (ws: string) => { int
   return ok("source-library", "source-library catalogue sha256 checks pass");
 }
 
+// --- v0.7.10: profile registry servers registered in the host MCP configs -----
+
+/**
+ * Every entry in the workspace profile's `registry` array names a registry
+ * server (registry/<id>/manifest.json) the init path writes into each host's
+ * MCP config. WARN when a profile `registry` entry has NO matching entry in
+ * the host MCP configs: the server the workspace opted into is not reachable
+ * by any host. The manifest's `mcpId` overrides the id when present (the same
+ * rule the CLI's writer uses). A workspace with no `registry` array changes
+ * nothing. Config files that are absent or unreadable count as "no entry".
+ */
+export function checkRegistryServers(ws: string, root?: string): CheckResult {
+  let profile: any;
+  try {
+    profile = JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8"));
+  } catch {
+    return ok("registry-servers", "no workspace profile; no registry servers to check");
+  }
+  const entries = Array.isArray(profile?.registry) ? profile.registry : [];
+  const wanted = entries
+    .map((e: unknown) => (typeof e === "string" ? { id: e } : (e ?? {})))
+    .filter((e: { id?: unknown }) => typeof e.id === "string" && e.id !== "")
+    .map((e: { id: string }) => e.id);
+  if (wanted.length === 0) {
+    return ok("registry-servers", "no registry servers in this workspace's profile");
+  }
+  // Every host config the workspace's registry knows, keyed by file path:
+  // each is read once, and the entry may sit under either servers key.
+  const reg = workspaceRegistry(ws, root);
+  const byFile = new Map<string, HostEntry>();
+  for (const h of reg.hosts) {
+    if (!h.mcpConfig?.path) continue;
+    if (!byFile.has(h.mcpConfig.path)) byFile.set(h.mcpConfig.path, h);
+  }
+  const configured = new Set<string>();
+  for (const [rel] of byFile) {
+    let cfg: any;
+    try {
+      cfg = JSON.parse(fs.readFileSync(path.join(ws, ...rel.split("/")), "utf8"));
+    } catch {
+      continue; // absent or unreadable: not configured there
+    }
+    const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
+    for (const name of Object.keys(servers)) configured.add(name);
+  }
+  // A manifest's mcpId overrides its id (the CLI writer's rule); read each
+  // manifest from the bridge root (the shipped registry).
+  const manifestRoot = path.join(root ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."), "registry");
+  const namesFor = (id: string): string[] => {
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(manifestRoot, id, "manifest.json"), "utf8")) as { mcpId?: unknown };
+      return typeof m.mcpId === "string" && m.mcpId ? [id, m.mcpId] : [id];
+    } catch {
+      return [id]; // unknown registry id: checked under the profile's own name
+    }
+  };
+  const missing = wanted.filter((id: string) => !namesFor(id).some((n: string) => configured.has(n)));
+  if (missing.length > 0) {
+    return warn(
+      "registry-servers",
+      `profile registry server(s) not registered in any host MCP config: ${missing.join(", ")}`,
+      "run agent-bridge init (or agent-bridge doctor --fix) to write the registry server entries into the host configs",
+    );
+  }
+  return ok("registry-servers", `${wanted.length} profile registry server(s) registered in the host MCP configs: ${wanted.join(", ")}`);
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   // #79 fix 4: the system-tools check runs only for the tools the workspace's
   // profile opted into (`workspace_tools`), through the injected
@@ -1234,6 +1301,9 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkVendoredCopy(ws, input.repo),
     checkToolset(ws, input.repo),
     ...(systemTools ? [systemTools] : []),
+    // v0.7.10: every profile registry server is registered in the host MCP
+    // configs (init writes them; doctor WARNs when one is missing).
+    checkRegistryServers(ws, input.repo),
     // #79 stage 2 (spec test 14): catalogue sha256 mismatches, only for
     // workspaces that opted in with the source-library registry entry —
     // a workspace without the entry gets NO source-library row at all

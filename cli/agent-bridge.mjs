@@ -271,6 +271,74 @@ function registryForSync(ws) {
   return { hosts: [...byId.values()] };
 }
 
+/**
+ * v0.7.10: write the profile's registry servers (registry/<id>/manifest.json)
+ * into every given host's MCP config — the same writer for init and the
+ * doctor --fix self-heal, so the two can never drift (the writeHostHooks
+ * pattern). Source travels with the bridge release; data stays under the
+ * workspace. The manifest's startArgs may be an array of strings or a single
+ * whitespace-separated string (the shape v0.7.9 shipped): both are accepted,
+ * the string by splitting on whitespace. Only ENOENT on the manifest is an
+ * unknown registry id (the workspace's own business, silently skipped); any
+ * other error is printed once, naming the registry id, and never swallowed.
+ */
+function writeProfileRegistryServers(ws, hosts) {
+  let profile = null;
+  try {
+    profile = JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8"));
+  } catch { /* no profile: no registry servers */ }
+  const wanted = profile?.registry ?? [];
+  if (!Array.isArray(wanted) || wanted.length === 0) return;
+  // Resolve and validate each manifest ONCE, before the host loop, so a
+  // malformed manifest is reported exactly once (not once per host) and the
+  // per-host loop only writes already-resolved entries.
+  const resolved = [];
+  for (const r of wanted) {
+    // One rule for a registry entry, matching doctor's checkRegistryServers:
+    // a plain string ("source-library") or {id}. Skipping only strings here
+    // gave a WARN that --fix could never clear.
+    const id = typeof r === "string" ? r : r?.id;
+    if (typeof id !== "string" || !id) continue;
+    const manifestPath = path.join(HOME_DIR, "registry", id, "manifest.json");
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      // Type checks BEFORE anything is built from the fields: `src` below is
+      // built from manifest.source only after source is known to be a string.
+      if (typeof manifest.source !== "string" || !manifest.source) throw new TypeError("source is not a string");
+      const rawArgs = typeof manifest.startArgs === "string"
+        ? manifest.startArgs.split(/\s+/).filter(Boolean)
+        : (manifest.startArgs ?? []);
+      if (!Array.isArray(rawArgs)) throw new TypeError(`startArgs is neither a string nor an array (got ${typeof manifest.startArgs})`);
+      resolved.push({ mcpId: manifest.mcpId ?? id, runtime: manifest.runtime, source: manifest.source, rawArgs });
+    } catch (e) {
+      // Only ENOENT on the manifest is an unknown registry id: the
+      // workspace's own business, silently skipped. Any other error
+      // (a malformed manifest field, unreadable JSON) is printed once
+      // naming the registry id, and never swallowed.
+      if (e && e.code === "ENOENT") continue;
+      console.error(`agent-bridge: registry server "${id}" could not be registered: ${e && e.message ? e.message : e}`);
+    }
+  }
+  if (resolved.length === 0) return;
+  for (const host of hosts) {
+    const { file } = configFor(host);
+    mergeJson(path.join(ws, ...file.split("/")), (d) => {
+      const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+      d[section] ??= {};
+      const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+      for (const m of resolved) {
+        // The registry server travels with the bridge release: its source
+        // is reached through the workspace runtime (layout spec §3 rule 2).
+        const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${m.source}`;
+        d[section][m.mcpId] = {
+          command: m.runtime === "python3" ? "python3" : "node",
+          args: [src, ...m.rawArgs.map((a) => String(a).replace("${workspace}", wsVar))],
+        };
+      }
+    });
+  }
+}
+
 async function init(ws, opts = {}) {
   // #89 (lead's report, 2026-10-31): validate lead and worker modes up front
   // through validatePolicy's own rules, so a bad value is refused here with a
@@ -406,24 +474,11 @@ async function init(ws, opts = {}) {
           if (host.mcpConfig.alwaysAllowKey && tool.mcp.alwaysAllow) entry[host.mcpConfig.alwaysAllowKey] = tool.mcp.alwaysAllow;
           d[section][tool.id] = entry;
         }
-        // The profile's registry servers (registry/<id>/manifest.json): source
-        // travels with the bridge release; data stays under the workspace.
-        for (const r of profile?.registry ?? []) {
-          const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
-          try {
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-            const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
-            // The registry server travels with the bridge release: its source
-            // is reached through the workspace runtime (layout spec §3 rule 2).
-            const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${manifest.source}`;
-            d[section][manifest.mcpId ?? r.id] = {
-              command: manifest.runtime === "python3" ? "python3" : "node",
-              args: [src, ...(manifest.startArgs ?? []).map((a) => String(a).replace("${workspace}", wsVar))],
-            };
-          } catch { /* unknown registry id: the workspace's own business */ }
-        }
       });
     }
+    // The profile's registry servers (registry/<id>/manifest.json): source
+    // travels with the bridge release; data stays under the workspace.
+    writeProfileRegistryServers(ws, hosts);
   }
   // #95: the generated guide, written after the toolset install so it is
   // generated from what actually landed. Bridge-owned: regenerated, never
@@ -756,10 +811,13 @@ const runFix = async (wsDir, _opts = {}) => {
     toolsetNote = ` Default toolset check failed: ${e && e.message ? e.message : e}`;
   }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
-  // The workspace's registry hosts (for the gitignore of bridge-owned configs).
+  // The workspace's registry hosts (for the gitignore of bridge-owned configs,
+  // and for the registry-server re-registration below — one hosts.js load and
+  // one registry read shared by both; no third copy of the resolution).
+  let hostsMod = null;
   let regHostsForFix = [];
   try {
-    const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+    hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
     regHostsForFix = hostsMod.loadRegistry(HOME_DIR).hosts;
   } catch { /* no registry readable: only the mailbox line is ensured */ }
   const broadcast = (what) => {
@@ -824,6 +882,22 @@ const runFix = async (wsDir, _opts = {}) => {
     },
     broadcast,
   });
+  // v0.7.10: the profile's registry servers are re-registered by the SAME
+  // writer init uses (writeProfileRegistryServers), so the self-heal restores
+  // a missing source-library (or any other registry) entry.
+  let registeredHosts = [];
+  try {
+    if (!hostsMod) throw new Error("the hosts module could not be loaded earlier in this fix");
+    const policy = await import(pathToFileURL(path.join(HOME_DIR, "server/build/policy.js")).href);
+    const pr = policy.loadPolicy(wsDir);
+    registeredHosts = hostsMod.mergeHosts({ hosts: regHostsForFix }, pr.error ? undefined : pr.policy?.hosts).hosts.filter((h) => (mb.recordedHosts(wsDir) ?? []).includes(h.id));
+    if (registeredHosts.length === 0) registeredHosts = hostsMod.detectInstalledHosts({ hosts: regHostsForFix }, [wsDir]);
+  } catch (e) {
+    // Never swallowed: the cause is reported as a WARN so the owner sees why
+    // the registry-server self-heal did not run.
+    result.warns.push(`registry-server re-registration skipped: no registry readable (${e && e.message ? e.message : e})`);
+  }
+  if (registeredHosts.length > 0) writeProfileRegistryServers(wsDir, registeredHosts);
   if (vendoredNote) result.warns.push(`${vendoredNote}/ is a vendored bridge copy: the configs now point at the workspace runtime; the vendored folder is left in place for the workspace's lead to remove through its own review gate`);
   if (toolsetNote) result.repairs.push(`default toolset: ${toolsetNote.trim()}`);
   return result;

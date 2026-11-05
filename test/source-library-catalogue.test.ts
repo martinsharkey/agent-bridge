@@ -474,7 +474,10 @@ describe("source library test 21: own SDK and zod, nothing added, literals clean
     assert.strictEqual(manifest.id, "source-library");
     assert.strictEqual(manifest.runtime, "node");
     assert.strictEqual(manifest.dataPath, ".agent-bridge/source-library");
-    assert.deepStrictEqual(manifest.startArgs, "--workspace ${workspace}");
+    // From v0.7.10, startArgs is an array and source names the build.
+    // The string form and the src path couldn't be registered or spawned by a host.
+    assert.deepStrictEqual(manifest.startArgs, ["--workspace", "${workspace}"], "startArgs is an array of strings");
+    assert.strictEqual(manifest.source, "server/build/source-library/index.js", "source names the runnable build, not the TypeScript source");
     assert.strictEqual(manifest.version, JSON.parse(fs.readFileSync(path.join(root, "server", "package.json"), "utf8")).version, "manifest version must come from server/package.json");
     assert.strictEqual(manifest.toolCount, (manifest.tools as unknown[]).length, "toolCount must match the tools array");
   });
