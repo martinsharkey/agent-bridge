@@ -2,6 +2,13 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.10
+
+Changes:
+- **Profile registry servers in the host MCP configs.** A workspace profile's `registry` entries (the source-library is the shipped one) are now written into every host's MCP config by `init` and restored by `doctor --fix`, through one shared writer so the two paths can never drift. Each manifest is resolved and validated once per run, so a malformed manifest is reported exactly once, naming the registry id; only a missing manifest (an unknown registry id) is silently skipped.
+- **Manifest shape.** A registry manifest's `startArgs` is an array of strings (the single whitespace-separated string the previous release shipped is still accepted), and its `source` names the built server under `server/build`, reached through the workspace runtime — the TypeScript source path cannot be spawned by a host.
+- **Doctor: registry-servers WARN.** `doctor` now WARNs when a profile registry server has no matching entry in any host MCP config, with the fix command in the hint.
+
 ## 0.7.9 (2026-11-03) — paragraph chunking for heading-less sources
 
 Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR); the new paragraph-chunking tests were seen failing on v0.7.8 (7 of 8) before the fix. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).

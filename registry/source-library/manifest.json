@@ -4,9 +4,9 @@
   "description": "Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace.",
   "toolCount": 7,
   "runtime": "node",
-  "source": "server/src/source-library/index.ts",
+  "source": "server/build/source-library/index.js",
   "dataPath": ".agent-bridge/source-library",
-  "startArgs": "--workspace ${workspace}",
+  "startArgs": ["--workspace", "${workspace}"],
   "tools": [
     {
       "name": "query_corpus",
