@@ -829,11 +829,66 @@ const runFix = async (wsDir, _opts = {}) => {
   return result;
 };
 
-// #49: the doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
+// #140 (F7): ONE shared filter for `watch` and `wake` — the two commands must
+// never disagree about what counts as new work for a seat. The filter is
+// RE-EVALUATED on each loop (not a frozen list): whether a reply is held is a
+// live question (a waiter can exit), so the answer can change between ticks.
+//
+// A message counts as new work for `seat` when it is addressed to the seat and
+// either (a) it is not a reply (a plain new request), or (b) it is a reply to
+// one of the seat's requests AND no live ask/wait process holds it — the F7
+// case: a worker's completion report is a reply, the ask that waited for it
+// can be gone (timeout, closed window), and no one wakes without this. It
+// also counts when it is an alert the doorbell sends while a request of the
+// seat is in flight (<seat>-question / <seat>-approval) — those carry a
+// replyTo but are for the seat, not the waiter.
+//
+// The liveness test: a live ask or wait holds a reply when its hold file
+// (.agent-bridge/waiting/<seat>/<replyTo>.json) exists and names a live pid.
+// ask/wait remove it when they return (reply or timeout); if one is killed
+// instead, the file stays but its pid is dead, so the reply counts as unheld. Watch does NOT take
+// or keep its own lock: two watchers of one seat share the work, one message
+// read by one is acked and never re-delivered (#165's loop guard is that
+// readInbox acks; the woken set in wake is per-seat and survives).
+//
+// The #49 doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
 // (v0.6), where <seat> is any registry seat — the names come from the
 // registry, never literals, and the pattern must not stay on the stale
 // `bridge-question`/`bridge-approval` forms.
 const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map((h) => h.defaultSeat).filter(Boolean))].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})-(question|approval)$`);
+
+// #140: where ask/wait record that they hold a reply for a seat. Under
+// <workspace>/.agent-bridge/waiting/<seat>/<replyTo>.json (the id of the
+// REQUEST whose reply they hold). Per-seat: two seats asking each other never
+// collide. A .waker-style suffix is NOT needed: the file name is the request
+// id, which is unique per request.
+function waitingDir(seat) {
+  return path.join(ws, ".agent-bridge", "waiting", seat);
+}
+function holdReply(seat, replyToId) {
+  const file = path.join(waitingDir(seat), `${replyToId}.json`);
+  fs.mkdirSync(waitingDir(seat), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  return file;
+}
+function releaseReply(seat, replyToId) {
+  try { fs.unlinkSync(path.join(waitingDir(seat), `${replyToId}.json`)); } catch { /* not held */ }
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+// Is this reply still held by a LIVE waiter (the ask/wait that wants it)?
+function replyHeld(seat, replyToId) {
+  try {
+    const h = JSON.parse(fs.readFileSync(path.join(waitingDir(seat), `${replyToId}.json`), "utf8"));
+    return typeof h.pid === "number" && alive(h.pid);
+  } catch {
+    return false; // not held (or unreadable): no live waiter
+  }
+}
+// The one filter watch and wake share (#140). `seat` is the watching seat.
+// readInbox already limits the inbox to messages sent to the seat or to every
+// seat; broadcasts must still wake it (they can ask the seat by name).
+const heldReplyFilter = (seat) => (m) =>
+  !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "") || !replyHeld(seat, m.replyTo);
 
 // #49: ask must not return on the first alert. While waiting for the reply
 // (the message whose replyTo is the request id), every other unread message —
@@ -844,6 +899,9 @@ if (cmd === "ask") {
   const me = requireMe();
   const timeoutMs = Number(a3 || 3600) * 1000;
   const sent = mb.sendMessage(ws, me, a1, body(a2));
+  // #140: this ask holds the reply to `sent` while it lives, so `watch` does
+  // not double-report it (the waiter gets it; see heldReplyFilter above).
+  holdReply(me, sent.id);
   const deadline = Date.now() + timeoutMs;
   // #49: alerts print to stderr, each once; the wait itself never acks
   // anything (an acked reply would be lost to the filter below).
@@ -865,6 +923,7 @@ if (cmd === "ask") {
     check();
   });
   out({ sent, reply: r ?? null });
+  releaseReply(me, sent.id); // #140: no longer holding it
   process.exit(r ? 0 : 5);
 } else if (cmd === "wait") {
   // #49: resume waiting for the reply to a request an ask gave up on.
@@ -875,6 +934,9 @@ if (cmd === "ask") {
     console.error(`agent-bridge: no message with id ${a1}`);
     process.exit(64);
   }
+  // #140: like ask, a wait holds the reply to the request it resumes, so a
+  // running watch does not double-report what this process is about to get.
+  holdReply(me, a1);
   const deadline = Date.now() + timeoutMs;
   const r = await new Promise((resolve) => {
     const check = () => {
@@ -886,6 +948,7 @@ if (cmd === "ask") {
     check();
   });
   out({ waitedFor: a1, reply: r ?? null });
+  releaseReply(me, a1); // #140: no longer holding it
   process.exit(r ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
 // F4: cancel a request. With AGENT_BRIDGE_NAME set, the CLI cancels as that
@@ -970,19 +1033,20 @@ else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, r
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
-  // #49: an unsolicited message is one with no replyTo, or an alert the
-  // doorbell sends while a request of ours is in flight (<seat>-question /
-  // <seat>-approval, matched by the registry-derived pattern above).
-  const fresh = (m) => !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "");
+  // #140: the filter is heldReplyFilter — ONE shared filter, the same one
+  // `wake` uses, so the two commands can never disagree about what counts as
+  // new work. A reply to an earlier request of ours counts as new work when no
+  // live ask/wait holds it; see the comment at heldReplyFilter below.
+  const seat = requireMe();
+  const fresh = heldReplyFilter(seat);
   for (;;) {
-    const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
+    const waiting = mb.readInbox(ws, seat, { filter: fresh });
     if (waiting.length > 0) {
-      const seat = requireMe();
       out({
         you: youAre(seat),
         messages: waiting.map((m) => {
           const d = mb.addressFor(seat, m);
-          return { id: m.id, from: m.from, addressedTo: d.addressedTo, forYou: d.forYou, note: d.note, subject: m.subject, body: m.body.slice(0, 800) };
+          return { id: m.id, from: m.from, addressedTo: d.addressedTo, forYou: d.forYou, note: d.note, subject: m.subject, replyTo: m.replyTo, body: m.body.slice(0, 800) };
         }),
       });
       process.exit(0);
@@ -1025,8 +1089,14 @@ else if (cmd === "watch") {
   // Announced-but-unread messages must not wake the seat on every turn.
   const wokenFile = path.join(dir, `${seat}.woken`); // not .json: agents/*.json is read as seat records
   const woken = new Set((() => { try { return JSON.parse(fs.readFileSync(wokenFile, "utf8")); } catch { return []; } })());
+  // #140: the SAME filter watch uses (heldReplyFilter above) — one filter,
+  // not two copies, so the two commands can never disagree about what counts
+  // as new work. The woken set stays as #165's loop guard on top of it: a
+  // message wake already announced is never announced again, whatever the
+  // filter says.
+  const freshFilter = heldReplyFilter(seat);
   for (;;) {
-    const fresh = mb.readInbox(ws, seat).filter((m) => !woken.has(m.id));
+    const fresh = mb.readInbox(ws, seat, { filter: freshFilter }).filter((m) => !woken.has(m.id));
     if (fresh.length > 0) {
       for (const m of fresh) woken.add(m.id);
       fs.writeFileSync(wokenFile, JSON.stringify([...woken].slice(-500)));
