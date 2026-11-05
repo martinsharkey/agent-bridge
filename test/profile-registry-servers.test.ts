@@ -19,12 +19,14 @@
 //   but a missing manifest, so a malformed field was silently dropped.
 // - the doctor WARN test: doctor had no check for profile registry servers,
 //   so a missing registration was invisible to it.
+// - the string-entry test: eb22855 skips string entries, so a plain
+//   "source-library" profile entry was never written.
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtemp } from "./helpers/temp-dir.js";
 import { seedRuntime } from "./helpers/seed-runtime.js";
 import { runDoctor } from "../server/src/doctor.js";
@@ -34,14 +36,18 @@ import { StdioClientTransport } from "../server/node_modules/@modelcontextprotoc
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "cli", "agent-bridge.mjs");
 
-/** Run the real CLI entry point (init or doctor) against a fixture workspace. */
+/** Run the real CLI entry point (init or doctor) against a fixture workspace.
+ * `init` takes the workspace as a bare argument; `doctor` reads its workspace
+ * only from --workspace (otherwise it falls back to the git toplevel, which is
+ * the repo worktree, not the fixture). spawnSync so stderr is captured too:
+ * execFileSync on success returns stdout only, and the writer's malformed-
+ * manifest report goes to console.error. */
 function runCli(sub: string, ws: string, args: string[], env: Record<string, string> = {}): { code: number | null; out: string } {
-  try {
-    const out = execFileSync(process.execPath, [cli, sub, ws, ...args], { encoding: "utf8", env: { ...process.env, ...env } });
-    return { code: 0, out };
-  } catch (e: any) {
-    return { code: e.status, out: `${e.stdout ?? ""}${e.stderr ?? ""}` };
-  }
+  const argv = sub === "doctor"
+    ? [cli, "--workspace", ws, "doctor", ...args]
+    : [cli, sub, ws, ...args];
+  const r = spawnSync(process.execPath, argv, { encoding: "utf8", env: { ...process.env, ...env } });
+  return { code: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") };
 }
 
 /** A fixture workspace with a generic corpus and the source-library opt-in.
@@ -186,17 +192,42 @@ describe("v0.7.10: profile registry servers in host MCP configs", () => {
     // registration was invisible.
     const ws = fixtureWs("reg-warn");
     seedRuntime(ws);
-    // No init: the profile opts in, but no host config has the entry.
+    // init first: doctor's checkSeats throws AGENT_BRIDGE_NOT_INITIALISED on
+    // a never-initialised folder, so the check cannot run without it.
+    const r0 = runCli("init", ws, ["--hosts", "zoo"]);
+    assert.strictEqual(r0.code, 0, r0.out);
+    // Delete the entry the way the --fix test does: the profile opts in, but
+    // no host config has it.
+    const rooFile = path.join(ws, ".roo", "mcp.json");
+    const cfg = JSON.parse(fs.readFileSync(rooFile, "utf8"));
+    delete cfg.mcpServers["source-library"];
+    fs.writeFileSync(rooFile, JSON.stringify(cfg, null, 2) + "\n");
     const report = runDoctor(ws, { repo: root, workspaceFolders: [ws] });
     const check = report.checks.find((c) => c.name === "registry-servers");
     assert.ok(check, "a registry-servers check exists");
     assert.strictEqual(check.status, "WARN", `WARN on the missing registration, got ${check.status}: ${check.detail}`);
     assert.match(check.detail, /source-library/, "the WARN names the missing server");
-    // With the entry present (through init), the check is OK.
+    // With the entry present (through init again), the check is OK.
     const r = runCli("init", ws, ["--hosts", "zoo"]);
     assert.strictEqual(r.code, 0, r.out);
     const report2 = runDoctor(ws, { repo: root, workspaceFolders: [ws] });
     const check2 = report2.checks.find((c) => c.name === "registry-servers")!;
     assert.strictEqual(check2.status, "OK", `OK once registered: ${check2.detail}`);
+  });
+
+  it("a string registry entry (\"source-library\", not {id}) is written like any other", () => {
+    // Fails on eb22855: writeProfileRegistryServers skipped entries without a
+    // string .id, so the plain-string form doctor accepts left a WARN that
+    // --fix could never clear.
+    const ws = mkdtemp("reg-string");
+    const dir = path.join(ws, "corpus");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "doc.md"), "# Heading\n\nfixture body text\n");
+    fs.writeFileSync(path.join(dir, "sources.json"), JSON.stringify({ sources: [{ id: "src-1", title: "Fixture Source", licence: "CC0-1.0", attribution: "Public domain", path: "doc.md" }] }));
+    fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ registry: ["source-library"] }));
+    const version = seedRuntime(ws);
+    const r = runCli("init", ws, ["--hosts", "claude-code"]);
+    assert.strictEqual(r.code, 0, r.out);
+    assertEntry(path.join(ws, ".mcp.json"), version, r.out);
   });
 });

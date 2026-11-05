@@ -294,8 +294,12 @@ function writeProfileRegistryServers(ws, hosts) {
   // per-host loop only writes already-resolved entries.
   const resolved = [];
   for (const r of wanted) {
-    if (!r || typeof r.id !== "string") continue;
-    const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
+    // One rule for a registry entry, matching doctor's checkRegistryServers:
+    // a plain string ("source-library") or {id}. Skipping only strings here
+    // gave a WARN that --fix could never clear.
+    const id = typeof r === "string" ? r : r?.id;
+    if (typeof id !== "string" || !id) continue;
+    const manifestPath = path.join(HOME_DIR, "registry", id, "manifest.json");
     try {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       // Type checks BEFORE anything is built from the fields: `src` below is
@@ -305,14 +309,14 @@ function writeProfileRegistryServers(ws, hosts) {
         ? manifest.startArgs.split(/\s+/).filter(Boolean)
         : (manifest.startArgs ?? []);
       if (!Array.isArray(rawArgs)) throw new TypeError(`startArgs is neither a string nor an array (got ${typeof manifest.startArgs})`);
-      resolved.push({ mcpId: manifest.mcpId ?? r.id, runtime: manifest.runtime, source: manifest.source, rawArgs });
+      resolved.push({ mcpId: manifest.mcpId ?? id, runtime: manifest.runtime, source: manifest.source, rawArgs });
     } catch (e) {
       // Only ENOENT on the manifest is an unknown registry id: the
       // workspace's own business, silently skipped. Any other error
       // (a malformed manifest field, unreadable JSON) is printed once
       // naming the registry id, and never swallowed.
       if (e && e.code === "ENOENT") continue;
-      console.error(`agent-bridge: registry server "${r.id}" could not be registered: ${e && e.message ? e.message : e}`);
+      console.error(`agent-bridge: registry server "${id}" could not be registered: ${e && e.message ? e.message : e}`);
     }
   }
   if (resolved.length === 0) return;
