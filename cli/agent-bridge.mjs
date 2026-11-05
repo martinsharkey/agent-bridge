@@ -271,6 +271,76 @@ function registryForSync(ws) {
   return { hosts: [...byId.values()] };
 }
 
+/**
+ * v0.7.10: write the profile's registry servers (registry/<id>/manifest.json)
+ * into every given host's MCP config — the same writer for init and the
+ * doctor --fix self-heal, so the two can never drift (the writeHostHooks
+ * pattern). Source travels with the bridge release; data stays under the
+ * workspace. The manifest's startArgs may be an array of strings or a single
+ * whitespace-separated string (the shape v0.7.9 shipped): both are accepted,
+ * the string by splitting on whitespace. Only ENOENT on the manifest is an
+ * unknown registry id (the workspace's own business, silently skipped); any
+ * other error is printed once, naming the registry id, and never swallowed.
+ */
+function writeProfileRegistryServers(ws, hosts) {
+  let profile = null;
+  try {
+    profile = JSON.parse(fs.readFileSync(path.join(ws, ".workspace-profile.json"), "utf8"));
+  } catch { /* no profile: no registry servers */ }
+  const wanted = profile?.registry ?? [];
+  if (!Array.isArray(wanted) || wanted.length === 0) return;
+  // Resolve and validate each manifest ONCE, before the host loop, so a
+  // malformed manifest is reported exactly once (not once per host) and the
+  // per-host loop only writes already-resolved entries.
+  const resolved = [];
+  for (const r of wanted) {
+    // One rule for a registry entry, matching doctor's checkRegistryServers:
+    // a plain string ("source-library") or {id}. Skipping only strings here
+    // gave a WARN that --fix could never clear.
+    const id = typeof r === "string" ? r : r?.id;
+    if (typeof id !== "string" || !id) continue;
+    const manifestPath = path.join(HOME_DIR, "registry", id, "manifest.json");
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      // Type checks BEFORE anything is built from the fields: `src` below is
+      // built from manifest.source only after source is known to be a string.
+      if (typeof manifest.source !== "string" || !manifest.source) throw new TypeError("source is not a string");
+      const rawArgs = typeof manifest.startArgs === "string"
+        ? manifest.startArgs.split(/\s+/).filter(Boolean)
+        : (manifest.startArgs ?? []);
+      if (!Array.isArray(rawArgs)) throw new TypeError(`startArgs is neither a string nor an array (got ${typeof manifest.startArgs})`);
+      resolved.push({ mcpId: manifest.mcpId ?? id, runtime: manifest.runtime, source: manifest.source, rawArgs });
+    } catch (e) {
+      // Only ENOENT on the manifest is an unknown registry id: the
+      // workspace's own business, silently skipped. Any other error
+      // (a malformed manifest field, unreadable JSON) is printed once
+      // naming the registry id, and never swallowed.
+      if (e && e.code === "ENOENT") continue;
+      console.error(`agent-bridge: registry server "${id}" could not be registered: ${e && e.message ? e.message : e}`);
+    }
+  }
+  if (resolved.length === 0) return;
+  for (const host of hosts) {
+    const { file } = configFor(host);
+    mergeJson(path.join(ws, ...file.split("/")), (d) => {
+      const section = host.mcpConfig.format === "vscode" ? "servers" : "mcpServers";
+      d[section] ??= {};
+      const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+      for (const m of resolved) {
+        // The registry server travels with the bridge release: its source
+        // is reached through the workspace runtime (layout spec §3 rule 2),
+        // the same runtime version the agent-bridge entry uses (pin or newest
+        // installed), never the CLI's own version.
+        const src = `${wsVar}/.agent-bridge/runtime/${activeRuntimeVersion}/${m.source}`;
+        d[section][m.mcpId] = {
+          command: m.runtime === "python3" ? "python3" : "node",
+          args: [src, ...m.rawArgs.map((a) => String(a).replace("${workspace}", wsVar))],
+        };
+      }
+    });
+  }
+}
+
 async function init(ws, opts = {}) {
   // #89 (lead's report, 2026-10-31): validate lead and worker modes up front
   // through validatePolicy's own rules, so a bad value is refused here with a
@@ -406,24 +476,11 @@ async function init(ws, opts = {}) {
           if (host.mcpConfig.alwaysAllowKey && tool.mcp.alwaysAllow) entry[host.mcpConfig.alwaysAllowKey] = tool.mcp.alwaysAllow;
           d[section][tool.id] = entry;
         }
-        // The profile's registry servers (registry/<id>/manifest.json): source
-        // travels with the bridge release; data stays under the workspace.
-        for (const r of profile?.registry ?? []) {
-          const manifestPath = path.join(HOME_DIR, "registry", r.id, "manifest.json");
-          try {
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-            const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
-            // The registry server travels with the bridge release: its source
-            // is reached through the workspace runtime (layout spec §3 rule 2).
-            const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${manifest.source}`;
-            d[section][manifest.mcpId ?? r.id] = {
-              command: manifest.runtime === "python3" ? "python3" : "node",
-              args: [src, ...(manifest.startArgs ?? []).map((a) => String(a).replace("${workspace}", wsVar))],
-            };
-          } catch { /* unknown registry id: the workspace's own business */ }
-        }
       });
     }
+    // The profile's registry servers (registry/<id>/manifest.json): source
+    // travels with the bridge release; data stays under the workspace.
+    writeProfileRegistryServers(ws, hosts);
   }
   // #95: the generated guide, written after the toolset install so it is
   // generated from what actually landed. Bridge-owned: regenerated, never
@@ -756,10 +813,13 @@ const runFix = async (wsDir, _opts = {}) => {
     toolsetNote = ` Default toolset check failed: ${e && e.message ? e.message : e}`;
   }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
-  // The workspace's registry hosts (for the gitignore of bridge-owned configs).
+  // The workspace's registry hosts (for the gitignore of bridge-owned configs,
+  // and for the registry-server re-registration below — one hosts.js load and
+  // one registry read shared by both; no third copy of the resolution).
+  let hostsMod = null;
   let regHostsForFix = [];
   try {
-    const hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
+    hostsMod = await import(pathToFileURL(path.join(HOME_DIR, "server/build/hosts.js")).href);
     regHostsForFix = hostsMod.loadRegistry(HOME_DIR).hosts;
   } catch { /* no registry readable: only the mailbox line is ensured */ }
   const broadcast = (what) => {
@@ -824,16 +884,88 @@ const runFix = async (wsDir, _opts = {}) => {
     },
     broadcast,
   });
+  // v0.7.10: the profile's registry servers are re-registered by the SAME
+  // writer init uses (writeProfileRegistryServers), so the self-heal restores
+  // a missing source-library (or any other registry) entry.
+  let registeredHosts = [];
+  try {
+    if (!hostsMod) throw new Error("the hosts module could not be loaded earlier in this fix");
+    const policy = await import(pathToFileURL(path.join(HOME_DIR, "server/build/policy.js")).href);
+    const pr = policy.loadPolicy(wsDir);
+    registeredHosts = hostsMod.mergeHosts({ hosts: regHostsForFix }, pr.error ? undefined : pr.policy?.hosts).hosts.filter((h) => (mb.recordedHosts(wsDir) ?? []).includes(h.id));
+    if (registeredHosts.length === 0) registeredHosts = hostsMod.detectInstalledHosts({ hosts: regHostsForFix }, [wsDir]);
+  } catch (e) {
+    // Never swallowed: the cause is reported as a WARN so the owner sees why
+    // the registry-server self-heal did not run.
+    result.warns.push(`registry-server re-registration skipped: no registry readable (${e && e.message ? e.message : e})`);
+  }
+  if (registeredHosts.length > 0) writeProfileRegistryServers(wsDir, registeredHosts);
   if (vendoredNote) result.warns.push(`${vendoredNote}/ is a vendored bridge copy: the configs now point at the workspace runtime; the vendored folder is left in place for the workspace's lead to remove through its own review gate`);
   if (toolsetNote) result.repairs.push(`default toolset: ${toolsetNote.trim()}`);
   return result;
 };
 
-// #49: the doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
+// #140 (F7): ONE shared filter for `watch` and `wake` — the two commands must
+// never disagree about what counts as new work for a seat. The filter is
+// RE-EVALUATED on each loop (not a frozen list): whether a reply is held is a
+// live question (a waiter can exit), so the answer can change between ticks.
+//
+// A message counts as new work for `seat` when it is addressed to the seat and
+// either (a) it is not a reply (a plain new request), or (b) it is a reply to
+// one of the seat's requests AND no live ask/wait process holds it — the F7
+// case: a worker's completion report is a reply, the ask that waited for it
+// can be gone (timeout, closed window), and no one wakes without this. It
+// also counts when it is an alert the doorbell sends while a request of the
+// seat is in flight (<seat>-question / <seat>-approval) — those carry a
+// replyTo but are for the seat, not the waiter.
+//
+// The liveness test: a live ask or wait holds a reply when its hold file
+// (.agent-bridge/waiting/<seat>/<replyTo>.json) exists and names a live pid.
+// ask/wait remove it when they return (reply or timeout); if one is killed
+// instead, the file stays but its pid is dead, so the reply counts as unheld. Watch does NOT take
+// or keep its own lock: two watchers of one seat share the work, one message
+// read by one is acked and never re-delivered (#165's loop guard is that
+// readInbox acks; the woken set in wake is per-seat and survives).
+//
+// The #49 doorbell's alert subjects are `<seat>-question` / `<seat>-approval`
 // (v0.6), where <seat> is any registry seat — the names come from the
 // registry, never literals, and the pattern must not stay on the stale
 // `bridge-question`/`bridge-approval` forms.
 const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map((h) => h.defaultSeat).filter(Boolean))].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})-(question|approval)$`);
+
+// #140: where ask/wait record that they hold a reply for a seat. Under
+// <workspace>/.agent-bridge/waiting/<seat>/<replyTo>.json (the id of the
+// REQUEST whose reply they hold). Per-seat: two seats asking each other never
+// collide. A .waker-style suffix is NOT needed: the file name is the request
+// id, which is unique per request.
+function waitingDir(seat) {
+  return path.join(ws, ".agent-bridge", "waiting", seat);
+}
+function holdReply(seat, replyToId) {
+  const file = path.join(waitingDir(seat), `${replyToId}.json`);
+  fs.mkdirSync(waitingDir(seat), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  return file;
+}
+function releaseReply(seat, replyToId) {
+  try { fs.unlinkSync(path.join(waitingDir(seat), `${replyToId}.json`)); } catch { /* not held */ }
+}
+// Is this reply still held by a LIVE waiter (the ask/wait that wants it)?
+// mb.isPidAlive rejects a non-positive or non-integer pid (kill(0|-1, 0)
+// would otherwise "succeed" and hold the reply for ever).
+function replyHeld(seat, replyToId) {
+  try {
+    const h = JSON.parse(fs.readFileSync(path.join(waitingDir(seat), `${replyToId}.json`), "utf8"));
+    return mb.isPidAlive(h.pid);
+  } catch {
+    return false; // not held (or unreadable): no live waiter
+  }
+}
+// The one filter watch and wake share (#140). `seat` is the watching seat.
+// readInbox already limits the inbox to messages sent to the seat or to every
+// seat; broadcasts must still wake it (they can ask the seat by name).
+const heldReplyFilter = (seat) => (m) =>
+  !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "") || !replyHeld(seat, m.replyTo);
 
 // #49: ask must not return on the first alert. While waiting for the reply
 // (the message whose replyTo is the request id), every other unread message —
@@ -844,6 +976,9 @@ if (cmd === "ask") {
   const me = requireMe();
   const timeoutMs = Number(a3 || 3600) * 1000;
   const sent = mb.sendMessage(ws, me, a1, body(a2));
+  // #140: this ask holds the reply to `sent` while it lives, so `watch` does
+  // not double-report it (the waiter gets it; see heldReplyFilter above).
+  holdReply(me, sent.id);
   const deadline = Date.now() + timeoutMs;
   // #49: alerts print to stderr, each once; the wait itself never acks
   // anything (an acked reply would be lost to the filter below).
@@ -853,7 +988,12 @@ if (cmd === "ask") {
     const check = () => {
       const unread = mb.allMessages(ws).filter((m) => !m.cancelled && (m.to === me || m.to === "*") && m.from !== me);
       const reply = unread.find(isReply);
-      if (reply) return resolve(reply);
+      if (reply) {
+        // #140: mark only the reply read (as `wait` does). Left unread, it
+        // would wake every `watch` once this ask released its hold.
+        mb.readInbox(ws, me, { ack: true, filter: (m) => m.id === reply.id });
+        return resolve(reply);
+      }
       for (const m of unread) {
         if (seen.has(m.id)) continue;
         seen.add(m.id);
@@ -865,6 +1005,7 @@ if (cmd === "ask") {
     check();
   });
   out({ sent, reply: r ?? null });
+  releaseReply(me, sent.id); // #140: no longer holding it
   process.exit(r ? 0 : 5);
 } else if (cmd === "wait") {
   // #49: resume waiting for the reply to a request an ask gave up on.
@@ -875,6 +1016,9 @@ if (cmd === "ask") {
     console.error(`agent-bridge: no message with id ${a1}`);
     process.exit(64);
   }
+  // #140: like ask, a wait holds the reply to the request it resumes, so a
+  // running watch does not double-report what this process is about to get.
+  holdReply(me, a1);
   const deadline = Date.now() + timeoutMs;
   const r = await new Promise((resolve) => {
     const check = () => {
@@ -886,6 +1030,7 @@ if (cmd === "ask") {
     check();
   });
   out({ waitedFor: a1, reply: r ?? null });
+  releaseReply(me, a1); // #140: no longer holding it
   process.exit(r ? 0 : 5);
 } else if (cmd === "send") out(mb.sendMessage(ws, requireMe(), a1, body(a2)));
 // F4: cancel a request. With AGENT_BRIDGE_NAME set, the CLI cancels as that
@@ -970,19 +1115,20 @@ else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, r
 else if (cmd === "agents") out(mb.listAgents(ws));
 else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
-  // #49: an unsolicited message is one with no replyTo, or an alert the
-  // doorbell sends while a request of ours is in flight (<seat>-question /
-  // <seat>-approval, matched by the registry-derived pattern above).
-  const fresh = (m) => !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "");
+  // #140: the filter is heldReplyFilter — ONE shared filter, the same one
+  // `wake` uses, so the two commands can never disagree about what counts as
+  // new work. A reply to an earlier request of ours counts as new work when no
+  // live ask/wait holds it; see the comment at heldReplyFilter below.
+  const seat = requireMe();
+  const fresh = heldReplyFilter(seat);
   for (;;) {
-    const waiting = mb.readInbox(ws, requireMe(), { filter: fresh });
+    const waiting = mb.readInbox(ws, seat, { filter: fresh });
     if (waiting.length > 0) {
-      const seat = requireMe();
       out({
         you: youAre(seat),
         messages: waiting.map((m) => {
           const d = mb.addressFor(seat, m);
-          return { id: m.id, from: m.from, addressedTo: d.addressedTo, forYou: d.forYou, note: d.note, subject: m.subject, body: m.body.slice(0, 800) };
+          return { id: m.id, from: m.from, addressedTo: d.addressedTo, forYou: d.forYou, note: d.note, subject: m.subject, replyTo: m.replyTo, body: m.body.slice(0, 800) };
         }),
       });
       process.exit(0);
@@ -1025,8 +1171,14 @@ else if (cmd === "watch") {
   // Announced-but-unread messages must not wake the seat on every turn.
   const wokenFile = path.join(dir, `${seat}.woken`); // not .json: agents/*.json is read as seat records
   const woken = new Set((() => { try { return JSON.parse(fs.readFileSync(wokenFile, "utf8")); } catch { return []; } })());
+  // #140: the SAME filter watch uses (heldReplyFilter above) — one filter,
+  // not two copies, so the two commands can never disagree about what counts
+  // as new work. The woken set stays as #165's loop guard on top of it: a
+  // message wake already announced is never announced again, whatever the
+  // filter says.
+  const freshFilter = heldReplyFilter(seat);
   for (;;) {
-    const fresh = mb.readInbox(ws, seat).filter((m) => !woken.has(m.id));
+    const fresh = mb.readInbox(ws, seat, { filter: freshFilter }).filter((m) => !woken.has(m.id));
     if (fresh.length > 0) {
       for (const m of fresh) woken.add(m.id);
       fs.writeFileSync(wokenFile, JSON.stringify([...woken].slice(-500)));
