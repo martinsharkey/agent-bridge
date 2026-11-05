@@ -53,6 +53,50 @@ import type { FrontState } from "./front-state.js";
 /** Default drain cap for the old core after a swap (plan: 300,000 ms, configurable). */
 export const DEFAULT_DRAIN_MS = 300_000;
 
+// #146: the SDK's own request timeout rules, used instead of any hand-rolled
+// timer. Client.request() takes RequestOptions (dist/esm/shared/protocol.d.ts:61-98):
+// timeout (ms; "If not specified, DEFAULT_REQUEST_TIMEOUT_MSEC will be used"),
+// resetTimeoutOnProgress, maxTotalTimeout and signal. The default is 60,000 ms
+// (dist/esm/shared/protocol.js:8, applied at protocol.js:740:
+// "const timeout = options?.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC"), which
+// killed wait_for_messages (up to 3,600 s) and long ask calls at 60 s with
+// -32001. The front therefore passes an explicit timeout derived from the
+// tool's own limit, and forwards the abort signal it was given.
+
+/** #146: extra head-room over a tool's own timeout, so the core's own
+ * timeout wins and answers (e.g. ask returning {sent, reply: null}) before
+ * the front's forwarding timeout fires. */
+export const FORWARD_TIMEOUT_MARGIN_MS = 5_000;
+
+/** #146: the core's own default wait for wait_for_messages/ask when the
+ * caller omits timeoutSeconds (index.ts: 300 s, MAX_WAIT_S 3,600 s). The
+ * front must cover that, not the SDK's 60 s. */
+const CORE_DEFAULT_WAIT_S = 300;
+
+/** #146: the tools whose arguments carry a timeoutSeconds the core honours. */
+const WAIT_TOOLS = new Set(["wait_for_messages", "ask"]);
+
+/** #146: a sane default for every forwarded call that is not a wait tool:
+ * above the SDK's 60,000 ms so an ordinary slow tool is not cut short, and
+ * far below the front's own drain cap. */
+export const FORWARD_DEFAULT_TIMEOUT_MS = 120_000;
+
+/**
+ * #146: the RequestOptions.timeout (ms) the front passes for a forwarded
+ * request: the tool's own timeoutSeconds (defaulting to the core's 300 s)
+ * plus FORWARD_TIMEOUT_MARGIN_MS for wait_for_messages/ask; a fixed sane
+ * default otherwise. Exported for the #146 test to check directly.
+ */
+export function forwardingTimeoutMs(request: unknown): number {
+  const params = (request as { params?: { name?: unknown; arguments?: Record<string, unknown> } | null })?.params;
+  const name = typeof params?.name === "string" ? params.name : null;
+  if (!name || !WAIT_TOOLS.has(name)) return FORWARD_DEFAULT_TIMEOUT_MS;
+  const args = params?.arguments ?? {};
+  const raw = (args as { timeoutSeconds?: unknown }).timeoutSeconds;
+  const seconds = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : CORE_DEFAULT_WAIT_S;
+  return seconds * 1000 + FORWARD_TIMEOUT_MARGIN_MS;
+}
+
 /**
  * The result schema for verbatim forwarding: request() validates replies with
  * the SDK's safeParse, which runs a zod-v3 schema's own .safeParse and returns
@@ -115,11 +159,20 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
   // The agent's initialize is answered from the FIRST core (its serverInfo
   // and capabilities are the agent's view), and its params are kept verbatim
   // for replaying onto later cores.
-  server.setRequestHandler(InitializeRequestSchema, async (request) => {
+  server.setRequestHandler(InitializeRequestSchema, async (request, extra) => {
     initParams = request.params as unknown as object;
     const core = await spawnCore(opts.releaseDir(), initParams, { coreArgs: opts.coreArgs, env: opts.env });
     current = core;
-    const result = await core.client.request({ method: "initialize", params: request.params } as never, anyResult as never);
+    // #146: pass the SDK's own RequestOptions here too — the initialize
+    // forward is a request like any other and must not die at the 60,000 ms
+    // default on a slow-starting core, and a client cancelling its
+    // initialize must abort it (RequestHandlerExtra.signal,
+    // dist/esm/shared/protocol.d.ts:173-176).
+    const result = await core.client.request(
+      { method: "initialize", params: request.params } as never,
+      anyResult as never,
+      { timeout: FORWARD_DEFAULT_TIMEOUT_MS, signal: extra.signal },
+    );
     return result as never;
   });
   server.setNotificationHandler(InitializedNotificationSchema, async () => {
@@ -130,10 +183,15 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
   // Everything else forwards to the core that is current WHEN THE MESSAGE
   // ARRIVES (in-flight requests therefore finish on the core that received
   // them: a request already forwarded keeps its promise chain).
-  server.fallbackRequestHandler = async (request) => {
+  server.fallbackRequestHandler = async (request, extra) => {
     const core = current;
     if (!core) throw new Error("front: no core started (initialize first)");
-    return (await forward(core, request)) as never;
+    // #146: extra.signal is the abort signal the SDK ties to this incoming
+    // request (RequestHandlerExtra.signal, dist/esm/shared/protocol.d.ts:173-176):
+    // passing it in RequestOptions.signal makes the core-side request abort
+    // and the SDK send notifications/cancelled to the core
+    // (dist/esm/shared/protocol.js:705-711, 737-738).
+    return (await forward(core, request, extra.signal)) as never;
   };
   server.fallbackNotificationHandler = async (notification) => {
     try { await current?.client.notification(notification as never); } catch { /* best effort */ }
@@ -199,9 +257,17 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
    * retry"). A close while the core is still current is a real failure and
    * is rethrown unchanged.
    */
-  const forward = async (core: CoreHandle, request: unknown) => {
+  const forward = async (core: CoreHandle, request: unknown, signal?: AbortSignal) => {
     try {
-      return await core.client.request(request as never, anyResult as never);
+      // #146: explicit RequestOptions (the SDK's own timeout/abort machinery,
+      // dist/esm/shared/protocol.d.ts:61-98) instead of the 60,000 ms default
+      // (protocol.js:8,740): the timeout covers the tool's own limit, and the
+      // abort signal makes a client cancel reach the core
+      // (notifications/cancelled, protocol.js:705-711,737-738).
+      return await core.client.request(request as never, anyResult as never, {
+        timeout: forwardingTimeoutMs(request),
+        signal,
+      });
     } catch (e) {
       if ((core as CoreHandle & { dead?: boolean }).dead && isDrainCapError(e)) {
         throw new Error(`the bridge server was updated while this call was running; please retry (drain cap ${drainMs} ms reached)`);
