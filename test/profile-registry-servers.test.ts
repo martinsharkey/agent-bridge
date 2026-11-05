@@ -230,4 +230,20 @@ describe("v0.7.10: profile registry servers in host MCP configs", () => {
     assert.strictEqual(r.code, 0, r.out);
     assertEntry(path.join(ws, ".mcp.json"), version, r.out);
   });
+
+  it("the entry points at the workspace's own runtime version, not the CLI's", () => {
+    // Fails on c484e2b: the writer used the CLI's own version, so a workspace
+    // whose installed (or pinned) runtime differs got a path to a runtime
+    // folder it does not have. The agent-bridge entry beside it already used
+    // the workspace's runtime.
+    const ws = fixtureWs("reg-ver");
+    const installed = "0.0.1";
+    seedRuntime(ws, installed);
+    const r = runCli("init", ws, ["--hosts", "claude-code"]);
+    assert.strictEqual(r.code, 0, r.out);
+    const cfg = JSON.parse(fs.readFileSync(path.join(ws, ".mcp.json"), "utf8"));
+    const bridgeArgs: string[] = (cfg.mcpServers ?? cfg.servers)["agent-bridge"].args;
+    assert.ok(bridgeArgs[0].includes(`/runtime/${installed}/`), `the agent-bridge entry uses the installed runtime, got ${bridgeArgs[0]}`);
+    assertEntry(path.join(ws, ".mcp.json"), installed, r.out);
+  });
 });

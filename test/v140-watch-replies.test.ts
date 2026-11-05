@@ -279,6 +279,34 @@ describe("#140: watch wakes on replies (F7)", () => {
       assert.strictEqual(await exitWithin(waker, DEADLINE_MS, "wake"), 2, "wake announces a broadcast");
     } finally { t.killAll(); }
   });
+
+  it("8. after a CLI ask returns its reply, watch does not report that reply again", { timeout: 30000 }, async () => {
+    // Fails on c484e2b: ask never marked its reply read and dropped its hold on
+    // exit, so the reply was unread and unheld, and every watch re-reported it.
+    const t = trackers();
+    try {
+      const ws = tmpWs();
+      const asker = t.track(spawn(process.execPath, [cli, "--workspace", ws, "ask", "zoo", "please do it", "20"], { env: envFor(ws) }));
+      let askOut = "";
+      asker.stdout!.on("data", (d) => (askOut += d));
+      // Wait for the ask's request to land, then reply to it as the worker.
+      let req: any;
+      for (let i = 0; i < 50 && !req; i++) {
+        req = mb.allMessages(ws).find((m: any) => m.from === "claude" && m.to === "zoo");
+        if (!req) await sleep(100);
+      }
+      assert.ok(req, "the ask sent its request");
+      mb.replyTo(ws, "zoo", req.id, "done");
+      assert.strictEqual(await exitWithin(asker, DEADLINE_MS, "ask"), 0, "ask returns the reply");
+      assert.strictEqual(JSON.parse(askOut).reply.body, "done");
+      // The seat already has the reply; a watch started now must stay silent.
+      const watcher = startWatch(ws, t);
+      let watchOut = "";
+      watcher.stdout!.on("data", (d) => (watchOut += d));
+      const code = await Promise.race([exited(watcher).then((c) => c), sleep(3000).then(() => null)]);
+      assert.strictEqual(code, null, `watch must not re-report a reply ask already returned (exit ${code}, out: ${watchOut})`);
+    } finally { t.killAll(); }
+  });
 });
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }

@@ -328,8 +328,10 @@ function writeProfileRegistryServers(ws, hosts) {
       const wsVar = host.mcpConfig.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
       for (const m of resolved) {
         // The registry server travels with the bridge release: its source
-        // is reached through the workspace runtime (layout spec §3 rule 2).
-        const src = `${wsVar}/.agent-bridge/runtime/${RUNTIME_VERSION}/${m.source}`;
+        // is reached through the workspace runtime (layout spec §3 rule 2),
+        // the same runtime version the agent-bridge entry uses (pin or newest
+        // installed), never the CLI's own version.
+        const src = `${wsVar}/.agent-bridge/runtime/${activeRuntimeVersion}/${m.source}`;
         d[section][m.mcpId] = {
           command: m.runtime === "python3" ? "python3" : "node",
           args: [src, ...m.rawArgs.map((a) => String(a).replace("${workspace}", wsVar))],
@@ -948,12 +950,13 @@ function holdReply(seat, replyToId) {
 function releaseReply(seat, replyToId) {
   try { fs.unlinkSync(path.join(waitingDir(seat), `${replyToId}.json`)); } catch { /* not held */ }
 }
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
 // Is this reply still held by a LIVE waiter (the ask/wait that wants it)?
+// mb.isPidAlive rejects a non-positive or non-integer pid (kill(0|-1, 0)
+// would otherwise "succeed" and hold the reply for ever).
 function replyHeld(seat, replyToId) {
   try {
     const h = JSON.parse(fs.readFileSync(path.join(waitingDir(seat), `${replyToId}.json`), "utf8"));
-    return typeof h.pid === "number" && alive(h.pid);
+    return mb.isPidAlive(h.pid);
   } catch {
     return false; // not held (or unreadable): no live waiter
   }
@@ -985,7 +988,12 @@ if (cmd === "ask") {
     const check = () => {
       const unread = mb.allMessages(ws).filter((m) => !m.cancelled && (m.to === me || m.to === "*") && m.from !== me);
       const reply = unread.find(isReply);
-      if (reply) return resolve(reply);
+      if (reply) {
+        // #140: mark only the reply read (as `wait` does). Left unread, it
+        // would wake every `watch` once this ask released its hold.
+        mb.readInbox(ws, me, { ack: true, filter: (m) => m.id === reply.id });
+        return resolve(reply);
+      }
       for (const m of unread) {
         if (seen.has(m.id)) continue;
         seen.add(m.id);
