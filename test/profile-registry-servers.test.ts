@@ -128,7 +128,12 @@ describe("v0.7.10: profile registry servers in host MCP configs", () => {
     // registered command is exactly spawnable.
     const runtime = path.join(ws, ".agent-bridge", "runtime", version, "server");
     fs.cpSync(path.join(root, "server", "build", "source-library"), path.join(runtime, "build", "source-library"), { recursive: true });
-    fs.symlinkSync(path.join(root, "server", "node_modules"), path.join(runtime, "node_modules"), "dir");
+    // server/package.json declares "type": "module", as in a real runtime:
+    // Node 20 does not detect ES module syntax on its own, so without it the
+    // copied build fails to load ("Cannot use import statement outside a module").
+    fs.copyFileSync(path.join(root, "server", "package.json"), path.join(runtime, "package.json"));
+    // "junction" works on Windows without admin rights; POSIX ignores the type.
+    fs.symlinkSync(path.join(root, "server", "node_modules"), path.join(runtime, "node_modules"), "junction");
     const r = runCli("init", ws, ["--hosts", "claude-code"]);
     assert.strictEqual(r.code, 0, r.out);
     const entry = entryOf(path.join(ws, ".mcp.json"))!;
