@@ -73,6 +73,13 @@ export const FORWARD_TIMEOUT_MARGIN_MS = 5_000;
  * front must cover that, not the SDK's 60 s. */
 const CORE_DEFAULT_WAIT_S = 300;
 
+/** #146 review: the core refuses a timeoutSeconds above MAX_WAIT_S
+ * (index.ts:175, 3,600 s) through its own input schema. The front caps at the
+ * same value so an out-of-range argument reaches the core and gets its
+ * validation error, instead of overflowing Node's timer (> 2^31-1 ms fires at
+ * once) and surfacing as a front timeout. */
+export const CORE_MAX_WAIT_S = 3600;
+
 /** #146: the tools whose arguments carry a timeoutSeconds the core honours. */
 const WAIT_TOOLS = new Set(["wait_for_messages", "ask"]);
 
@@ -88,12 +95,15 @@ export const FORWARD_DEFAULT_TIMEOUT_MS = 120_000;
  * default otherwise. Exported for the #146 test to check directly.
  */
 export function forwardingTimeoutMs(request: unknown): number {
-  const params = (request as { params?: { name?: unknown; arguments?: Record<string, unknown> } | null })?.params;
+  const r = request as { method?: unknown; params?: { name?: unknown; arguments?: Record<string, unknown> } | null } | null;
+  // Only a tools/call names a tool; any other method keeps the default.
+  if (r?.method !== "tools/call") return FORWARD_DEFAULT_TIMEOUT_MS;
+  const params = r.params;
   const name = typeof params?.name === "string" ? params.name : null;
   if (!name || !WAIT_TOOLS.has(name)) return FORWARD_DEFAULT_TIMEOUT_MS;
   const args = params?.arguments ?? {};
   const raw = (args as { timeoutSeconds?: unknown }).timeoutSeconds;
-  const seconds = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : CORE_DEFAULT_WAIT_S;
+  const seconds = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, CORE_MAX_WAIT_S) : CORE_DEFAULT_WAIT_S;
   return seconds * 1000 + FORWARD_TIMEOUT_MARGIN_MS;
 }
 

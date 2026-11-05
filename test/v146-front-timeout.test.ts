@@ -85,6 +85,10 @@ function makeCore(name: string, cancelLog: string): string {
       // the SERVER side is the abort signal the request's handler received
       // (protocol.js:338-343). The never tool polls that signal: if the front
       // forwarded the abort, this fires; if not, it never does.
+      // #146 review: a wait-tool name over the wire. It answers after
+      // replyAfterMs, so a reply later than the front's 120 s default proves
+      // the front applied timeoutSeconds + margin for this tool name.
+      `server.registerTool("wait_for_messages", { description: "fake wait", inputSchema: { timeoutSeconds: z.number().optional(), replyAfterMs: z.number() } }, async ({ replyAfterMs }) => { await new Promise((r) => setTimeout(r, Number(replyAfterMs))); return { content: [{ type: "text", text: "waited" }] }; });`,
       `server.registerTool("never", { description: "never answers", inputSchema: {} }, async (_args, extra) => {`,
       `  await new Promise((resolve) => {`,
       `    const timer = setInterval(() => { fs.appendFileSync(CANCEL_LOG + ".heartbeat", "."); }, 5000);`,
@@ -147,19 +151,19 @@ describe("#146: the front no longer imposes the SDK's 60 s default on long calls
     // wait_for_messages path is exercised above through the same forwarding);
     // a call asking to wait 3 s must still be alive at 1 s past the SDK-shaped
     // mid-window and finish — and the margin must not be negative or tiny.
-    const { forwardingTimeoutMs } = await import("../server/src/front.js");
-    const t = forwardingTimeoutMs({ params: { name: "wait_for_messages", arguments: { timeoutSeconds: 3 } } });
-    assert.ok(t >= 3_000 + MARGIN_MS, `wait_for_messages gets timeoutSeconds + margin: got ${t} ms, want >= ${3_000 + MARGIN_MS} ms`);
-    // A short explicit wait is allowed to sit under the SDK default — the
-    // CORE's own 3 s timeout answers first; only the absent-argument default
-    // must clear 60 s (checked below).
-    // The default ask/wait when timeoutSeconds is absent is 300 s core-side;
-    // the front must cover that too.
-    const tDefault = forwardingTimeoutMs({ params: { name: "wait_for_messages", arguments: {} } });
-    assert.ok(tDefault >= 300_000 + MARGIN_MS, `the core's own 300 s default is covered: got ${tDefault} ms`);
-    // Other tools keep a sane default above the SDK's 60 s.
-    const tOther = forwardingTimeoutMs({ params: { name: "send", arguments: {} } });
-    assert.ok(tOther > SDK_DEFAULT_TIMEOUT_MS, `every other call keeps a timeout above the SDK default: got ${tOther} ms`);
+    const { forwardingTimeoutMs, FORWARD_DEFAULT_TIMEOUT_MS, CORE_MAX_WAIT_S } = await import("../server/src/front.js");
+    const call = (name: string, args: Record<string, unknown>) => ({ method: "tools/call", params: { name, arguments: args } });
+    // Exact values (review LOW): the wait tools get timeoutSeconds + margin.
+    assert.strictEqual(forwardingTimeoutMs(call("wait_for_messages", { timeoutSeconds: 3 })), 3_000 + MARGIN_MS);
+    assert.strictEqual(forwardingTimeoutMs(call("ask", { timeoutSeconds: 200 })), 200_000 + MARGIN_MS);
+    // The core's own 300 s default when timeoutSeconds is absent.
+    assert.strictEqual(forwardingTimeoutMs(call("wait_for_messages", {})), 300_000 + MARGIN_MS);
+    // Capped at the core's MAX_WAIT_S, so a huge value never overflows Node's timer.
+    assert.strictEqual(forwardingTimeoutMs(call("ask", { timeoutSeconds: 10_000_000 })), CORE_MAX_WAIT_S * 1000 + MARGIN_MS);
+    // Every other tool, and any method that is not tools/call, keeps the default above 60 s.
+    assert.strictEqual(forwardingTimeoutMs(call("send", {})), FORWARD_DEFAULT_TIMEOUT_MS);
+    assert.ok(FORWARD_DEFAULT_TIMEOUT_MS > SDK_DEFAULT_TIMEOUT_MS);
+    assert.strictEqual(forwardingTimeoutMs({ method: "resources/read", params: { name: "wait_for_messages", arguments: { timeoutSeconds: 900 } } }), FORWARD_DEFAULT_TIMEOUT_MS);
   });
 
   it("an ask whose reply arrives after the SDK default returns the reply", { timeout: 120_000 }, async () => {
@@ -171,6 +175,20 @@ describe("#146: the front no longer imposes the SDK's 60 s default on long calls
     try {
       const r = await s.call("slow", { ms: SDK_DEFAULT_TIMEOUT_MS + 2_000, tag: "late-reply" }, SDK_DEFAULT_TIMEOUT_MS + 12_000);
       assert.strictEqual((r as { content: Array<{ text: string }> }).content[0].text, "late-reply", "the reply arrived after the SDK default and was returned");
+    } finally {
+      await s.agent.close().catch(() => {});
+      await s.front.stop();
+    }
+  });
+
+  it("a real wait_for_messages over the wire outlives the front's 120 s default when timeoutSeconds asks for longer", { timeout: 170_000 }, async () => {
+    // Review MEDIUM: only this proves the front's tool-name check. The reply
+    // lands at 124 s, past the 120 s every other call gets; with
+    // timeoutSeconds 130 the front allows 135 s, so the call must return.
+    const s = await startFront(makeCore("wait-over-default", path.join(mkdtemp("ab-146-logs-"), "cancel.log")));
+    try {
+      const r = await s.call("wait_for_messages", { timeoutSeconds: 130, replyAfterMs: 124_000 }, 150_000);
+      assert.strictEqual((r as { content: Array<{ text: string }> }).content[0].text, "waited");
     } finally {
       await s.agent.close().catch(() => {});
       await s.front.stop();
@@ -207,7 +225,7 @@ describe("#146: the front no longer imposes the SDK's 60 s default on long calls
       const entries = fs.readFileSync(cancelLog, "utf8").trim().split("\n").filter(Boolean);
       assert.ok(entries.length >= 1, `at least one cancel reached the core, got ${JSON.stringify(entries)}`);
       const ids = entries.map((l) => JSON.parse(l) as { requestId?: unknown }).map((p) => p.requestId);
-      assert.ok(ids.every((id) => id !== undefined), `each cancelled notification carries the request id: ${JSON.stringify(entries)}`);
+      assert.ok(ids.every((id) => id !== undefined && id !== "?"), `each cancelled request is identified by its real request id: ${JSON.stringify(entries)}`);
     } finally {
       await s.agent.close().catch(() => {});
       await s.front.stop();
