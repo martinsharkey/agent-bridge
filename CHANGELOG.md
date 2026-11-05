@@ -4,18 +4,19 @@
 
 ## 0.7.10 (2026-11-05) — long waits, replies that wake the lead, and registry servers in host configs
 
-Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the front timeout tests 4 of 4, the watch-reply tests 3 of 7 (the other 4 guard behaviour that must not change), and the registry-server tests 6 of 6. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front timeout tests cut long calls at about 62 s on v0.7.9; the final test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
 
 **Lead actions:**
 - None for the timeout and watch fixes.
-- If your workspace profile lists registry servers (the source library is the shipped one), `doctor` now reports a WARN when a host config is missing the entry, and `doctor --fix` writes it.
+- If your workspace profile lists registry servers (the source library is the shipped one), `doctor` now WARNs when no host config has the entry, and `doctor --fix` writes it into every configured host.
 
 Changes:
 - **Long waits no longer die at 60 seconds.** The front proxy forwarded every call to the core with the MCP SDK's default 60 s request timeout, so a `wait_for_messages` or `ask` longer than a minute failed with -32001 whatever `timeoutSeconds` the caller asked for. The front now gives those two tools their own wait plus a 5 s margin (capped at the core's one-hour maximum) and every other call 120 s, and it passes the caller's cancel signal on to the core.
-- **`watch` wakes on replies.** `watch` accepted only new requests and `<seat>-question` / `<seat>-approval` alerts, so a worker's completion report (a reply) woke no one once the `ask` that wanted it had gone, sometimes for over an hour. `watch` and `wake` now share one filter: a reply counts as new work unless a live `ask` or `wait` holds it. `ask` and `wait` record what they hold under `.agent-bridge/waiting/<seat>/`, with their pid; a dead pid counts as not held. Broadcasts still wake both, and `wake` still never re-announces a message it has already announced.
+- **`watch` wakes on replies.** `watch` accepted only new requests and `<seat>-question` / `<seat>-approval` alerts, so a worker's completion report (a reply) woke no one once the `ask` that wanted it had gone, sometimes for over an hour. `watch` and `wake` now share one filter: a reply counts as new work unless a live CLI `ask` or `wait` holds it. They record what they hold under `.agent-bridge/waiting/<seat>/`, with their pid; a dead pid counts as not held. A CLI `ask` now marks its reply read when it returns it, so `watch` does not report it again. Broadcasts still wake both, and `wake` still never re-announces a message it has already announced.
 - **Profile registry servers in the host MCP configs.** A workspace profile's `registry` entries (the source-library is the shipped one) are now written into every host's MCP config by `init` and restored by `doctor --fix`, through one shared writer so the two paths can never drift. Each manifest is resolved and validated once per run, so a malformed manifest is reported exactly once, naming the registry id; only a missing manifest (an unknown registry id) is silently skipped.
 - **Manifest shape.** A registry manifest's `startArgs` is an array of strings (the single whitespace-separated string the previous release shipped is still accepted), and its `source` names the built server under `server/build`, reached through the workspace runtime — the TypeScript source path cannot be spawned by a host.
 - **Doctor: registry-servers WARN.** `doctor` now WARNs when a profile registry server has no matching entry in any host MCP config, with the fix command in the hint.
+- **Registry entries use the workspace's runtime.** The registry entry's path uses the same runtime version as the agent-bridge entry (the workspace's pin, or its newest installed runtime), not the version of the CLI that wrote it.
 
 ## 0.7.9 (2026-11-03) — paragraph chunking for heading-less sources
 
