@@ -92,15 +92,16 @@ export const FORWARD_DEFAULT_TIMEOUT_MS = 120_000;
  * #146: the RequestOptions.timeout (ms) the front passes for a forwarded
  * request: the tool's own timeoutSeconds (defaulting to the core's 300 s)
  * plus FORWARD_TIMEOUT_MARGIN_MS for wait_for_messages/ask; a fixed sane
- * default otherwise. Exported for the #146 test to check directly.
+ * default otherwise (`defaultMs`, FORWARD_DEFAULT_TIMEOUT_MS unless the
+ * front was started with another). Exported for the #146 test to check directly.
  */
-export function forwardingTimeoutMs(request: unknown): number {
+export function forwardingTimeoutMs(request: unknown, defaultMs = FORWARD_DEFAULT_TIMEOUT_MS): number {
   const r = request as { method?: unknown; params?: { name?: unknown; arguments?: Record<string, unknown> } | null } | null;
   // Only a tools/call names a tool; any other method keeps the default.
-  if (r?.method !== "tools/call") return FORWARD_DEFAULT_TIMEOUT_MS;
+  if (r?.method !== "tools/call") return defaultMs;
   const params = r.params;
   const name = typeof params?.name === "string" ? params.name : null;
-  if (!name || !WAIT_TOOLS.has(name)) return FORWARD_DEFAULT_TIMEOUT_MS;
+  if (!name || !WAIT_TOOLS.has(name)) return defaultMs;
   const args = params?.arguments ?? {};
   const raw = (args as { timeoutSeconds?: unknown }).timeoutSeconds;
   const seconds = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, CORE_MAX_WAIT_S) : CORE_DEFAULT_WAIT_S;
@@ -120,6 +121,8 @@ export interface StartFrontOpts {
   releaseDir: () => string;
   /** How long in-flight calls on a retired core may run (default 300,000 ms). */
   drainMs?: number;
+  /** The forward timeout for calls that are not wait tools (default FORWARD_DEFAULT_TIMEOUT_MS). */
+  forwardDefaultTimeoutMs?: number;
   /** The agent-side transport (defaults to StdioServerTransport; tests inject InMemoryTransport). */
   transport?: Transport;
   /** Extra argv for the core child process. */
@@ -153,6 +156,7 @@ export interface Front {
  */
 export async function startFront(opts: StartFrontOpts): Promise<Front> {
   const drainMs = opts.drainMs ?? DEFAULT_DRAIN_MS;
+  const forwardDefaultMs = opts.forwardDefaultTimeoutMs ?? FORWARD_DEFAULT_TIMEOUT_MS;
   // The front declares the tools capability with listChanged so the SDK's
   // assertNotificationCapability lets notifications/tools/list_changed through
   // (dist/esm/server/index.js:175-179: "if (!this._capabilities.tools) throw").
@@ -181,7 +185,7 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
     const result = await core.client.request(
       { method: "initialize", params: request.params } as never,
       anyResult as never,
-      { timeout: FORWARD_DEFAULT_TIMEOUT_MS, signal: extra.signal },
+      { timeout: forwardDefaultMs, signal: extra.signal },
     );
     return result as never;
   });
@@ -275,7 +279,7 @@ export async function startFront(opts: StartFrontOpts): Promise<Front> {
       // abort signal makes a client cancel reach the core
       // (notifications/cancelled, protocol.js:705-711,737-738).
       return await core.client.request(request as never, anyResult as never, {
-        timeout: forwardingTimeoutMs(request),
+        timeout: forwardingTimeoutMs(request, forwardDefaultMs),
         signal,
       });
     } catch (e) {

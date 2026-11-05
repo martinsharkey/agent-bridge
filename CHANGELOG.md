@@ -4,7 +4,7 @@
 
 ## 0.7.10 (2026-11-05) — long waits, replies that wake the lead, and registry servers in host configs
 
-Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front timeout tests cut long calls at about 62 s on v0.7.9; the final test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front's ask test fails on v0.7.9 with `MCP error -32001: Request timed out` at the SDK's 60 s default; the other front test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
 
 **Lead actions:**
 - None for the timeout and watch fixes.
