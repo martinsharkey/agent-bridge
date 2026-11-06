@@ -4,7 +4,7 @@
 
 ## 0.7.10 (2026-11-05) — long waits, replies that wake the lead, and registry servers in host configs
 
-Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front's ask test fails on v0.7.9 with `MCP error -32001: Request timed out` at the SDK's 60 s default; the other front test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, the entry-field tests 2 of 7 (#184; the other 5 guard the path move, other servers, and an entry that is not an object, which a merge without the guard crashed on), and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front's ask test fails on v0.7.9 with `MCP error -32001: Request timed out` at the SDK's 60 s default; the other front test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
 
 **Lead actions:**
 - None for the timeout and watch fixes.
@@ -17,6 +17,7 @@ Changes:
 - **Manifest shape.** A registry manifest's `startArgs` is an array of strings (the single whitespace-separated string the previous release shipped is still accepted), and its `source` names the built server under `server/build`, reached through the workspace runtime — the TypeScript source path cannot be spawned by a host.
 - **Doctor: registry-servers WARN.** `doctor` now WARNs when a profile registry server has no matching entry in any host MCP config, with the fix command in the hint.
 - **Registry entries use the workspace's runtime.** The registry entry's path uses the same runtime version as the agent-bridge entry (the workspace's pin, or its newest installed runtime), not the version of the CLI that wrote it.
+- **Registry entries keep your own fields (#184).** When a host config already has the registry server's entry, `init` and `doctor --fix` now update only its `command` and `args`; fields you or the host added, such as Zoo's `alwaysAllow` list, are kept. An entry that is not an object is replaced.
 
 ## 0.7.9 (2026-11-03) — paragraph chunking for heading-less sources
 

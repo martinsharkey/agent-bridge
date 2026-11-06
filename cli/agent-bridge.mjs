@@ -332,10 +332,15 @@ function writeProfileRegistryServers(ws, hosts) {
         // the same runtime version the agent-bridge entry uses (pin or newest
         // installed), never the CLI's own version.
         const src = `${wsVar}/.agent-bridge/runtime/${activeRuntimeVersion}/${m.source}`;
-        d[section][m.mcpId] = {
-          command: m.runtime === "python3" ? "python3" : "node",
-          args: [src, ...m.rawArgs.map((a) => String(a).replace("${workspace}", wsVar))],
-        };
+        // #184: set only command and args on the entry, creating it when
+        // missing, so fields an owner or host added (e.g. a .roo alwaysAllow
+        // list) survive init and doctor --fix. Whole-entry assignment here
+        // dropped them. An entry that is not a plain object (a string, an
+        // array, null) has no fields to keep and is replaced.
+        const cur = d[section][m.mcpId];
+        if (!cur || typeof cur !== "object" || Array.isArray(cur)) d[section][m.mcpId] = {};
+        d[section][m.mcpId].command = m.runtime === "python3" ? "python3" : "node";
+        d[section][m.mcpId].args = [src, ...m.rawArgs.map((a) => String(a).replace("${workspace}", wsVar))];
       }
     });
   }
