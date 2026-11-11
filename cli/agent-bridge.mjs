@@ -1341,6 +1341,8 @@ else if (cmd === "watch") {
     home: process.env.AGENT_BRIDGE_HOME || HOME_DIR,
     workspaceFolders: [ws],
     installedVsix,
+    // v0.7.11 (#160): runDoctor resolves the installed VSIX folder itself and
+    // compares its shim fingerprint against the repo's, so no extra call here.
     env: process.env,
   });
   if (argv.includes("--json")) {

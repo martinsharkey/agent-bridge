@@ -100,6 +100,13 @@ export interface VersionInput {
   repo: string;
   /** Version of the installed VSIX, when one was found in the extensions dir. */
   installedVsix?: string;
+  /**
+   * v0.7.11 (#160): the extensions dir holding the installed VSIX, whose
+   * folder the shim check fingerprints. When omitted, the installed VSIX
+   * version alone decides (the pre-#160 shape, kept for callers that have
+   * not been through findInstalledVsixDir).
+   */
+  installedExtensionsDir?: string;
   /** Fallback extension version when the file cannot be read (tests). */
   extensionVersion?: string;
 }
@@ -129,6 +136,46 @@ export function checkVersions(input: VersionInput): CheckResult {
   }
   if (!root || !server || !ext) {
     return fail("versions", parts.join(", ") || "no package.json versions found", `run npm run setup in ${input.repo} so server and extension builds match the repo`);
+  }
+  // v0.7.11 (#160): the VSIX is the shim. An update hot-swaps doorbell.js and
+  // reinstalls the VSIX only when the shim changes, so the installed VSIX
+  // VERSION drifting from the release is normal (doorbell-only releases
+  // never reinstall it). FAIL only when the installed shim differs from the
+  // shim this release needs, judged by the updater's own shimFingerprint
+  // (sha256 of extension.js + package.json contributes — extension/updater.js,
+  // the same record the updater's reload decision reads at updater.js:1423).
+  // Reused through the same createRequire route as compareVersions, never a
+  // second hasher.
+  if (input.installedExtensionsDir !== undefined) {
+    const { shimFingerprint } = require("../../extension/updater.js") as { shimFingerprint: (dir: string) => string };
+    // An explicitly given dir is the ONLY place to look (a test fixture or a
+    // caller that knows the install): no $VSCODE_EXTENSIONS_DIR and no
+    // registry `~` dirs, so the machine's own installs never leak in.
+    const installedDir = findInstalledVsixDir(input.installedExtensionsDir, {}, input.repo, true);
+    if (!installedDir) {
+      return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
+    }
+    const repoFp = shimFingerprint(path.join(input.repo, "extension"));
+    const installedFp = shimFingerprint(installedDir);
+    const installedVersion = readVersion(path.join(installedDir, "package.json")) ?? input.installedVsix;
+    // shimFingerprint reports "missing" for unreadable parts, so two broken
+    // folders would compare equal ("missing:missing"). Any "missing" on
+    // either side is can't-compute and FAILs outright (the #160 condition).
+    if (repoFp.includes("missing") || installedFp.includes("missing")) {
+      return fail(
+        "versions",
+        `installed VSIX ${installedVersion}: its shim cannot be read (repo ${repoFp.includes("missing") ? "shim unreadable in the repo" : "shim unreadable in the installed VSIX"})`,
+        `the shim fingerprint cannot be computed: reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`,
+      );
+    }
+    if (repoFp !== installedFp) {
+      return fail(
+        "versions",
+        `repo ${ext}, installed VSIX ${installedVersion}; the shim changed and the new one is not installed`,
+        `this release changed the extension shim (extension.js or its manifest commands/settings): reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`,
+      );
+    }
+    return ok("versions", `${parts.join(", ")}, installed VSIX ${installedVersion} (shim unchanged since that install; doorbell-only releases need no reinstall)`);
   }
   if (input.installedVsix === undefined) {
     return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
@@ -866,6 +913,13 @@ export interface DoctorInput {
   workspaceFile?: string;
   /** Installed VSIX version, when found. */
   installedVsix?: string;
+  /**
+   * v0.7.11 (#160): the extensions dir holding the installed VSIX, for the
+   * shim-fingerprint comparison. Resolved by findInstalledVsixDir() when
+   * omitted; pass false-shaped undefined deliberately is not a thing — tests
+   * inject a temp dir.
+   */
+  installedExtensionsDir?: string;
   /** Environment (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
   /**
@@ -895,6 +949,23 @@ export function findInstalledVsix(
   env: NodeJS.ProcessEnv = process.env,
   repo?: string
 ): string | undefined {
+  const best = findInstalledVsixDir(extensionsDir, env, repo);
+  return best ? readVersion(path.join(best, "package.json")) : undefined;
+}
+
+/**
+ * v0.7.11 (#160): the installed VSIX FOLDER (not just its version), the one
+ * the shim-fingerprint comparison in checkVersions reads. The same search as
+ * findInstalledVsix (which now reads its version from the folder this
+ * returns, so the two can never disagree).
+ */
+export function findInstalledVsixDir(
+  extensionsDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  repo?: string,
+  /** v0.7.11 (#160): search only the explicitly given dir (no env/registry dirs). */
+  onlyGivenDir = false
+): string | undefined {
   // The updater's own comparator (extension/updater.js), reused. Both
   // server/src (tsx) and server/build sit two levels below the bridge root,
   // so ../../extension/updater.js resolves from source and build alike.
@@ -905,13 +976,17 @@ export function findInstalledVsix(
   // registry host's extensionsDirs.
   const dirs: string[] = [];
   if (extensionsDir) dirs.push(extensionsDir);
-  if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
-  try {
-    for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
-      for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+  if (onlyGivenDir) {
+    /* the explicit dir only */
+  } else {
+    if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
+    try {
+      for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
+        for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+      }
+    } catch {
+      /* no registry: only the explicit/env dirs */
     }
-  } catch {
-    /* no registry: only the explicit/env dirs */
   }
   let best: { version: string; dir: string } | undefined;
   for (const dir of [...new Set(dirs)]) {
@@ -929,10 +1004,10 @@ export function findInstalledVsix(
         continue;
       }
       if (!version) continue;
-      if (!best || compareVersions(version, best.version) > 0) best = { version, dir };
+      if (!best || compareVersions(version, best.version) > 0) best = { version, dir: path.join(dir, name) };
     }
   }
-  return best?.version;
+  return best?.dir;
 }
 
 /**
@@ -1276,7 +1351,15 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const systemTools = pins.length ? checkSystemTools(pins, input.runVersion) : null;
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
-    checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
+    // v0.7.11 (#160): the versions check compares the installed SHIM against
+    // the repo's, not the version string — a doorbell-only release leaves the
+    // VSIX version behind without a doctor FAIL. The extensions dir the
+    // installed VSIX was found in resolves when the caller gave none.
+    checkVersions({
+      repo: input.repo,
+      installedVsix: input.installedVsix,
+      installedExtensionsDir: input.installedExtensionsDir ?? findInstalledVsixDir(undefined, input.env ?? process.env, input.repo),
+    }),
     checkMcpConfigs(ws, input.repo),
     // #119: the runtime versions the configs and hook commands actually use.
     checkMcpConfigVersions(ws, input.repo),
