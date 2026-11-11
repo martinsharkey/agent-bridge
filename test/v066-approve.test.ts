@@ -175,7 +175,7 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
     } finally { h.ext.deactivate(); }
   });
 
-  it("decide reject presses the secondary button", { timeout: 30000 }, async () => {
+  it("decide reject with no reason presses the secondary button", { timeout: 30000 }, async () => {
     const h = await start({ lead: "claude" });
     try {
       const req = await arrive(h, "run the suite");
@@ -183,12 +183,15 @@ describe("agent-bridge v0.6.6: lead approves a waiting prompt through the bridge
       h.zoo.ask("task-1", "command", exact);
       await until(() => msg(h, "zoo-approval").length === 1, 30000);
       const hash = sha256(`command:${exact}`);
-      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, "not now");
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, "");
       assert.strictEqual(r.applied, true);
       await until(() => h.zoo.secondaryPresses === 1);
       assert.strictEqual(h.zoo.primaryPresses, 0, "approve is never pressed on reject");
     } finally { h.ext.deactivate(); }
   });
+  // #181: since v0.7.11 a reject WITH a reason on a tool/command/
+  // use_mcp_server ask answers the ask with the text (test/v181) instead of
+  // pressing; the plain-button path above keeps its coverage with no reason.
 
   it("a changed prompt gives NOT APPLIED and nothing is pressed", { timeout: 30000 }, async () => {
     const h = await start({ lead: "claude" });

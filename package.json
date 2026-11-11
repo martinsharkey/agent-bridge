@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "private": true,
   "description": "Workspace-scoped, two-way agent bridge for Claude Code and Zoo Code (MCP mailbox + VS Code doorbell extension)",
   "type": "module",

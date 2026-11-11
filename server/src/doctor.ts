@@ -98,8 +98,13 @@ export function checkEnvironment(env: NodeJS.ProcessEnv): CheckResult {
 export interface VersionInput {
   /** The bridge's install root (the repo or clone holding package.json files). */
   repo: string;
-  /** Version of the installed VSIX, when one was found in the extensions dir. */
-  installedVsix?: string;
+  /**
+   * v0.7.11 (#160, Part 1 review): the installed VSIX's OWN folder (the
+   * …/martinsharkey.agent-bridge-<version> dir), resolved once by
+   * findInstalledVsixDir — the caller never an extensions dir. The shim check
+   * fingerprints it directly and never searches again.
+   */
+  installedVsixDir?: string;
   /** Fallback extension version when the file cannot be read (tests). */
   extensionVersion?: string;
 }
@@ -130,13 +135,44 @@ export function checkVersions(input: VersionInput): CheckResult {
   if (!root || !server || !ext) {
     return fail("versions", parts.join(", ") || "no package.json versions found", `run npm run setup in ${input.repo} so server and extension builds match the repo`);
   }
-  if (input.installedVsix === undefined) {
-    return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
+  // v0.7.11 (#160): the VSIX is the shim. An update hot-swaps doorbell.js and
+  // reinstalls the VSIX only when the shim changes, so the installed VSIX
+  // VERSION drifting from the release is normal (doorbell-only releases
+  // never reinstall it). FAIL only when the installed shim differs from the
+  // shim this release needs, judged by the updater's own shimFingerprint
+  // (sha256 of extension.js + package.json contributes — extension/updater.js,
+  // the same record the updater's reload decision reads at updater.js:1423).
+  // Reused through the same createRequire route as compareVersions, never a
+  // second hasher.
+  // Part 1 review (2026-11-11): input.installedVsixDir is the VSIX's OWN
+  // folder, resolved once by the caller (runDoctor: findInstalledVsixDir);
+  // it is fingerprinted directly, never searched for again. The pre-#160
+  // version-string branch is gone: nothing reaches it.
+  if (input.installedVsixDir !== undefined) {
+    const { shimFingerprint } = require("../../extension/updater.js") as { shimFingerprint: (dir: string) => string };
+    const repoFp = shimFingerprint(path.join(input.repo, "extension"));
+    const installedFp = shimFingerprint(input.installedVsixDir);
+    const installedVersion = readVersion(path.join(input.installedVsixDir, "package.json"));
+    // shimFingerprint reports "missing" for unreadable parts, so two broken
+    // folders would compare equal ("missing:missing"). Any "missing" on
+    // either side is can't-compute and FAILs outright (the #160 condition).
+    if (repoFp.includes("missing") || installedFp.includes("missing")) {
+      return fail(
+        "versions",
+        `installed VSIX ${installedVersion}: its shim cannot be read (repo ${repoFp.includes("missing") ? "shim unreadable in the repo" : "shim unreadable in the installed VSIX"})`,
+        `the shim fingerprint cannot be computed: reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`,
+      );
+    }
+    if (repoFp !== installedFp) {
+      return fail(
+        "versions",
+        `repo ${ext}, installed VSIX ${installedVersion}; the shim changed and the new one is not installed`,
+        `this release changed the extension shim (extension.js or its manifest commands/settings): reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`,
+      );
+    }
+    return ok("versions", `${parts.join(", ")}, installed VSIX ${installedVersion} (shim unchanged since that install; doorbell-only releases need no reinstall)`);
   }
-  if (input.installedVsix !== ext) {
-    return fail("versions", `repo ${ext}, installed VSIX ${input.installedVsix}`, `the installed extension (${input.installedVsix}) is older/newer than the repo (${ext}): reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`);
-  }
-  return ok("versions", `${parts.join(", ")}, installed VSIX ${input.installedVsix}`);
+  return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
 }
 
 // --- MCP configs -----------------------------------------------------------
@@ -864,8 +900,12 @@ export interface DoctorInput {
   workspaceFolders: string[];
   /** The .code-workspace file path, when a multi-root workspace is open. */
   workspaceFile?: string;
-  /** Installed VSIX version, when found. */
-  installedVsix?: string;
+  /**
+   * v0.7.11 (#160, Part 1 review): the installed VSIX's OWN folder for the
+   * shim-fingerprint comparison. Resolved once here (findInstalledVsixDir)
+   * when the caller gives none.
+   */
+  installedVsixDir?: string;
   /** Environment (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
   /**
@@ -891,6 +931,21 @@ export interface DoctorReport {
  * the updater's compareVersions (never a second comparator).
  */
 export function findInstalledVsix(
+  extensionsDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  repo?: string
+): string | undefined {
+  const best = findInstalledVsixDir(extensionsDir, env, repo);
+  return best ? readVersion(path.join(best, "package.json")) : undefined;
+}
+
+/**
+ * v0.7.11 (#160): the installed VSIX FOLDER (not just its version), the one
+ * the shim-fingerprint comparison in checkVersions reads. The same search as
+ * findInstalledVsix (which now reads its version from the folder this
+ * returns, so the two can never disagree).
+ */
+export function findInstalledVsixDir(
   extensionsDir?: string,
   env: NodeJS.ProcessEnv = process.env,
   repo?: string
@@ -929,10 +984,10 @@ export function findInstalledVsix(
         continue;
       }
       if (!version) continue;
-      if (!best || compareVersions(version, best.version) > 0) best = { version, dir };
+      if (!best || compareVersions(version, best.version) > 0) best = { version, dir: path.join(dir, name) };
     }
   }
-  return best?.version;
+  return best?.dir;
 }
 
 /**
@@ -1276,7 +1331,16 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   const systemTools = pins.length ? checkSystemTools(pins, input.runVersion) : null;
   const checks: CheckResult[] = [
     checkEnvironment(input.env ?? process.env),
-    checkVersions({ repo: input.repo, installedVsix: input.installedVsix }),
+    // v0.7.11 (#160): the versions check compares the installed SHIM against
+    // the repo's, not the version string — a doorbell-only release leaves the
+    // VSIX version behind without a doctor FAIL. Part 1 review (2026-11-11):
+    // runDoctor resolves the installed VSIX's OWN folder once, with env, and
+    // hands it to checkVersions, which fingerprints it directly — the bug it
+    // fixes passed the folder here and checkVersions searched INSIDE it.
+    checkVersions({
+      repo: input.repo,
+      installedVsixDir: input.installedVsixDir ?? findInstalledVsixDir(undefined, input.env ?? process.env, input.repo),
+    }),
     checkMcpConfigs(ws, input.repo),
     // #119: the runtime versions the configs and hook commands actually use.
     checkMcpConfigVersions(ws, input.repo),

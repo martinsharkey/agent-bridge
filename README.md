@@ -406,8 +406,10 @@ The `zoo-approval` alert carries `approvalHash`, the sha256 of the exact pending
 decision is applied only while the prompt with that hash is still the one waiting — a changed or
 gone prompt gives `NOT APPLIED` and nothing is pressed. Commands in policy.json
 `approvals.ownerOnly` are never pressed (`REFUSED: owner-only`). Every decision is audited and
-journaled, and the worker is told who decided and why. Doctor's `command-policy` check shows any
-seat still pending.
+journaled. A reject's reason is delivered to the worker as the rejection's feedback when the
+waiting prompt is a `tool`, `command` or `use_mcp_server` ask; for other kinds (and every
+approve) it is journaled and quoted in the notes only — to redirect the worker then, use
+`interrupt` with an instruction. Doctor's `command-policy` check shows any seat still pending.
 
 ## The front end: a hot-swappable MCP server (v0.7.0)
 

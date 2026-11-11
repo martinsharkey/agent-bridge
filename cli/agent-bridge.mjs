@@ -1048,6 +1048,9 @@ else if (cmd === "cancel") {
 }
 // v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
 // agent-bridge decide <requestId> approve|reject <hash> [reason]
+// #181: on a reject of a waiting tool/command/use_mcp_server prompt the
+// reason is delivered to the worker as the rejection's feedback; otherwise it
+// is journaled and quoted in the notes only.
 else if (cmd === "decide") {
   const seat = me || mb.HUMAN_SEAT;
   const decision = a2;
@@ -1335,12 +1338,10 @@ else if (cmd === "watch") {
     console.log(`doctor --fix: ${fixSummary.repairs.length} repair(s), ${fixSummary.warns.length} warning(s)`);
   }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
-  const installedVsix = doctor.findInstalledVsix();
   const report = doctor.runDoctor(ws, {
     repo: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
     home: process.env.AGENT_BRIDGE_HOME || HOME_DIR,
     workspaceFolders: [ws],
-    installedVsix,
     env: process.env,
   });
   if (argv.includes("--json")) {

@@ -1230,13 +1230,32 @@ export function decideApproval(
   // The exact prompt the doorbell records while it waits. No record, or a
   // record whose hash differs, means the prompt has changed or gone: NOT
   // APPLIED, and nothing is pressed (an equality check on the hash).
+  // #189: the NOT APPLIED result and the decider's message name what is
+  // waiting NOW (kind, text truncated as the alerts truncate it, and the
+  // approvalHash that would decide it), or say that nothing is pending —
+  // the decider can re-decide at once instead of waiting for the next
+  // alert.
   const pending = pendingText(ws, msg.to, requestId);
-  if (pending === null) {
-    return { applied: false, result: `NOT APPLIED: no pending approval is recorded for request ${requestId}; nothing was pressed.`, requestId };
+  if (pending === null || crypto.createHash("sha256").update(pending, "utf8").digest("hex") !== hash) {
+    const why = pending === null
+      ? `no pending approval is recorded for request ${requestId}`
+      : `the prompt waiting now is not the one this decision was for (request ${requestId})`;
+    const rec = pendingApprovalRecord(ws, msg.to);
+    const waiting = rec && typeof rec.text === "string"
+      ? `the prompt waiting now is a ${rec.kind} approval${rec.text.length > `${rec.kind}:`.length ? `: ${rec.text.slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)}` : ""} (approvalHash ${crypto.createHash("sha256").update(rec.text, "utf8").digest("hex")})`
+      : "nothing is waiting for this seat now";
+    try {
+      sendMessage(ws, msg.to, by, `DECISION NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, { subject: "decision-not-applied" });
+    } catch { /* the mailbox note is best-effort; the result still says it */ }
+    return { applied: false, result: `NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, requestId };
   }
-  const nowHash = crypto.createHash("sha256").update(pending, "utf8").digest("hex");
-  if (nowHash !== hash) {
-    return { applied: false, result: `NOT APPLIED: the prompt waiting now is not the one this decision was for (request ${requestId}); nothing was pressed.`, requestId };
+  // #178: a press on this exact prompt is still awaiting its confirmation
+  // (the doorbell's record keeps a pressedAt marker for up to
+  // AGENT_BRIDGE_PRESS_CONFIRM_MS). A second decision would press the button
+  // again — refused until the watch settles; NOT CONFIRMED takes the marker
+  // off and the same hash can decide again.
+  if (pendingRecordHasPress(ws, msg.to, requestId)) {
+    return { applied: false, result: `NOT APPLIED: a press on this prompt is still awaiting its confirmation (request ${requestId}); nothing was pressed again. Wait for the press to be confirmed or reported PRESS NOT CONFIRMED, then decide again with the same hash.`, requestId };
   }
   // Commands on the policy's owner-only list are never pressed, whoever asks.
   if (ownerOnly(pending, pol?.approvals?.ownerOnly)) {
@@ -1277,11 +1296,30 @@ export function decideApproval(
   return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
 }
 
+/** #178: does the seat's recorded pending prompt for a request carry a press awaiting confirmation? */
+function pendingRecordHasPress(ws: string, seat: string, requestId: string): boolean {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    return Boolean(rec && rec.requestId === requestId && typeof rec.pressedAt === "number");
+  } catch {
+    return false;
+  }
+}
 /** The exact pending prompt text the doorbell recorded for a seat's request. */
 function pendingText(ws: string, seat: string, requestId: string): string | null {
   try {
     const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
     if (rec && rec.requestId === requestId && typeof rec.text === "string") return rec.text;
+  } catch { /* not recorded */ }
+  return null;
+}
+
+/** #189: the pending approval the doorbell last recorded for a seat, whatever
+ * request it belongs to — the prompt that is waiting NOW, or null. */
+function pendingApprovalRecord(ws: string, seat: string): { kind: string; text: string; [k: string]: unknown } | null {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    if (rec && typeof rec.text === "string") return rec;
   } catch { /* not recorded */ }
   return null;
 }

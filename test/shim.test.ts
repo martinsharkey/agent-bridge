@@ -204,11 +204,17 @@ describe("v0.7.0 Task 13: shim + hot-swappable doorbell", () => {
       const hash = s.mb.approvalHash("command", "npm run build");
       fs.writeFileSync(path.join(s.ws, ".agent-bridge", "decision-zoo.json"), JSON.stringify({ requestId: req.id, decision: "approve", hash, by: "claude" }));
       await until(() => s.zoo.primaryPresses === 1, 10000);
-      await sleep(500);
+      // #178: a press is only a claim — the approval-decided note waits for a
+      // settle. The pressed command's output (a newer message with a ts
+      // strictly newer than the ask's) settles it.
+      s.zoo.emit("message", { taskId: "task-1", message: { type: "say", say: "command_output", text: "…output of npm run build…", ts: Date.now() + 5 } });
+      await until(() => s.mb.transcript(s.ws, 50).some((m: any) => m.subject === "approval-decided"), 10000);
+      await sleep(300);
       assert.strictEqual(s.zoo.primaryPresses, 1, "approve pressed exactly once");
       assert.strictEqual(s.zoo.secondaryPresses, 0, "reject never pressed");
       const decided = s.mb.transcript(s.ws, 50).filter((m: any) => m.subject === "approval-decided");
-      assert.strictEqual(decided.length, 1, "the requester is told the decision was applied");
+      assert.strictEqual(decided.length, 1, "the requester is told the decision was applied (press confirmed)");
+      assert.match(decided[0].body, /press confirmed/, "the note says the press was confirmed");
     } finally { s.ext.deactivate(); }
   });
 

@@ -44,23 +44,21 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     assert.match(noHome.fix, /set HOME/);
   });
 
-  it("versions: extension, server and root package.json agree; a VSIX version mismatch is caught", () => {
+  it("versions: extension, server and root package.json agree; a VSIX shim mismatch is caught", () => {
     const root = tmp("ab-doc-ver-");
     fs.mkdirSync(path.join(root, "extension"), { recursive: true });
     fs.mkdirSync(path.join(root, "server"), { recursive: true });
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.6.0" }));
     fs.writeFileSync(path.join(root, "server", "package.json"), JSON.stringify({ version: "0.6.0" }));
     fs.writeFileSync(path.join(root, "extension", "package.json"), JSON.stringify({ version: "0.6.0" }));
-    const okRun = checkVersions({ repo: root, installedVsix: "0.6.0" });
-    assert.strictEqual(okRun.status, "OK");
-    const mismatch = checkVersions({ repo: root, installedVsix: "0.5.2" });
-    assert.strictEqual(mismatch.status, "FAIL");
-    assert.match(mismatch.fix, /reinstall the extension/);
+    // #160 (Part 1 review): checkVersions takes the installed VSIX's OWN
+    // folder. A changed shim FAILs (see v0711-shim-fingerprint.test.ts for
+    // the full matrix); repo files disagreeing FAIL regardless.
     fs.writeFileSync(path.join(root, "extension", "package.json"), JSON.stringify({ version: "0.5.2" }));
     assert.strictEqual(checkVersions({ repo: root }).status, "FAIL");
-    assert.strictEqual(checkVersions({ repo: root, installedVsix: undefined }).status, "FAIL", "repo files disagree");
+    assert.strictEqual(checkVersions({ repo: root, installedVsixDir: undefined }).status, "FAIL", "repo files disagree");
     fs.writeFileSync(path.join(root, "extension", "package.json"), JSON.stringify({ version: "0.6.0" }));
-    const noVsix = checkVersions({ repo: root, installedVsix: undefined });
+    const noVsix = checkVersions({ repo: root, installedVsixDir: undefined });
     assert.strictEqual(noVsix.status, "WARN", "a missing VSIX is not a hard failure");
     assert.match(noVsix.fix, /install-extension/);
   });
@@ -72,8 +70,9 @@ describe("agent-bridge doctor checks (pure functions, temp-dir fixtures)", () =>
     const read = (f: string) => (JSON.parse(fs.readFileSync(path.join(repo, f), "utf8")) as { version?: string }).version;
     const rootVersion = read("package.json");
     assert.ok(rootVersion, "root package.json has a version");
-    // installedVsix is set to the root version so only a three-way disagreement can FAIL.
-    const r = checkVersions({ repo, installedVsix: rootVersion });
+    // No installed VSIX folder is injected: only a three-way disagreement
+    // between the repo's own package.json files can FAIL.
+    const r = checkVersions({ repo, installedVsixDir: undefined });
     assert.notStrictEqual(r.status, "FAIL", `version drift: ${r.detail} — ${r.fix ?? ""}`);
   });
 
