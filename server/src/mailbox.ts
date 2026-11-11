@@ -1249,6 +1249,14 @@ export function decideApproval(
     } catch { /* the mailbox note is best-effort; the result still says it */ }
     return { applied: false, result: `NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, requestId };
   }
+  // #178: a press on this exact prompt is still awaiting its confirmation
+  // (the doorbell's record keeps a pressedAt marker for up to
+  // AGENT_BRIDGE_PRESS_CONFIRM_MS). A second decision would press the button
+  // again — refused until the watch settles; NOT CONFIRMED takes the marker
+  // off and the same hash can decide again.
+  if (pendingRecordHasPress(ws, msg.to, requestId)) {
+    return { applied: false, result: `NOT APPLIED: a press on this prompt is still awaiting its confirmation (request ${requestId}); nothing was pressed again. Wait for the press to be confirmed or reported PRESS NOT CONFIRMED, then decide again with the same hash.`, requestId };
+  }
   // Commands on the policy's owner-only list are never pressed, whoever asks.
   if (ownerOnly(pending, pol?.approvals?.ownerOnly)) {
     appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, messageId: requestId, approvalHash: hash, reason: "owner-only command" });
@@ -1288,6 +1296,15 @@ export function decideApproval(
   return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
 }
 
+/** #178: does the seat's recorded pending prompt for a request carry a press awaiting confirmation? */
+function pendingRecordHasPress(ws: string, seat: string, requestId: string): boolean {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    return Boolean(rec && rec.requestId === requestId && typeof rec.pressedAt === "number");
+  } catch {
+    return false;
+  }
+}
 /** The exact pending prompt text the doorbell recorded for a seat's request. */
 function pendingText(ws: string, seat: string, requestId: string): string | null {
   try {

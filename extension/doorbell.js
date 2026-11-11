@@ -670,8 +670,16 @@ async function start(ctx) {
           approvalNotified: true, // a swap is not news; never re-alert from here
           waitingSince: handed.waitingSince ?? null,
           swapped: true, // Task 13: tick() must not release it as restored-idle
+          // #178: the press-confirm watch survives the swap (stop() cleared
+          // its timer); the fresh doorbell re-arms it below with the
+          // remaining window.
+          pressConfirm: handed.pressConfirm ?? null,
         };
         recordPendingApproval();
+        if (current.pressConfirm) {
+          current.pressConfirm.timer = null;
+          schedulePressConfirm();
+        }
         log(`re-attached in-flight request ${msg.id} (${product} task ${handed.taskId}) after a doorbell swap`);
       }
     }
@@ -679,6 +687,8 @@ async function start(ctx) {
     on("taskActive", (taskId) => {
       state = "busy";
       if (current && taskId === current.taskId) {
+        // #178: the task resumed — the strongest settle there is.
+        if (current.pressConfirm) settlePressConfirm(true);
         if (current.pendingApproval) {
           current.pendingApproval = null;
           current.approvalSince = null;
@@ -786,6 +796,19 @@ async function start(ctx) {
       try { it = JSON.parse(fs.readFileSync(interruptFile, "utf8")); } catch { return; }
       try { fs.unlinkSync(interruptFile); } catch {}
       if (!it || !it.by) return;
+      // #178: an interrupt settles a pending decision at once. The decision
+      // file is removed before any tick can apply it, the decider is told
+      // NOT APPLIED, and the stale approval record goes with it — nothing is
+      // pressed for a task that no longer runs.
+      let dec178 = null;
+      try { dec178 = JSON.parse(fs.readFileSync(decisionFile, "utf8")); } catch {}
+      if (dec178 && dec178.by) {
+        try { fs.unlinkSync(decisionFile); } catch {}
+        try {
+          mb.sendMessage(ws, SEAT, dec178.by, `DECISION NOT APPLIED: the task was interrupted (request ${dec178.requestId ?? "unknown"}); nothing was pressed.`, { subject: "decision-not-applied" });
+        } catch {}
+      }
+      try { fs.unlinkSync(approvalFile); } catch {}
       const done = current;
       current = null;
       clearInflight();
@@ -796,7 +819,11 @@ async function start(ctx) {
           // #98: say plainly that an interrupt instruction runs as a NEW task
           // with no memory of the interrupted one, so the lead never reads the
           // new task's account as the earlier task's.
-          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}. Any instruction you sent with the interrupt runs as a new task with no memory of the interrupted one; do not read its account as the earlier task's.`);
+          // #178: an open prompt is reported, not hidden — if a prompt was
+          // pending when the interrupt landed, the reply says so, and only
+          // that (no new status plumbing).
+          const openPrompt178 = done.pendingApproval ? ` Note: a ${done.pendingApproval.kind} prompt may still be open in the panel.` : "";
+          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}. Any instruction you sent with the interrupt runs as a new task with no memory of the interrupted one; do not read its account as the earlier task's.${openPrompt178}`);
         } catch (e) {
           log(`interrupt reply failed: ${e && e.message ? e.message : e}`);
         }
@@ -824,6 +851,10 @@ async function start(ctx) {
           requestId: current.msg.id,
           kind: current.pendingApproval.kind,
           text: `${current.pendingApproval.kind}:${current.pendingApproval.detail}`,
+          // #178: set while a press on this exact prompt is awaiting
+          // confirmation; the mailbox refuses a second decision on it until
+          // the watch settles (NOT CONFIRMED takes the marker off).
+          ...(current.pendingApproval.pressedAt ? { pressedAt: current.pendingApproval.pressedAt } : {}),
         }));
       } catch {}
     }
@@ -836,10 +867,68 @@ async function start(ctx) {
       const h = mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail);
       return `the prompt waiting now is a ${current.pendingApproval.kind} approval${current.pendingApproval.detail ? `: ${current.pendingApproval.detail.slice(0, 400)}` : ""} (approvalHash ${h})`;
     }
+    // #178: settle the press-confirm watch. Called with true when the pressed
+    // ask settled — a newer non-ask message with ts > askTs, lastAsk.answered,
+    // or taskActive — and with false when AGENT_BRIDGE_PRESS_CONFIRM_MS
+    // (default 10 s) passed with no sign the host answered the prompt. The
+    // ONE approval-decided note is sent only here, never at press time: a
+    // press can report success while the host never runs the command (seen
+    // live, #115), so "the task continues" must not be claimed before
+    // something settles. On NOT CONFIRMED the record and its hash are kept
+    // (the pressedAt marker comes off, so the same hash can decide again) and
+    // the note never claims to know why.
+    function settlePressConfirm(confirmed, watch) {
+      const pc = watch || (current && current.pressConfirm);
+      if (!pc) return;
+      if (pc.timer) { try { clearTimeout(pc.timer); } catch {} pc.timer = null; }
+      // A watch belongs to one request. If that request ended (interrupt,
+      // finish) or a new wait took over, there is nothing to report: the
+      // INTERRUPTED reply or the new wait's own notes already say what
+      // happened. A stale timer must never settle a NEWER request's watch.
+      if (!current || current.pressConfirm !== pc) return;
+      current.pressConfirm = null;
+      const what = pc.decision === "approve" ? "APPROVED" : "REJECTED";
+      try {
+        if (confirmed) {
+          mb.sendMessage(ws, SEAT, pc.from, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" });
+        } else {
+          if (current.pendingApproval && current.pendingApproval.pressedAt) {
+            delete current.pendingApproval.pressedAt;
+            recordPendingApproval();
+          }
+          const note = `${SEAT}: the ${pc.decision} pressed for your request ${pc.requestId} (${what} by ${pc.by}) is PRESS NOT CONFIRMED: the host shows no sign the prompt was answered; it may still be open. The prompt's record is kept, so the same decision (same hash) can be sent again.`;
+          for (const to of new Set([pc.by, pc.from])) {
+            try { mb.sendMessage(ws, SEAT, to, note, { subject: "approval-decided" }); } catch {}
+          }
+        }
+      } catch {}
+      log(`press confirm settled (${confirmed ? "confirmed" : "not confirmed"}) for request ${pc.requestId}`);
+    }
+    // #178: arm (or re-arm after a swap) the press-confirm timer. stop()
+    // clears every timer, so the handover carries the watch without it and
+    // the fresh doorbell re-arms it with the remaining window.
+    function schedulePressConfirm() {
+      if (!current || !current.pressConfirm) return;
+      const pc = current.pressConfirm;
+      const remaining = Math.max(0, pc.pressedAt + pc.confirmMs - Date.now());
+      pc.timer = setTimeout(() => settlePressConfirm(false, pc), remaining);
+      A.timers.push(pc.timer);
+    }
     async function applyDecision() {
       let dec;
       try { dec = JSON.parse(fs.readFileSync(decisionFile, "utf8")); } catch { return; }
       try { fs.unlinkSync(decisionFile); } catch {}
+      // #178: a decision for the prompt a press is already awaiting
+      // confirmation on presses nothing again (the mailbox refuses these
+      // through the record's pressedAt marker; this catches a decision file
+      // written straight to the folder).
+      if (current && current.pressConfirm && dec && dec.requestId === current.msg.id) {
+        log(`decision not applied: a press on request ${dec.requestId} is still awaiting confirmation`);
+        try {
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: a press on this prompt is still awaiting its confirmation (request ${dec.requestId}); nothing was pressed again.`, { subject: "decision-not-applied" });
+        } catch {}
+        return;
+      }
       if (!current || !dec || dec.requestId !== current.msg.id || !current.pendingApproval) {
         log(`decision not applied: no matching pending approval for request ${dec && dec.requestId}`);
         try {
@@ -866,20 +955,36 @@ async function start(ctx) {
         if (dec.decision === "approve") await api.pressPrimaryButton();
         else await api.pressSecondaryButton();
         log(`pressed ${dec.decision} for request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
-        current.pendingApproval = null;
         // #97 (seen live, 2026-11-01 20:52): the press ends the wait. Clearing
         // waitingSince too stops the approval-notify tick firing a "not
         // captured" alert milliseconds after every press.
         current.waitingSince = null;
-        current.approvalNotified = false;
+        // The press itself counts as the response for the notify tick; a
+        // genuinely NEW ask re-arms it (the different-ask branch in the
+        // message handler), and a NOT CONFIRMED settle tells everyone anyway.
+        current.approvalNotified = true;
         // #180: the press does NOT mark the ask answered. A press can report
         // success while the host never runs the command (seen live, #115),
         // and the alert must still fire then. A newer message or taskActive
         // marks it answered instead.
+        // #178: a press is only a claim, so the prompt's record is KEPT
+        // (with a pressedAt marker) until something settles it — a newer
+        // non-ask message with ts > askTs, lastAsk.answered, or taskActive —
+        // and the approval-decided note is sent only then, by
+        // settlePressConfirm above.
+        current.pendingApproval.pressedAt = Date.now();
         recordPendingApproval();
-        try {
-          mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT}: your pending approval was ${dec.decision === "approve" ? "APPROVED" : "REJECTED"} by ${dec.by}${dec.reason ? ` (${dec.reason})` : ""}; the task continues.`, { subject: "approval-decided" });
-        } catch {}
+        current.pressConfirm = {
+          requestId: current.msg.id,
+          from: current.msg.from,
+          by: dec.by,
+          decision: dec.decision,
+          reason: dec.reason ?? "",
+          askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.pendingApproval.pressedAt,
+          pressedAt: current.pendingApproval.pressedAt,
+          confirmMs: Number(process.env.AGENT_BRIDGE_PRESS_CONFIRM_MS || 10000),
+        };
+        schedulePressConfirm();
       } catch (e) {
         log(`pressing ${dec.decision} failed: ${e && e.message ? e.message : e}`);
       }
@@ -975,7 +1080,12 @@ async function start(ctx) {
         };
       } else if (current.lastAsk && !current.lastAsk.answered) {
         const msgTs = typeof message.ts === "number" ? message.ts : null;
-        if (msgTs !== null && msgTs > current.lastAsk.ts) current.lastAsk.answered = true;
+        if (msgTs !== null && msgTs > current.lastAsk.ts) {
+          current.lastAsk.answered = true;
+          // #178: the latest ask being answered is a settle for a
+          // press-confirm watch on it.
+          if (current.pressConfirm) settlePressConfirm(true);
+        }
       }
       if (isApprovalAsk) {
         const prev = current.pendingApproval;
@@ -985,6 +1095,17 @@ async function start(ctx) {
         // record. The lease note may fire once for the new wait too.
         if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
           current.stallNotified = false;
+          // #178: a genuinely NEW ask replaces the pressed one, so the press
+          // on the earlier prompt can no longer settle (the host moved on to
+          // a different prompt) and the new wait's alert is re-armed.
+          if (current.pressConfirm) {
+            const pc = current.pressConfirm;
+            if (pc.timer) { try { clearTimeout(pc.timer); } catch {} pc.timer = null; }
+            current.pressConfirm = null;
+            if (prev && prev.pressedAt) delete prev.pressedAt;
+            current.approvalNotified = false;
+            log(`press-confirm watch dropped for request ${current.msg.id}: a different ask (${current.pendingApproval.kind}) replaced the pressed prompt`);
+          }
         }
       } else {
         // #97 (v0.7.7, final rule): ANY non-ask message — partial or not —
@@ -1014,6 +1135,9 @@ async function start(ctx) {
           } else if (msgTs <= askTs) {
             log(`pending approval kept: task ${taskId} output predates the recorded ask (ts ${msgTs} <= ask ts ${askTs}, #97)`);
           } else {
+            // #178: a newer non-ask message settling the recorded ask also
+            // settles a press-confirm watch on it.
+            if (current.pressConfirm) settlePressConfirm(true);
             current.pendingApproval = null;
             current.approvalSince = null;
             current.stallNotified = false; // the wait ended: the lease may note a new one
@@ -1595,6 +1719,8 @@ async function start(ctx) {
     /** Task 13: the seat's handover for a swap (its in-flight request and waits). */
     function handoverOut() {
       if (!current) return {};
+      // #178: the watch's timer does not survive stop(); the state does.
+      const pressConfirm = current.pressConfirm ? { ...current.pressConfirm, timer: undefined } : undefined;
       return {
         current: {
           msgId: current.msg.id,
@@ -1605,6 +1731,7 @@ async function start(ctx) {
           ...(current.pendingApproval ? { pendingApproval: current.pendingApproval } : {}),
           ...(current.approvalSince != null ? { approvalSince: current.approvalSince } : {}),
           ...(current.lastAt != null ? { lastAt: current.lastAt } : {}),
+          ...(pressConfirm ? { pressConfirm } : {}),
         },
       };
     }
