@@ -914,7 +914,18 @@ class Updater {
         }
         if (vsPin === 0) {
           if (compareVersions(latest, pinTag) <= 0) return { status: "up-to-date", current, latest, pin };
+          // #186: a pinned workspace still hears that a release exists — the
+          // owner's ruling was "just a notification and you can manually
+          // accept an update". One broadcast per new tag, the same
+          // one-per-condition shape as _pinMissingTold (UPDATE NOT STAGED);
+          // the last tag told rides in the state file (pinnedToldTag) so a
+          // window reload — a new Updater instance — does not repeat it.
+          const reason = `newest release ${latest} is above the policy pin ${pin}: raise runtime.pin to ${String(latest).replace(/^v/, "")} and accept it by hand`;
           this.log(`newest tag ${latest} is above the policy pin ${pin}; staging nothing (runtime.pin)`);
+          if (stagedState?.pinnedToldTag !== latest) {
+            try { this.broadcast?.(`UPDATE AVAILABLE ${latest} (pinned at ${pinTag}; raise runtime.pin to accept)`, "update"); } catch (e) { this.log(`update alert failed: ${e.message}`); }
+          }
+          this.writeState({ result: "INFO", status: "pinned", version: current, latest, reason, pinnedToldTag: latest });
           return { status: "pinned", current, latest, pin };
         }
         if (!tags.map((t) => t.trim()).includes(pinTag)) {
