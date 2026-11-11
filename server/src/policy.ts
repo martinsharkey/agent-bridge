@@ -442,13 +442,28 @@ export function refusedNeed(policy: Policy | undefined, seat: string, needs: str
  * alone — a brief may legitimately name "src/foo.ts"; only a path that
  * already escapes the workspace by itself is refused. Windows separators
  * are accepted in the same token (/ and \).
+ *
+ * v0.7.11: the body is pre-processed into a checked copy before the path
+ * regex runs (the regex itself is unchanged). Skips, all fail closed:
+ *  (a) a URL `scheme://...` — but never `file:`, which names a local path
+ *      and must still be refused. The URL ends where a path token ends
+ *      (whitespace or one of the regex's own delimiters: backtick, double
+ *      quote, single quote, parentheses, comma, semicolon), never at \S+.
+ *  (b) a standalone /digits token (a flag or version like 1/2), blanked —
+ *      but a /digits token inside a longer path is never skipped.
+ * Backtick runs (code spans and ``` fences) are blanked with spaces of the
+ * SAME LENGTH, never deleted: deleting could join a word onto a path
+ * (`a`x`/etc/passwd`) and hide it, while spaces keep the regex's lookbehind
+ * seeing a token start. An unclosed backtick or fence means nothing is
+ * skipped at all — fail closed.
  */
 export function outsideWorkspacePath(ws: string, body: string): string | null {
   const wsNorm = path.resolve(ws);
+  const checked = preprocessForOutsideCheck(body);
   // The path must START a token: a "/" that follows a word character is a
   // relative path's separator ("corpora/inbox/a.md"), not an absolute path.
   const re = /(?<![\w.$~-])(?:~\/[^\s`"'(),;:]*|(?:[A-Za-z]:[\/\\][^\s`"'(),;:]*)|(?:[\/\\][^\s`"'(),;:]*))/g;
-  for (const m of body.matchAll(re)) {
+  for (const m of checked.matchAll(re)) {
     const raw = m[0];
     let abs: string;
     if (raw.startsWith("~/")) abs = path.join(os.homedir(), raw.slice(2));
@@ -465,6 +480,92 @@ export function outsideWorkspacePath(ws: string, body: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * v0.7.11: blank a run of backticks with spaces, plus everything between
+ * the run and its closing run of the same length. Returns null when the
+ * run never closes (fail closed — the caller then skips nothing).
+ */
+function blankTickRun(chars: string[], start: number, tick: string): number | null {
+  let i = start;
+  while (i < chars.length && chars[i] === tick) i++;
+  const runLen = i - start;
+  let j = i;
+  let closed = false;
+  while (j < chars.length) {
+    if (chars[j] === "`") {
+      let k = j;
+      while (k < chars.length && chars[k] === "`") k++;
+      if (k - j === runLen) {
+        closed = true;
+        j = k;
+        break;
+      }
+      j = k;
+    } else {
+      j++;
+    }
+  }
+  if (!closed) return null;
+  for (let p = start; p < j; p++) chars[p] = " ";
+  return j;
+}
+
+/**
+ * v0.7.11: pre-process a brief into a checked copy for the path regex.
+ * URLs other than file:, and standalone /digits tokens, are blanked with
+ * spaces; code spans and fences are blanked with same-length spaces. When
+ * any backtick run is unclosed, the ORIGINAL text is returned unchanged —
+ * nothing is skipped, so nothing can hide behind an unclosed marker.
+ */
+function preprocessForOutsideCheck(body: string): string {
+  // ONE index space, UTF-16 units only: chars, body and the URL regex
+  // lastIndex must all agree. ([...body] would count code points, so an
+  // emoji (a surrogate pair) shifts body's indices against chars' and the
+  // loops below can stop advancing — the v0.7.11 #188 hang.)
+  const chars = body.split("");
+  let i = 0;
+  while (i < chars.length) {
+    if (chars[i] === "`") {
+      const next = blankTickRun(chars, i, "`");
+      if (next === null) return body; // unclosed: fail closed
+      i = next;
+      continue;
+    }
+    // (a) a URL, but never file: — a file URL names a local path (and the
+    // scheme comparison is case-insensitive, as URI schemes are). A URL is
+    // a scheme of two or more letters followed by "//": a single letter
+    // before ":" is a Windows drive ("D:\hub\code"), never a scheme.
+    const urlMatch = /[A-Za-z][A-Za-z0-9+.-]+:\/\//y;
+    urlMatch.lastIndex = i;
+    const um = urlMatch.exec(body);
+    const isFileUrl = /^file:\/\//iy.test(body.slice(i, i + 8));
+    if (um && !isFileUrl && (i === 0 || /[\s`"'(,;]/.test(body[i - 1]))) {
+      // The URL ends where a path token ends: whitespace or one of the
+      // regex's own delimiters — never at \S+.
+      let j = i;
+      while (j < chars.length && !/[\s`"'(),;]/.test(chars[j])) j++;
+      for (let p = i; p < j; p++) chars[p] = " ";
+      // every step must advance: a branch that would not move i forward
+      // would loop forever, so nudge by one instead.
+      i = j > i ? j : i + 1;
+      continue;
+    }
+    // (b) a standalone /digits token: / followed by digits only, then a
+    // token end. Inside a longer path (/etc/12) it is NOT skipped.
+    if (chars[i] === "/" && (i === 0 || /[\s`"'(),;]/.test(body[i - 1]))) {
+      let j = i + 1;
+      while (j < chars.length && /[0-9]/.test(chars[j])) j++;
+      if (j > i + 1 && (j === chars.length || /[\s`"'(),;]/.test(chars[j]))) {
+        for (let p = i; p < j; p++) chars[p] = " ";
+        i = j > i ? j : i + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return chars.join("");
 }
 
 /**
