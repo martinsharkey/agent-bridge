@@ -1230,13 +1230,24 @@ export function decideApproval(
   // The exact prompt the doorbell records while it waits. No record, or a
   // record whose hash differs, means the prompt has changed or gone: NOT
   // APPLIED, and nothing is pressed (an equality check on the hash).
+  // #189: the NOT APPLIED result and the decider's message name what is
+  // waiting NOW (kind, text truncated as the alerts truncate it, and the
+  // approvalHash that would decide it), or say that nothing is pending —
+  // the decider can re-decide at once instead of waiting for the next
+  // alert.
   const pending = pendingText(ws, msg.to, requestId);
-  if (pending === null) {
-    return { applied: false, result: `NOT APPLIED: no pending approval is recorded for request ${requestId}; nothing was pressed.`, requestId };
-  }
-  const nowHash = crypto.createHash("sha256").update(pending, "utf8").digest("hex");
-  if (nowHash !== hash) {
-    return { applied: false, result: `NOT APPLIED: the prompt waiting now is not the one this decision was for (request ${requestId}); nothing was pressed.`, requestId };
+  if (pending === null || crypto.createHash("sha256").update(pending, "utf8").digest("hex") !== hash) {
+    const why = pending === null
+      ? `no pending approval is recorded for request ${requestId}`
+      : `the prompt waiting now is not the one this decision was for (request ${requestId})`;
+    const rec = pendingApprovalRecord(ws, msg.to);
+    const waiting = rec && typeof rec.text === "string"
+      ? `the prompt waiting now is a ${rec.kind} approval${rec.text.length > `${rec.kind}:`.length ? `: ${rec.text.slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)}` : ""} (approvalHash ${crypto.createHash("sha256").update(rec.text, "utf8").digest("hex")})`
+      : "nothing is waiting for this seat now";
+    try {
+      sendMessage(ws, msg.to, by, `DECISION NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, { subject: "decision-not-applied" });
+    } catch { /* the mailbox note is best-effort; the result still says it */ }
+    return { applied: false, result: `NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, requestId };
   }
   // Commands on the policy's owner-only list are never pressed, whoever asks.
   if (ownerOnly(pending, pol?.approvals?.ownerOnly)) {
@@ -1282,6 +1293,16 @@ function pendingText(ws: string, seat: string, requestId: string): string | null
   try {
     const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
     if (rec && rec.requestId === requestId && typeof rec.text === "string") return rec.text;
+  } catch { /* not recorded */ }
+  return null;
+}
+
+/** #189: the pending approval the doorbell last recorded for a seat, whatever
+ * request it belongs to — the prompt that is waiting NOW, or null. */
+function pendingApprovalRecord(ws: string, seat: string): { kind: string; text: string; [k: string]: unknown } | null {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `approval-${seat}.json`), "utf8"));
+    if (rec && typeof rec.text === "string") return rec;
   } catch { /* not recorded */ }
   return null;
 }

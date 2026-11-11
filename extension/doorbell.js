@@ -824,6 +824,15 @@ async function start(ctx) {
         }));
       } catch {}
     }
+    // #189: a NOT APPLIED decision names what is waiting NOW, so the decider
+    // can re-decide at once instead of waiting for the next alert or guessing.
+    // The prompt text is truncated exactly as the approval alerts truncate it
+    // (detail.slice(0, 400), see the alert and watchdog builders above).
+    function waitingNow189() {
+      if (!current || !current.pendingApproval) return "nothing is waiting for this seat now";
+      const h = mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail);
+      return `the prompt waiting now is a ${current.pendingApproval.kind} approval${current.pendingApproval.detail ? `: ${current.pendingApproval.detail.slice(0, 400)}` : ""} (approvalHash ${h})`;
+    }
     async function applyDecision() {
       let dec;
       try { dec = JSON.parse(fs.readFileSync(decisionFile, "utf8")); } catch { return; }
@@ -831,7 +840,7 @@ async function start(ctx) {
       if (!current || !dec || dec.requestId !== current.msg.id || !current.pendingApproval) {
         log(`decision not applied: no matching pending approval for request ${dec && dec.requestId}`);
         try {
-          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}, hash ${String(dec.hash).slice(0, 12)}); nothing was pressed.`, { subject: "decision-not-applied" });
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}, hash ${String(dec.hash).slice(0, 12)}); nothing was pressed. ${waitingNow189()}.`, { subject: "decision-not-applied" });
         } catch {}
         return;
       }
@@ -840,7 +849,7 @@ async function start(ctx) {
       if (hash !== nowHash) {
         log(`decision not applied: prompt changed (had ${hash.slice(0, 12)}, now ${nowHash.slice(0, 12)})`);
         try {
-          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}); nothing was pressed.`, { subject: "decision-not-applied" });
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}); nothing was pressed. ${waitingNow189()}.`, { subject: "decision-not-applied" });
         } catch {}
         return;
       }
