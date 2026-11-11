@@ -44,6 +44,18 @@ Read each issue in full on GitHub before starting its part. Each part has a test
 - **If there is none:** `decide` reports plainly that the reason was not delivered to the worker, and the CLI and the GUIDE say `interrupt` with an instruction is the way to redirect.
 - **Tests:** whichever branch applies, the visible result says what happened to the reason.
 
+## Part 7: #188 — the workspace-only filter skips quoted text
+Owner approved 2026-11-11, directly: "Approve, in v0.7.11". This is a parsing change, so keep it to exactly this scope.
+- `outsideWorkspacePath` (server/src/policy.ts) skips three things:
+  1. a token that is part of a URL with a scheme (`scheme://...`);
+  2. a bare `/` followed only by digits (`/32`);
+  3. text the sender marks as quoted. Propose the marker before building, as one simple form such as a code span or fence.
+- Everything else is unchanged.
+- **Tests (seen failing first):**
+  - `http://localhost:8080`, `allow /32`, and a quoted `/var/lib/containerd` all pass;
+  - `/etc/passwd`, `~/x` and `C:\x` in plain text are still refused;
+  - a URL followed by a plain `/etc/passwd` is still refused.
+
 ## Rules
 - **Worktree:** `/Users/martinsharkey/Documents/agenticsquadtemplate/dev/ab-c711`, branch `candidate/v0.7.11`, made from main 1b6f620. Run `npm run setup` there first.
 - Commit as `bob-briefcase/zoo` with the email `bob-briefcase-zoo@users.noreply.github.com`, set per commit with `git -c user.name=... -c user.email=...`. One commit per part. Stage by explicit path. Don't push.
