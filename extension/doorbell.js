@@ -684,6 +684,9 @@ async function start(ctx) {
           current.approvalSince = null;
           recordPendingApproval();
         }
+        // #180: the task resumed, so whatever ask it was waiting on is
+        // settled — the approval-notify tick must not re-alert for it.
+        if (current.lastAsk) current.lastAsk.answered = true;
         current.waitingSince = null;
         current.approvalNotified = false;
         jr("step", { task: current.msg.id, text: `${product} task ${taskId} started` });
@@ -869,6 +872,10 @@ async function start(ctx) {
         // captured" alert milliseconds after every press.
         current.waitingSince = null;
         current.approvalNotified = false;
+        // #180: the press does NOT mark the ask answered. A press can report
+        // success while the host never runs the command (seen live, #115),
+        // and the alert must still fire then. A newer message or taskActive
+        // marks it answered instead.
         recordPendingApproval();
         try {
           mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT}: your pending approval was ${dec.decision === "approve" ? "APPROVED" : "REJECTED"} by ${dec.by}${dec.reason ? ` (${dec.reason})` : ""}; the task continues.`, { subject: "approval-decided" });
@@ -950,6 +957,26 @@ async function start(ctx) {
       // #48: the last non-partial message text seen for the task — the
       // fallback alert names it when no ask was captured.
       if (!message.partial && message.text) current.lastSeenText = String(message.text);
+      // #180: track the task's LATEST ask of ANY kind, and whether a newer
+      // message has answered it. A command_output ask is NOT an approval —
+      // it is the host's "proceed while running" prompt shown while an
+      // already-approved command runs; only tool, command, use_mcp_server
+      // and browser_action_launch asks need the Yes button (observed Zoo
+      // 3.93, corpora/vendor/zoo-code/observed/approve-buttons-3.93.md).
+      // The approval-notify tick uses this to stay quiet for such waits.
+      // answered is set by any non-ask message with a ts newer than the
+      // ask's (the same ts rule that clears pendingApproval), by a press,
+      // and by taskActive.
+      if (message.type === "ask") {
+        current.lastAsk = {
+          kind: message.ask,
+          ts: typeof message.ts === "number" ? message.ts : Date.now(),
+          answered: false,
+        };
+      } else if (current.lastAsk && !current.lastAsk.answered) {
+        const msgTs = typeof message.ts === "number" ? message.ts : null;
+        if (msgTs !== null && msgTs > current.lastAsk.ts) current.lastAsk.answered = true;
+      }
       if (isApprovalAsk) {
         const prev = current.pendingApproval;
         recordApprovalAsk97(message);
@@ -1215,7 +1242,21 @@ async function start(ctx) {
           runWatchdog();
           const APPROVAL_NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
           const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
-          if (since && !current.question && !current.approvalNotified && Date.now() - since > APPROVAL_NOTIFY_MS) {
+          // #180: re-check WHAT is waiting before alerting. The alert is
+          // sent only when the task's latest ask (tracked from the message
+          // events above) is an approval kind and is still unanswered. A
+          // command_output ask — the "proceed while running" prompt of an
+          // already-approved command — or an ask a newer message has
+          // answered, is not a human approval wait: send nothing and leave
+          // approvalNotified false. With no ask captured at all (an
+          // interactive wait whose prompt never reached the doorbell), the
+          // #48 "not captured" fallback below still fires — that is the
+          // #97 regression guard, and recaptureAsk97 above may yet record
+          // the ask so the alert carries its hash.
+          const askSuppressesAlert = Boolean(
+            current.lastAsk && (current.lastAsk.answered || !APPROVAL_ASKS.includes(current.lastAsk.kind))
+          );
+          if (since && !current.question && !current.approvalNotified && !askSuppressesAlert && Date.now() - since > APPROVAL_NOTIFY_MS) {
             current.approvalNotified = true;
             const hash = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
             if (current.pendingApproval && mb.ownerOnly && mb.ownerOnly(`${current.pendingApproval.kind}:${current.pendingApproval.detail}`, mb.ownerOnlyList(ws))) {
