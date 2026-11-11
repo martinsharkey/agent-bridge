@@ -2,6 +2,38 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.11 (2026-11-11) — approvals that land, and notices that arrive
+
+Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing first:
+- #186: 3 of 5 and 2 of 2 failed on v0.7.10. The other 3 guard the pause and the no-staging rule.
+- #189: 2 of 2 failed on v0.7.10.
+- #160: the versions-check test file fails to load on v0.7.10, because the helper it imports is new.
+- #180: 2 of 3 failed on the candidate before that fix. The third guards the real alert.
+- #178: 4 of 4 failed the same way.
+- #181: 3 of 5 failed the same way. The other 2 guard approve and a stale hash.
+- #188: hung on the first version of the change. A message with emoji before a URL looped forever, and the fix was made before release.
+
+Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
+
+**Lead actions:**
+- None to perform.
+- A workspace pinned with `runtime.pin` now gets one `UPDATE AVAILABLE` notice for each new tag, naming the pin. Raise the pin to accept.
+- `decide`'s reason now reaches the worker when you reject a tool, command or MCP prompt. For anything else, use `interrupt` with an instruction to redirect a worker.
+
+Changes:
+- **Doctor judges the installed shim, not its version (#160).** An update hot-swaps `doorbell.js` and reinstalls the VSIX only when its shim changes. So the old versions check FAILed after every doorbell-only release. `doctor` now compares a fingerprint of the installed VSIX's shim with the one this release needs. It FAILs only when the shim really changed and has not been reinstalled, and it keeps its WARN when no VSIX is installed.
+- **A pinned workspace hears about new releases (#186).** A workspace held at a version by `runtime.pin` used to log new releases silently. It now gets one broadcast per new tag: `UPDATE AVAILABLE vX (pinned at vY; raise runtime.pin to accept)`. The last tag told is kept in the updater state, so a window reload does not repeat it. `updates.paused` still means no fetch and no notice, and nothing is staged in either case.
+- **A decision that is not applied says what is waiting now (#189).** When the prompt waiting is not the one decided, `NOT APPLIED` now names the prompt waiting now: its kind, its text (truncated as alerts are) and its approval hash. Or it says that nothing is waiting. A decision sent with that hash then applies.
+- **No approval alert for a wait that is not an approval (#180).** A `command_output` ask is the host's "proceed while running" prompt for a command that is already approved, so it no longer raises a `<seat>-approval` alert. Nor does an ask the host answered by itself before the alert was due. A real waiting approval still gets exactly one alert, with its hash.
+- **Each press is confirmed (#178).** The host's approve and reject buttons give no sign of success, so after a press the doorbell now waits for a sign that the prompt was answered. Then it reports `press confirmed`, or `PRESS NOT CONFIRMED` to both the decider and the requester, keeping the prompt's record so the same decision can be sent again. A second decision is refused while a press awaits confirmation. An `interrupt` that lands while a decision is pending settles it at once (`DECISION NOT APPLIED: the task was interrupted`) and says if a prompt may still be open in the panel.
+- **A rejection's reason reaches the worker (#181).** A reject with a reason on a waiting tool, command or MCP prompt now answers the prompt with the reason, through the host's public `sendMessage`. The worker's model receives it as the rejection's feedback. A reject with no reason, or on a browser-launch prompt (which drops text), presses No as before. The `approval-decided` note says whether the reason was delivered, and names `interrupt` as the way to redirect when it was not.
+- **The workspace-only filter skips links, `/NN` and quoted text (#188).** With `workers.files: "workspace-only"`, a brief naming an absolute path outside the workspace is refused. The check now skips three things:
+  - a URL whose scheme is not `file:`, which ends where a path would end, so a path after a comma or bracket is still checked;
+  - a standalone `/digits` token such as `/32`;
+  - text in closed backticks, whether a code span or a fenced block.
+
+  Skipped text is replaced with spaces, never deleted, and an unclosed backtick skips nothing. **An outside path written inside backticks is no longer checked.** That is the owner-approved scope: the filter guards against accidental briefs, not deliberate ones. `file:` URLs and plain paths such as `/etc/passwd`, `~/x` and `C:\x` are still refused.
+
 ## 0.7.10 (2026-11-05) — long waits, replies that wake the lead, and registry servers in host configs
 
 Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing on v0.7.9 first: the registry-server tests 7 of 7, the entry-field tests 2 of 7 (#184; the other 5 guard the path move, other servers, and an entry that is not an object, which a merge without the guard crashed on), and the watch-reply tests 3 of 8 (the other 5 guard behaviour that must not change). The front's ask test fails on v0.7.9 with `MCP error -32001: Request timed out` at the SDK's 60 s default; the other front test file imports the new timeout helpers, so against v0.7.9 it fails to load. Not run on Windows (no non-live Windows machine; owner ruling 2026-11-01).
