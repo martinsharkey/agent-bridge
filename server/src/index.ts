@@ -478,7 +478,7 @@ server.registerTool(
     inputSchema: {
       requestId: z.string().describe("The request message id whose approval is waiting"),
       decision: z.enum(["approve", "reject"]).describe("approve presses the primary (yes) button; reject presses the secondary (no) button"),
-      reason: z.string().optional().describe("Why (given to the worker and journaled)"),
+      reason: z.string().optional().describe("Why. On a reject of a waiting tool/command/use_mcp_server prompt the text is delivered to the worker as the rejection's feedback; otherwise (approve, browser_action_launch) it is journaled and quoted in the notes only"),
       approvalHash: z.string().length(64).describe("The sha256 from the zoo-approval alert, of the exact pending prompt"),
     },
   },

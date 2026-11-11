@@ -888,15 +888,36 @@ async function start(ctx) {
       if (!current || current.pressConfirm !== pc) return;
       current.pressConfirm = null;
       const what = pc.decision === "approve" ? "APPROVED" : "REJECTED";
+      // #181: say what happened to the rejection's reason. Either it was
+      // delivered to the worker as the denial's feedback (sendMessage on a
+      // tool/command/use_mcp_server ask), or it was not — no reason given, a
+      // kind the host answers only by button (browser_action_launch), or no
+      // sendMessage on the api — and interrupt with an instruction is the way
+      // to redirect the worker then.
+      const reasonNote181 = (() => {
+        if (pc.decision !== "reject") return "";
+        if (!pc.reason) return " No reason was given with the rejection.";
+        if (pc.reasonDelivered) return " The reason was delivered to the worker as the rejection's feedback.";
+        return ` The reason was NOT delivered to the worker (${pc.reasonNotDeliveredWhy ?? "the host answers this prompt only by button"}); to redirect the worker, use interrupt with an instruction.`;
+      })();
       try {
         if (confirmed) {
-          mb.sendMessage(ws, SEAT, pc.from, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" });
+          // #181: when the note says what happened to the rejection's reason,
+          // the decider hears it too (they wrote the reason); otherwise the
+          // note stays the requester-only note it always was (#178).
+          if (reasonNote181) {
+            for (const to of new Set([pc.by, pc.from])) {
+              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.${reasonNote181}`, { subject: "approval-decided" }); } catch {}
+            }
+          } else {
+            mb.sendMessage(ws, SEAT, pc.from, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" });
+          }
         } else {
           if (current.pendingApproval && current.pendingApproval.pressedAt) {
             delete current.pendingApproval.pressedAt;
             recordPendingApproval();
           }
-          const note = `${SEAT}: the ${pc.decision} pressed for your request ${pc.requestId} (${what} by ${pc.by}) is PRESS NOT CONFIRMED: the host shows no sign the prompt was answered; it may still be open. The prompt's record is kept, so the same decision (same hash) can be sent again.`;
+          const note = `${SEAT}: the ${pc.decision} pressed for your request ${pc.requestId} (${what} by ${pc.by}) is PRESS NOT CONFIRMED: the host shows no sign the prompt was answered; it may still be open. The prompt's record is kept, so the same decision (same hash) can be sent again.${reasonNote181}`;
           for (const to of new Set([pc.by, pc.from])) {
             try { mb.sendMessage(ws, SEAT, to, note, { subject: "approval-decided" }); } catch {}
           }
@@ -951,10 +972,21 @@ async function start(ctx) {
         notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT}'s pending approval is an owner-only command and was not pressed: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
         return;
       }
+      // #181: a rejection's reason reaches the worker. Observed Zoo 3.97
+      // (corpora/vendor/zoo-code/observed/ask-text-answer-3.97.md): while a
+      // tool, command or use_mcp_server ask waits, api.sendMessage(text)
+      // answers it as messageResponse and the model gets
+      // {"status":"denied","feedback":text} plus a say "user_feedback". For
+      // browser_action_launch the host drops the text, so the No button stays
+      // there. An approve never sends text (the Yes path has no feedback).
+      const reason181 = dec.reason ? String(dec.reason) : "";
+      const textAnswerable181 = ["tool", "command", "use_mcp_server"].includes(current.pendingApproval.kind);
+      const reasonDelivered181 = dec.decision === "reject" && reason181 && textAnswerable181 && typeof api.sendMessage === "function";
       try {
         if (dec.decision === "approve") await api.pressPrimaryButton();
+        else if (reasonDelivered181) await api.sendMessage(reason181);
         else await api.pressSecondaryButton();
-        log(`pressed ${dec.decision} for request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
+        log(`${reasonDelivered181 ? `sent the rejection's reason by sendMessage for` : `pressed ${dec.decision} for`} request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
         // #97 (seen live, 2026-11-01 20:52): the press ends the wait. Clearing
         // waitingSince too stops the approval-notify tick firing a "not
         // captured" alert milliseconds after every press.
@@ -979,7 +1011,13 @@ async function start(ctx) {
           from: current.msg.from,
           by: dec.by,
           decision: dec.decision,
-          reason: dec.reason ?? "",
+          reason: reason181,
+          // #181: carried to settlePressConfirm so the approval-decided note
+          // can say what happened to the rejection's reason.
+          reasonDelivered: reasonDelivered181,
+          ...(dec.decision === "reject" && reason181 && !reasonDelivered181
+            ? { reasonNotDeliveredWhy: textAnswerable181 ? "the api has no sendMessage" : "the host drops the text for this prompt kind" }
+            : {}),
           askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.pendingApproval.pressedAt,
           pressedAt: current.pendingApproval.pressedAt,
           confirmMs: Number(process.env.AGENT_BRIDGE_PRESS_CONFIRM_MS || 10000),

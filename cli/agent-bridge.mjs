@@ -1048,6 +1048,9 @@ else if (cmd === "cancel") {
 }
 // v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
 // agent-bridge decide <requestId> approve|reject <hash> [reason]
+// #181: on a reject of a waiting tool/command/use_mcp_server prompt the
+// reason is delivered to the worker as the rejection's feedback; otherwise it
+// is journaled and quoted in the notes only.
 else if (cmd === "decide") {
   const seat = me || mb.HUMAN_SEAT;
   const decision = a2;

@@ -82,7 +82,7 @@ function guideText(ws, catalog, installed) {
   lines.push("### agent-bridge — the mailbox you are reading this through");
   lines.push("");
   lines.push("- **Prompt another seat:** `ask <seat> \"<request>\"` (waits for the reply) or `send` (fire and forget).");
-  lines.push("- **Decide a worker's pending approval:** `decide <requestId> approve|reject <hash>` (the lead or the issuer).");
+  lines.push("- **Decide a worker's pending approval:** `decide <requestId> approve|reject <hash> [reason]` (the lead or the issuer). On a reject of a tool/command/use_mcp_server prompt, the reason is delivered to the worker as the rejection's feedback; otherwise it is journaled only.");
   lines.push("- **Interrupt a worker or control its queue:** `interrupt <seat>`, `queue <seat>`, `queue-drop`, `queue-reorder`.");
   lines.push("- **Status:** `agents` (who is live), `inbox` (your unread), `doctor` (the whole install's health), `audit verify`.");
   lines.push("- Broadcasts are information only; act on the messages sent to your seat.");
