@@ -580,6 +580,11 @@ class Updater {
     // file ({ stagingAttempts: { "<tag>": n } }) so a restart does not reset
     // the cap.
     this.stagingAttempts = {};
+    // #186 part 2: the last told pinned tag, loaded from the state file once
+    // here (a paused or failing check returns before _check's stagedState
+    // read) and spread into every record writeState writes.
+    const initState = readJson(this.stateFile);
+    this._pinnedToldTag = typeof initState?.pinnedToldTag === "string" ? initState.pinnedToldTag : null;
     this.backoffMs = o.backoffMs ?? DEFAULT_BACKOFF_MS;
     this.intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS;
     this.rm = o.rm ?? ((dir, opts) => fs.rmSync(dir, opts));
@@ -719,7 +724,10 @@ class Updater {
       // #142 (5): the per-tag staging attempt counts ride along too, so the
       // retry cap survives a process restart.
       const attempts = Object.keys(this.stagingAttempts).length > 0 ? { stagingAttempts: this.stagingAttempts } : {};
-      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...attempts, ...entry, ...attach }, null, 2) + "\n");
+      // #186 part 2: the last told pinned tag rides along as well, so a
+      // record written between two pinned checks cannot drop it.
+      const told = this._pinnedToldTag ? { pinnedToldTag: this._pinnedToldTag } : {};
+      fs.writeFileSync(this.stateFile, JSON.stringify({ at: new Date().toISOString(), ...staged, ...attempts, ...told, ...entry, ...attach }, null, 2) + "\n");
     } catch (e) {
       this.log(`update state write failed: ${e.message}`);
     }
@@ -873,6 +881,10 @@ class Updater {
       // #142 (5): restore the per-tag staging attempt counts (the retry cap
       // survives a restart).
       if (stagedState?.stagingAttempts && typeof stagedState.stagingAttempts === "object") this.stagingAttempts = stagedState.stagingAttempts;
+      // #186 part 2: refresh the last told pinned tag (loaded once in the
+      // constructor), so an intervening record (fetch failure, lock skip,
+      // paused) cannot make the next pinned check repeat the notice.
+      if (typeof stagedState?.pinnedToldTag === "string") this._pinnedToldTag = stagedState.pinnedToldTag;
       if (!stagedComplete(this.staging, stagedState?.stagedTag, stagedState)) {
         this.cleanDir(this.staging);
       } else {
