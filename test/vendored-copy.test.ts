@@ -74,7 +74,11 @@ const runCli = (ws: string, args: string[], env: Record<string, string> = {}) =>
   }
 };
 
-/** A temp HOME whose extension dirs hold this tree's version as the VSIX. */
+/**
+ * A temp HOME whose extension dirs hold this tree's version as the VSIX.
+ * #160 (Part 1 review): the installed VSIX is the SHIM, so the fixture copies
+ * the repo's real extension.js and extension package.json (same fingerprint).
+ */
 const ownHome = () => {
   const home = mkdtemp("ab-vend-home-");
   const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
@@ -82,7 +86,8 @@ const ownHome = () => {
     const ext = dir.replace(/^~/, home);
     const vsixDir = path.join(ext, `martinsharkey.agent-bridge-${version}`);
     fs.mkdirSync(vsixDir, { recursive: true });
-    fs.writeFileSync(path.join(vsixDir, "package.json"), JSON.stringify({ name: "agent-bridge", publisher: "martinsharkey", version }));
+    fs.copyFileSync(path.join(root, "extension", "extension.js"), path.join(vsixDir, "extension.js"));
+    fs.copyFileSync(path.join(root, "extension", "package.json"), path.join(vsixDir, "package.json"));
   }
   return home;
 };

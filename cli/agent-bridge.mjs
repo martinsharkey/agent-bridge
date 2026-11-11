@@ -1335,14 +1335,10 @@ else if (cmd === "watch") {
     console.log(`doctor --fix: ${fixSummary.repairs.length} repair(s), ${fixSummary.warns.length} warning(s)`);
   }
   const doctor = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "server/build/doctor.js")).href);
-  const installedVsix = doctor.findInstalledVsix();
   const report = doctor.runDoctor(ws, {
     repo: process.env.AGENT_BRIDGE_REPO || HOME_DIR,
     home: process.env.AGENT_BRIDGE_HOME || HOME_DIR,
     workspaceFolders: [ws],
-    installedVsix,
-    // v0.7.11 (#160): runDoctor resolves the installed VSIX folder itself and
-    // compares its shim fingerprint against the repo's, so no extra call here.
     env: process.env,
   });
   if (argv.includes("--json")) {

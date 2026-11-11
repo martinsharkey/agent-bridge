@@ -98,15 +98,13 @@ export function checkEnvironment(env: NodeJS.ProcessEnv): CheckResult {
 export interface VersionInput {
   /** The bridge's install root (the repo or clone holding package.json files). */
   repo: string;
-  /** Version of the installed VSIX, when one was found in the extensions dir. */
-  installedVsix?: string;
   /**
-   * v0.7.11 (#160): the extensions dir holding the installed VSIX, whose
-   * folder the shim check fingerprints. When omitted, the installed VSIX
-   * version alone decides (the pre-#160 shape, kept for callers that have
-   * not been through findInstalledVsixDir).
+   * v0.7.11 (#160, Part 1 review): the installed VSIX's OWN folder (the
+   * …/martinsharkey.agent-bridge-<version> dir), resolved once by
+   * findInstalledVsixDir — the caller never an extensions dir. The shim check
+   * fingerprints it directly and never searches again.
    */
-  installedExtensionsDir?: string;
+  installedVsixDir?: string;
   /** Fallback extension version when the file cannot be read (tests). */
   extensionVersion?: string;
 }
@@ -146,18 +144,15 @@ export function checkVersions(input: VersionInput): CheckResult {
   // the same record the updater's reload decision reads at updater.js:1423).
   // Reused through the same createRequire route as compareVersions, never a
   // second hasher.
-  if (input.installedExtensionsDir !== undefined) {
+  // Part 1 review (2026-11-11): input.installedVsixDir is the VSIX's OWN
+  // folder, resolved once by the caller (runDoctor: findInstalledVsixDir);
+  // it is fingerprinted directly, never searched for again. The pre-#160
+  // version-string branch is gone: nothing reaches it.
+  if (input.installedVsixDir !== undefined) {
     const { shimFingerprint } = require("../../extension/updater.js") as { shimFingerprint: (dir: string) => string };
-    // An explicitly given dir is the ONLY place to look (a test fixture or a
-    // caller that knows the install): no $VSCODE_EXTENSIONS_DIR and no
-    // registry `~` dirs, so the machine's own installs never leak in.
-    const installedDir = findInstalledVsixDir(input.installedExtensionsDir, {}, input.repo, true);
-    if (!installedDir) {
-      return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
-    }
     const repoFp = shimFingerprint(path.join(input.repo, "extension"));
-    const installedFp = shimFingerprint(installedDir);
-    const installedVersion = readVersion(path.join(installedDir, "package.json")) ?? input.installedVsix;
+    const installedFp = shimFingerprint(input.installedVsixDir);
+    const installedVersion = readVersion(path.join(input.installedVsixDir, "package.json"));
     // shimFingerprint reports "missing" for unreadable parts, so two broken
     // folders would compare equal ("missing:missing"). Any "missing" on
     // either side is can't-compute and FAILs outright (the #160 condition).
@@ -177,13 +172,7 @@ export function checkVersions(input: VersionInput): CheckResult {
     }
     return ok("versions", `${parts.join(", ")}, installed VSIX ${installedVersion} (shim unchanged since that install; doorbell-only releases need no reinstall)`);
   }
-  if (input.installedVsix === undefined) {
-    return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
-  }
-  if (input.installedVsix !== ext) {
-    return fail("versions", `repo ${ext}, installed VSIX ${input.installedVsix}`, `the installed extension (${input.installedVsix}) is older/newer than the repo (${ext}): reinstall the extension from ${path.join(input.repo, "extension/agent-bridge.vsix")} and reload the window`);
-  }
-  return ok("versions", `${parts.join(", ")}, installed VSIX ${input.installedVsix}`);
+  return warn("versions", `${parts.join(", ")}; no installed VSIX found`, `no installed agent-bridge VSIX found: install it once per VS Code with code --install-extension ${path.join(input.repo, "extension/agent-bridge.vsix")}`);
 }
 
 // --- MCP configs -----------------------------------------------------------
@@ -911,15 +900,12 @@ export interface DoctorInput {
   workspaceFolders: string[];
   /** The .code-workspace file path, when a multi-root workspace is open. */
   workspaceFile?: string;
-  /** Installed VSIX version, when found. */
-  installedVsix?: string;
   /**
-   * v0.7.11 (#160): the extensions dir holding the installed VSIX, for the
-   * shim-fingerprint comparison. Resolved by findInstalledVsixDir() when
-   * omitted; pass false-shaped undefined deliberately is not a thing — tests
-   * inject a temp dir.
+   * v0.7.11 (#160, Part 1 review): the installed VSIX's OWN folder for the
+   * shim-fingerprint comparison. Resolved once here (findInstalledVsixDir)
+   * when the caller gives none.
    */
-  installedExtensionsDir?: string;
+  installedVsixDir?: string;
   /** Environment (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
   /**
@@ -962,9 +948,7 @@ export function findInstalledVsix(
 export function findInstalledVsixDir(
   extensionsDir?: string,
   env: NodeJS.ProcessEnv = process.env,
-  repo?: string,
-  /** v0.7.11 (#160): search only the explicitly given dir (no env/registry dirs). */
-  onlyGivenDir = false
+  repo?: string
 ): string | undefined {
   // The updater's own comparator (extension/updater.js), reused. Both
   // server/src (tsx) and server/build sit two levels below the bridge root,
@@ -976,17 +960,13 @@ export function findInstalledVsixDir(
   // registry host's extensionsDirs.
   const dirs: string[] = [];
   if (extensionsDir) dirs.push(extensionsDir);
-  if (onlyGivenDir) {
-    /* the explicit dir only */
-  } else {
-    if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
-    try {
-      for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
-        for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
-      }
-    } catch {
-      /* no registry: only the explicit/env dirs */
+  if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
+  try {
+    for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
+      for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
     }
+  } catch {
+    /* no registry: only the explicit/env dirs */
   }
   let best: { version: string; dir: string } | undefined;
   for (const dir of [...new Set(dirs)]) {
@@ -1353,12 +1333,13 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkEnvironment(input.env ?? process.env),
     // v0.7.11 (#160): the versions check compares the installed SHIM against
     // the repo's, not the version string — a doorbell-only release leaves the
-    // VSIX version behind without a doctor FAIL. The extensions dir the
-    // installed VSIX was found in resolves when the caller gave none.
+    // VSIX version behind without a doctor FAIL. Part 1 review (2026-11-11):
+    // runDoctor resolves the installed VSIX's OWN folder once, with env, and
+    // hands it to checkVersions, which fingerprints it directly — the bug it
+    // fixes passed the folder here and checkVersions searched INSIDE it.
     checkVersions({
       repo: input.repo,
-      installedVsix: input.installedVsix,
-      installedExtensionsDir: input.installedExtensionsDir ?? findInstalledVsixDir(undefined, input.env ?? process.env, input.repo),
+      installedVsixDir: input.installedVsixDir ?? findInstalledVsixDir(undefined, input.env ?? process.env, input.repo),
     }),
     checkMcpConfigs(ws, input.repo),
     // #119: the runtime versions the configs and hook commands actually use.

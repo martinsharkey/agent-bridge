@@ -27,12 +27,16 @@ describe("J: fresh install is accepted for every registry host", () => {
       const ws = mkdtemp(`ab-fresh-${host.id}-`);
       // A temp HOME with this host's extension folder and an installed VSIX,
       // so findInstalledVsix resolves the way it would on the owner's machine.
+      // #160 (Part 1 review): the installed VSIX is the SHIM, so the fixture
+      // copies the repo's real extension.js and extension package.json (same
+      // fingerprint ⇒ OK, exactly a fresh install on the owner's machine).
       const home = mkdtemp(`ab-fresh-home-${host.id}-`);
       for (const dir of host.extensionsDirs ?? []) {
         const ext = dir.replace(/^~/, home);
         const vsixDir = path.join(ext, `martinsharkey.agent-bridge-${ownVersion}`);
         fs.mkdirSync(vsixDir, { recursive: true });
-        fs.writeFileSync(path.join(vsixDir, "package.json"), JSON.stringify({ name: "agent-bridge", publisher: "martinsharkey", version: ownVersion }));
+        fs.copyFileSync(path.join(root, "extension", "extension.js"), path.join(vsixDir, "extension.js"));
+        fs.copyFileSync(path.join(root, "extension", "package.json"), path.join(vsixDir, "package.json"));
       }
       const env = { ...process.env, HOME: home, USERPROFILE: home } as Record<string, string>;
       delete env.VSCODE_EXTENSIONS_DIR;
