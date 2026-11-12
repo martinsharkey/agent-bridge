@@ -11,6 +11,14 @@
 // delivered to the worker, or — when it was not (browser_action_launch, no
 // reason, no sendMessage on the api) — says so and names interrupt as the way
 // to redirect. Fake-host harness following test/v180-command-output-ask.test.ts.
+//
+// #194: the reason reaches the worker IN FULL. decideApproval used to save
+// reason.slice(0, 500) in the decision file, and the doorbell delivers that
+// saved copy, so a ~590-character reason reached the worker cut off with no
+// sign anything was missing. The decision file now keeps the reason up to a
+// generous cap (4,000); over the cap the delivered text ends with a plain
+// marker and the decide result says it was cut. The audit and journal stay at
+// 500.
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
@@ -233,6 +241,107 @@ describe("agent-bridge #181: a rejection's reason reaches the worker", () => {
       await sleep(600);
       assert.strictEqual(h.zoo.sentTexts.length, 0, "no text is sent for a stale hash");
       assert.strictEqual(h.zoo.secondaryPresses, 0, "nothing is pressed for a stale hash");
+    } finally { h.ext.deactivate(); }
+  });
+});
+
+// #194: the reason reaches the worker in full. Before the fix the decision
+// file saved reason.slice(0, 500) and the doorbell delivered that copy, so
+// every reason over 500 characters reached the worker silently cut. Now the
+// decision file keeps the reason up to DECISION_REASON_CAP (4,000); over the
+// cap the delivered text ends with a plain marker naming the cap, and the
+// decide result says the reason was cut. Same fake-host harness as above.
+describe("agent-bridge #194: the rejection reason reaches the worker in full", () => {
+  let origLoad: any;
+  let current: any;
+  const savedHome = process.env.AGENT_BRIDGE_HOME;
+  const savedGrace = process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS;
+  before(() => {
+    process.env.AGENT_BRIDGE_HOME = path.join(mkdtemp("ab-home-194-"), "bridge-home");
+    process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = "500";
+    assert.ok(fs.existsSync(mailboxPath), "run `npm run setup` first");
+    origLoad = Module._load;
+    Module._load = function (req: string, ...rest: unknown[]) {
+      if (req === "vscode") return current.fakeVscode;
+      return origLoad.call(this, req, ...rest);
+    };
+  });
+  after(() => {
+    Module._load = origLoad;
+    if (savedHome === undefined) delete process.env.AGENT_BRIDGE_HOME; else process.env.AGENT_BRIDGE_HOME = savedHome;
+    if (savedGrace === undefined) delete process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS; else process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS = savedGrace;
+  });
+
+  async function start(policy?: object) {
+    shown = [];
+    current = setup();
+    if (policy) {
+      fs.mkdirSync(path.join(current.ws, ".agent-bridge"), { recursive: true });
+      fs.writeFileSync(path.join(current.ws, ".agent-bridge", "policy.json"), JSON.stringify(policy));
+    }
+    delete require.cache[require.resolve(extPath)];
+    const ext = require(extPath);
+    if (ext._ownerNotified) ext._ownerNotified.clear();
+    const subs: any[] = [];
+    await ext.activate({ subscriptions: subs });
+    const mb = await import(pathToFileURL(mailboxPath).href);
+    return { ...current, ext, mb };
+  }
+
+  async function arrive(h: { ws: string; zoo: FakeZoo; mb: any }, body = "a task") {
+    const req = h.mb.sendMessage(h.ws, "claude", "zoo", body);
+    await until(() => h.zoo.tasks.length === 1);
+    await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "inflight-zoo.json")));
+    return req;
+  }
+
+  const msg = (h: any, subject: string) => h.mb.transcript(h.ws, 500).filter((m: any) => m.subject === subject);
+
+  it("a 1,200-character reject reason on a waiting command ask: sendMessage receives all 1,200 characters", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      const req = await arrive(h, "run the suite");
+      h.zoo.emit("taskInteractive", "task-1");
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => msg(h, "zoo-approval").length === 1, 15000);
+      const hash = sha256("command:npm test");
+      // 1,200 characters, past the old 500 cut and well under the 4,000 cap.
+      const reason = `point one: the lockfile is dirty. `.repeat(40).slice(0, 1200);
+      assert.strictEqual(reason.length, 1200);
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, reason);
+      assert.strictEqual(r.applied, true, `the rejection applies: ${r.result}`);
+      await until(() => h.zoo.sentTexts.length === 1, 8000);
+      assert.strictEqual(h.zoo.sentTexts[0], reason, `sendMessage receives the whole reason (${h.zoo.sentTexts[0].length} of ${reason.length} characters)`);
+      assert.ok(!/\[reason cut/.test(h.zoo.sentTexts[0]), "no cut marker below the cap");
+      assert.strictEqual(h.zoo.secondaryPresses, 0, "no secondary button press: the text IS the answer");
+      // The settle note quotes the reason back; it too must carry it whole.
+      h.zoo.say("task-1", "user_feedback", reason, Date.now() + 5);
+      await until(() => msg(h, "approval-decided").some((m: any) => /delivered to the worker/.test(m.body)), 8000);
+      const delivered = msg(h, "approval-decided").find((m: any) => /delivered to the worker/.test(m.body));
+      assert.ok(delivered.body.includes(reason), `the approval-decided note carries the whole reason: ${delivered.body.slice(0, 200)}…`);
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("a reason over the cap is delivered cut, ends with the cut marker, and the decide result says it was cut", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      const req = await arrive(h, "run the suite");
+      h.zoo.emit("taskInteractive", "task-1");
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => msg(h, "zoo-approval").length === 1, 15000);
+      const hash = sha256("command:npm test");
+      const cap = 4000;
+      const reason = "x".repeat(cap + 250);
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, reason);
+      assert.strictEqual(r.applied, true, `the rejection applies: ${r.result}`);
+      assert.match(r.result, /\[reason cut at 4000 characters\]/, `the decide result says the reason was cut: ${r.result}`);
+      await until(() => h.zoo.sentTexts.length === 1, 8000);
+      const sent = h.zoo.sentTexts[0];
+      assert.ok(sent.length <= cap + 100, `the delivered reason is at most the cap plus the marker (got ${sent.length})`);
+      assert.ok(sent.endsWith(`[reason cut at ${cap} characters]`), `the delivered reason ends with the cut marker: …${sent.slice(-60)}`);
+      assert.ok(sent.startsWith("x".repeat(100)), "the delivered reason starts with the reason's text");
+      assert.strictEqual(h.zoo.secondaryPresses, 0, "no secondary button press: the text IS the answer");
+      assert.strictEqual(h.zoo.primaryPresses, 0);
     } finally { h.ext.deactivate(); }
   });
 });

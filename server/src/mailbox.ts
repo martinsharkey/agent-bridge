@@ -1255,6 +1255,11 @@ export interface ApprovalResult {
   requestId: string;
 }
 
+/** #194: the decision file's reason cap. The saved reason is the worker's
+ * instruction (#181 delivers it as the rejection's feedback), so it is far
+ * above the 500-character audit and journal caps; the marker names the cap. */
+const DECISION_REASON_CAP = 4000;
+
 /**
  * Record a decision on a request's pending approval and write the doorbell's
  * instruction. Authority: the issuer or the policy lead (the owner acts from
@@ -1347,11 +1352,26 @@ export function decideApproval(
   }
   // The doorbell's instruction, consumed on its next tick.
   const decisionFile = path.join(bridgeRoot(ws), `decision-${msg.to}.json`);
-  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: reason.slice(0, 500), by, at: new Date().toISOString() }));
+  // #194: the decision file's reason is the worker's instruction (#181
+  // delivers it as the rejection's feedback), so it is kept whole, up to a
+  // generous cap that stops a runaway string bloating the file. Over the cap
+  // the saved text ends with a plain marker naming it, so the worker and the
+  // decider both see that something was cut. The audit and journal caps stay
+  // at 500 — those are records, not instructions.
+  const savedReason = reason.length > DECISION_REASON_CAP
+    ? `${reason.slice(0, DECISION_REASON_CAP)}[reason cut at ${DECISION_REASON_CAP} characters]`
+    : reason;
+  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: savedReason, by, at: new Date().toISOString() }));
   const what = decision === "approve" ? "APPROVED" : "REJECTED";
   appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, messageId: requestId, decision, approvalHash: hash, reason: reason.slice(0, 500) });
   appendJournal(ws, msg.to, { kind: "decision", task: requestId, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by } });
-  return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
+  return {
+    applied: true,
+    // savedReason already ends with the cut marker when the cap was hit, so
+    // the result says it was cut without appending the marker a second time.
+    result: `${what} by ${by}${reason ? `: ${savedReason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`,
+    requestId,
+  };
 }
 
 /** #178: does the seat's recorded pending prompt for a request carry a press awaiting confirmation? */
