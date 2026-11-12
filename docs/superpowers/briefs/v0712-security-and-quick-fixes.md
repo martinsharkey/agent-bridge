@@ -42,6 +42,18 @@ These are the false refusals seen on 2026-11-11 (see the last two comments on #1
 - Report first: the exact lines and state in extension/doorbell.js that decide an alert, and why a new prompt after a vanished one sent none on v0.7.10. Then check whether v0.7.11's last-ask tracking (#180) already covers it.
 - **Test:** a prompt replaced before its decision arrives, then a new real prompt. Assert exactly one alert for the new prompt, carrying its hash. If it passes on v0.7.11 unchanged, say so: then this part is the test only.
 
+## Part 3b: #194. The rejection reason reaches the worker in full
+Found in live use on 2026-11-12, a regression of v0.7.11's #181. `decideApproval` saves `reason.slice(0, 500)` in the decision file (server/src/mailbox.ts:1350), and the doorbell delivers that saved copy to the worker. A ~590-character reason reached Zoo cut off, and Zoo missed the instruction at its end.
+
+**Fix:**
+- The decision file keeps the full reason, up to a generous cap such as 4,000 characters.
+- A reason over the cap is delivered cut, ending with a plain marker such as "[reason cut at N characters]", and the `decide` result says it was cut.
+- The audit and journal caps stay at 500.
+
+**Tests:**
+- a 1,200-character reject reason on a waiting command ask reaches `sendMessage` in full;
+- a reason over the cap is delivered cut, with the marker, and the result says so.
+
 ## Part 4: two doctor findings from the v0.7.11 canary
 1. The `updater` line said "no update state recorded yet", although `.agent-bridge/runtime/update-state.json` recorded `updates-paused`. Doctor reads a home-style path (the triage cites doctor.ts:1840). Read the workspace runtime's update-state.json.
 2. The `doorbell` line listed `zoo, zoo`. Report each seat once.
