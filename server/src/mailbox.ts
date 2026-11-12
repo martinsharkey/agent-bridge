@@ -1040,10 +1040,18 @@ function rawPaths(text: string): string[] {
  * workspace (dev/agent-bridge-116, a worktree of dev/agent-bridge) is found
  * too — `gitLayout(ws)` only lists the workspace repo's worktrees. A main
  * checkout, the workspace's or a nested clone's, is never returned.
+ *
+ * #135 (2026-11-11 incident): a brief may name its working folder RELATIVELY
+ * ("Work in the worktree dev/ab-c711") while naming absolute main-checkout
+ * paths for other reasons. With `ws`, a relative token that resolves under
+ * the workspace to an EXISTING folder gets the same toplevel check — the
+ * brief is pinned to that worktree instead of refused for the main-checkout
+ * paths it also names. A relative token counts only when
+ * `path.join(ws, token)` exists as a folder, so prose never matches.
  */
-export function namedWorktree(text: string): { worktree: string; main: string } | null {
+export function namedWorktree(text: string, ws?: string): { worktree: string; main: string } | null {
   const seen = new Set<string>();
-  for (const p of rawPaths(text)) {
+  for (const p of candidatePaths(text, ws)) {
     // The longest existing folder of the path: git -C needs a directory.
     let dir = p;
     for (;;) {
@@ -1064,6 +1072,29 @@ export function namedWorktree(text: string): { worktree: string; main: string } 
     if (layout.worktrees.some((w) => samePath(w, top))) return { worktree: top, main: layout.main };
   }
   return null;
+}
+
+/**
+ * #135: the absolute paths a text names, plus (when `ws` is given) every
+ * workspace-RELATIVE token that resolves to an existing folder under it. A
+ * token is relative when it contains a path separator but is neither an
+ * absolute path nor a URL; only `path.join(ws, token)` folders are kept.
+ */
+function candidatePaths(text: string, ws?: string): string[] {
+  const out = rawPaths(text);
+  if (!ws) return out;
+  for (const m of text.matchAll(/[^\s"'`]+/g)) {
+    const token = m[0].replace(/[.,;:)\]]+$/, "");
+    if (!token.includes("/")) continue; // no separator: not a path token
+    if (path.isAbsolute(token) || /^[A-Za-z]:[\\/]/.test(token) || token.includes("://")) continue;
+    let dir: string;
+    try {
+      dir = path.join(ws, token);
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch { continue; }
+    out.push(dir);
+  }
+  return out;
 }
 
 /** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
@@ -1104,15 +1135,42 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   // past, so -C cannot hide the sub-command (#135).
   let writes = 0;
   let scoped = 0;
+  // #135 (2026-11-11): track every `cd <dir>` in the text by its index, so a
+  // write is credited with the cd that scopes it — the LAST cd before the
+  // write in the same chain, not any cd earlier in the text.
+  const cds: { at: number; worktree: boolean }[] = [];
+  for (const m of pendingText.matchAll(/(?:^|[;&|:\n]\s*|\bthen\s+|\bdo\s+)cd\s+("[^"]+"|'[^']+'|\S+)/g)) {
+    const dir = m[1].replace(/^["']|["']$/g, "");
+    // `cd` proves a scope only when it names a worktree (absolute or
+    // workspace-relative, per namedWorktree); a `cd` to the main checkout or
+    // anywhere else is recorded so it CANCELS an earlier worktree cd.
+    cds.push({ at: m.index, worktree: namedWorktree(dir, ws) !== null });
+  }
   for (const m of pendingText.matchAll(/\bgit(?:\s+-C\s+("[^"]+"|'[^']+'|\S+))?\s+([A-Za-z-]+)/g)) {
     if (!GIT_WRITE_SUBCOMMANDS.has(m[2].toLowerCase())) continue;
     writes++;
     // #135: Zoo's ask text does not show the command's cwd, so a worktree path
-    // that is merely mentioned proves nothing. Only a write explicitly scoped
-    // with `git -C <worktree>` (the workspace's own or a nested clone's) is
-    // known to run outside the main checkout.
+    // that is merely mentioned proves nothing. A write is known to run
+    // outside the main checkout only when it is explicitly scoped with
+    // `git -C <worktree>` (the workspace's own or a nested clone's), or the
+    // last `cd` before it in the chain resolves to a worktree.
     const dir = m[1]?.replace(/^["']|["']$/g, "");
-    if (dir && path.isAbsolute(dir) && namedWorktree(dir)) scoped++;
+    if (dir) {
+      // Lead review (2026-11-12): a write with -C is decided by the -C
+      // directory ONLY — scoped when it is an absolute worktree path, NOT
+      // scoped otherwise, and never by a cd: `cd <worktree> && git -C <main>
+      // commit` writes in the main checkout despite the cd.
+      if (path.isAbsolute(dir) && namedWorktree(dir, ws)) scoped++;
+      continue;
+    }
+    // The nearest preceding cd: an intervening `cd` to somewhere else
+    // cancels a worktree cd earlier in the chain.
+    let nearestCd: { at: number; worktree: boolean } | null = null;
+    for (const c of cds) {
+      if (c.at >= m.index) break;
+      nearestCd = c;
+    }
+    if (nearestCd && nearestCd.worktree) scoped++;
   }
   return writes > 0 && scoped < writes;
 }

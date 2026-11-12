@@ -1517,7 +1517,7 @@ async function start(ctx) {
           const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
           // #135: a worktree of a NESTED clone inside the workspace is not in
           // the workspace repo's list; git resolves it to its own repo.
-          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body) : null;
+          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body, ws) : null;
           if (namedWorktree) {
             pin98 = namedWorktree;
           } else if (nested135) {
