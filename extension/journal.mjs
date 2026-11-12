@@ -99,6 +99,7 @@ export function appendJournal(ws, seat, input) {
         fs.mkdirSync(journalDir(ws), { recursive: true });
         const file = journalFile(ws, seat);
         return withLock(`${file}.lock`, () => {
+            repairTornTail(file);
             const last = lastJsonlEntry(file);
             // 4,096-char text cap; a big data.output keeps only sha256 + bytes.
             let text = input.text;
@@ -141,6 +142,45 @@ export function appendJournal(ws, seat, input) {
         return null;
     }
 }
+// --- torn-tail repair (#147) -------------------------------------------------
+/**
+ * #147 (brief v0.7.12 Part 5): before appending, check the file's tail. A
+ * crash mid-write leaves a partial last line with no newline; the next append
+ * would glue onto it and make every later entry unreadable. Under the lock:
+ * - a tail after the last newline that is NOT valid JSON is moved to the
+ *   sidecar `<journal>.torn` (appended, with a timestamp note) and the journal
+ *   is truncated to the last newline;
+ * - a missing final newline after a VALID last entry just gets the newline.
+ * The journal keeps only whole, readable lines; nothing is silently lost —
+ * the fragment is preserved in the sidecar.
+ */
+function repairTornTail(file) {
+    let buf;
+    try {
+        buf = fs.readFileSync(file);
+    }
+    catch {
+        return; // no file yet: nothing to repair
+    }
+    if (buf.length === 0 || buf[buf.length - 1] === 0x0a)
+        return; // clean tail
+    const lastNl = buf.lastIndexOf(0x0a);
+    const tail = buf.subarray(lastNl + 1).toString("utf8"); // after the last newline
+    const valid = tail.trim() !== "" && (() => { try {
+        JSON.parse(tail);
+        return true;
+    }
+    catch {
+        return false;
+    } })();
+    if (valid) {
+        fs.appendFileSync(file, "\n"); // valid entry, just unterminated
+        return;
+    }
+    // A torn fragment: quarantine it, then truncate to the last newline.
+    fs.appendFileSync(`${file}.torn`, `[torn tail quarantined ${new Date().toISOString()}] ${JSON.stringify({ fragment: tail })}\n`);
+    fs.truncateSync(file, lastNl + 1);
+}
 /** Read a seat's journal. A torn LAST line is skipped (readers tolerate it);
  * a torn MIDDLE line (or any unreadable middle entry) ends the read there.
  * Entries are returned in `seq` order — never ts (clock skew, Task 1). */
@@ -156,6 +196,7 @@ export function readJournal(ws, seat) {
     const entries = [];
     const offsets = [];
     let torn = false;
+    let unreadableOffset;
     let offset = 0;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -171,6 +212,8 @@ export function readJournal(ws, seat) {
         catch {
             if (i === lines.length - 1)
                 torn = true; // torn last line: skip, report
+            else
+                unreadableOffset = offset; // #147: name the middle line's offset
             break; // any earlier unreadable line ends the read
         }
         entries.push(entry);
@@ -178,7 +221,7 @@ export function readJournal(ws, seat) {
         offset += lineLen;
     }
     entries.sort((a, b) => a.seq - b.seq);
-    return { entries, torn, offsets };
+    return { entries, torn, offsets, ...(unreadableOffset !== undefined ? { unreadableOffset } : {}) };
 }
 /** A busy marker older than this is stale (the brief's Task 3: 30 minutes). */
 export const BUSY_STALE_MS = 30 * 60 * 1000;
@@ -232,9 +275,13 @@ export function toolNote(ws, seat, input) {
         throw new Error("could not append to the journal (see agent-bridge doctor)");
     return { seq: entry.seq };
 }
-/** Check a seat's chain. A torn last line is tolerated (not a break). */
+/** Check a seat's chain. A torn last line is tolerated (not a break); an
+ * unreadable MIDDLE line is not — it fails with the line's byte offset (#147). */
 export function verifyJournal(ws, seat) {
-    const { entries, torn } = readJournal(ws, seat);
+    const { entries, torn, unreadableOffset } = readJournal(ws, seat);
+    if (unreadableOffset !== undefined) {
+        return { ok: false, entries: entries.length, reason: `unreadable line at byte offset ${unreadableOffset}`, torn };
+    }
     let prev = GENESIS;
     let seq = 0;
     for (let i = 0; i < entries.length; i++) {
