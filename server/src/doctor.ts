@@ -49,6 +49,7 @@ function serverVersion(): string {
 import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, loadApprovedCommands, effectiveCommands, refusedAllowEntry, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
+import { verifyAudit, auditFile, readAuditWriteFailures, auditWriteFailuresFile } from "./mailbox.js";
 import { configuredHosts, isStray } from "./workspace.js";
 // #119 follow-up (2026-11-01): the ONE shared predicate that decides whether a
 // hook command is an agent-bridge CLI call — used by this checker and by the
@@ -1036,6 +1037,36 @@ export function checkJournals(ws: string): CheckResult {
   return ok("journals", `${seats.length} journal(s) chain ok`);
 }
 
+// --- #153 (v0.7.12 Part 8): the audit trail ----------------------------------
+
+/**
+ * The workspace audit trail's health: a recorded audit write failure is a FAIL
+ * naming the lost seq, the time and the error (the failed entry was never
+ * written; its seq stays a visible gap in the chain — local tamper evidence
+ * for retained records). A broken chain is a FAIL (tampering).
+ */
+export function checkAuditTrail(ws: string): CheckResult {
+  const dir = path.join(ws, ".agent-bridge", "audit");
+  // #153: a recorded audit write failure FAILs, modelled on checkJournals'
+  // journal write-failure report.
+  const failures = readAuditWriteFailures(ws);
+  if (failures.length > 0) {
+    const shown = failures.slice(-5);
+    const more = failures.length - shown.length;
+    return fail(
+      "audit-trail",
+      `${failures.length} audit write failure(s) recorded${more > 0 ? ` (showing the last ${shown.length})` : ""}: ${shown.map((f) => `audit append for seq ${f.failedSeq} failed at ${f.ts} (${f.error})`).join("; ")}`,
+      `an audit append failed (disk or permissions); fix the cause, then delete ${path.join(dir, "write-failures.jsonl")} once acknowledged — the lost seq stays a gap in the chain, never silently reused`
+    );
+  }
+  if (!fs.existsSync(auditFile(ws))) return ok("audit-trail", "no audit trail yet; nothing to check");
+  const v = verifyAudit(ws);
+  if (!v.ok) {
+    return fail("audit-trail", `the audit chain breaks at entry ${v.brokenAt} (${v.reason})`, `the audit trail is local tamper evidence for retained records; if this is unexpected, ask the owner to inspect ${auditFile(ws)}`);
+  }
+  return ok("audit-trail", `${v.entries} audit entr${v.entries === 1 ? "y" : "ies"} chain ok`);
+}
+
 // --- v0.7.0 Task 12: the front end's version and last swap -----------------
 
 /**
@@ -1370,6 +1401,8 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkUpdaterState(workspaceUpdaterStateFile(ws, input.home ?? input.repo)),
     checkFront(ws, serverVersion()),
     checkJournals(ws),
+    // #153 (v0.7.12 Part 8): the audit trail — write failures and chain.
+    checkAuditTrail(ws),
     checkBundles(ws, path.join(input.repo, "extension")),
     checkVendoredCopy(ws, input.repo),
     checkToolset(ws, input.repo),

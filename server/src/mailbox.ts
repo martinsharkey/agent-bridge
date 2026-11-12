@@ -23,7 +23,7 @@ import { requireInitialised, discoverInitialised } from "./workspace.js";
 export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
 // Task 6: the doorbell also resumes through these copies.
-import { appendJournal } from "./journal.js";
+import { appendJournal, redact } from "./journal.js";
 import * as resumeMod from "./resume.js";
 export { appendJournal };
 export const readForResume = resumeMod.readForResume;
@@ -1993,6 +1993,43 @@ export function auditFile(ws: string): string {
   return path.join(auditDir(ws), "audit.jsonl");
 }
 
+// #153 (v0.7.12 Part 8): the audit write-failure record,
+// <bridgeRoot>/audit/write-failures.jsonl, modelled on the journal's own
+// write-failures sidecar (v0.6.9 Part 1, spec §8): the action proceeds, the
+// failure is recorded durably and shown by doctor, and the lost seq stays a
+// visible gap in the chain so the next append never reuses it.
+export function auditWriteFailuresFile(ws: string): string {
+  return path.join(auditDir(ws), "write-failures.jsonl");
+}
+
+/** Record an audit write failure (#153). Best effort: never throws. */
+function recordAuditWriteFailure(ws: string, failedSeq: number, error: unknown): void {
+  try {
+    const message = error instanceof Error ? `${error.message}` : String(error);
+    fs.appendFileSync(auditWriteFailuresFile(ws), `${JSON.stringify({ ts: new Date().toISOString(), failedSeq, error: message })}\n`);
+  } catch {
+    // Recording the failure must never break the caller.
+  }
+}
+
+/** Read the recorded audit write failures (#153); empty when none. */
+export function readAuditWriteFailures(ws: string): Array<{ ts: string; failedSeq: number; error: string }> {
+  try {
+    return fs
+      .readFileSync(auditWriteFailuresFile(ws), "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .map((l) => JSON.parse(l) as { ts: string; failedSeq: number; error: string });
+  } catch {
+    return [];
+  }
+}
+
+/** The highest seq a recorded write failure took (#153): the next append skips past it. */
+function lastFailedAuditSeq(ws: string): number {
+  return readAuditWriteFailures(ws).reduce((max, f) => Math.max(max, typeof f.failedSeq === "number" ? f.failedSeq : 0), 0);
+}
+
 // v0.7.0 Task 1: the chain helpers (canonical JSON, entry hashing, last-line
 // read, the lock) moved VERBATIM to ./chain.ts, shared with the journal.
 import { canonical, entryHash as chainEntryHash, lastJsonlEntry, withLock } from "./chain.js";
@@ -2008,7 +2045,15 @@ function lastAuditEntry(file: string): AuditEntry | null {
   return lastJsonlEntry<AuditEntry>(file);
 }
 
-/** Append one event to the workspace's hash-chained audit trail. Never throws. */
+/**
+ * Append one event to the workspace's hash-chained audit trail. Never throws.
+ * #153 (v0.7.12 Part 8): a failed append is recorded durably in the sidecar
+ * (`auditWriteFailuresFile`) naming the seq it would have taken, and the next
+ * append's seq skips past every failed one — the lost seq stays a visible gap
+ * in the chain, never silently reused. Audited event bodies are passed through
+ * the journal's existing redaction (journal.ts `redact`), so no secret pattern
+ * is stored twice under two code paths.
+ */
 export function appendAudit(ws: string, event: { event: string; [key: string]: unknown }): AuditEntry | null {
   try {
     requireInitialised(ws);
@@ -2016,18 +2061,30 @@ export function appendAudit(ws: string, event: { event: string; [key: string]: u
     const file = auditFile(ws);
     return withLock(`${file}.lock`, () => {
       const last = lastAuditEntry(file);
+      // #153: account for recorded write failures — the seq a failed append
+      // took is never reused, so its gap stays visible in the chain.
+      const seq = Math.max(last?.seq ?? 0, lastFailedAuditSeq(ws)) + 1;
+      const { data: redacted } = redact("", event);
       const base = {
-        ...event,
-        seq: (last?.seq ?? 0) + 1,
+        ...(redacted ?? event),
+        seq,
         ts: new Date().toISOString(),
         prev: last?.hash ?? GENESIS,
       };
       const entry = { ...base, hash: entryHash(base) } as AuditEntry;
-      fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+      try {
+        fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+      } catch (e) {
+        // Auditing must not stop agents talking; the failure is recorded in
+        // the sidecar and the lost seq stays a gap (local tamper evidence
+        // for retained records).
+        recordAuditWriteFailure(ws, seq, e);
+        return null;
+      }
       return entry;
     });
   } catch {
-    // Auditing must not stop agents talking; a gap shows up as a missing seq.
+    // Auditing must not stop agents talking.
     return null;
   }
 }
