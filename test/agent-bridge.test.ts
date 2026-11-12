@@ -272,17 +272,22 @@ describe("agent-bridge seat discovery", () => {
     }
   });
 
-  it("retires the handshake seat when a process renames itself", async () => {
+  // #145: a bound seat can no longer be renamed through discover; the seat
+  // taken by the handshake (here, or from names.json) is returned with a note
+  // naming --agent. The rename-and-retire behaviour this test used to check
+  // is deliberately gone.
+  it("refuses to rename a seat bound by the handshake: the registration stands, with a note naming --agent", async () => {
     const ws = tmpWs();
     const a = startServer(null, ws);
     try {
       await a.init("Some Library");
       assert.strictEqual((await a.call("whoami", {})).data.agent, "some-library");
-      await a.call("discover", { name: "bob" });
+      const r = await a.call("discover", { name: "bob" });
+      assert.strictEqual(r.isError, false, `a note, not an error: ${JSON.stringify(r.data)}`);
       const seats = (await a.call("whoami", {})).data.agents.map((x: any) => x.name);
-      assert.deepStrictEqual(seats, ["bob"], "the old seat is gone, not listed alive beside the new one");
+      assert.deepStrictEqual(seats, ["some-library"], "the bound seat stands; no bob seat is created beside it");
       const names = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "names.json"), "utf8"));
-      assert.strictEqual(names["some-library"], "bob", "the rename is remembered for this host only");
+      assert.strictEqual(names["some-library"], "some-library", "names.json still maps this host to the bound seat");
     } finally {
       a.proc.kill();
     }
