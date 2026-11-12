@@ -848,7 +848,10 @@ export function checkDoorbellLive(ws: string, root?: string): CheckResult {
       `open this workspace in VS Code with the Agent Bridge extension so the doorbell for ${missing.map((h) => h.defaultSeat).join(", ")} registers, or run agent-bridge doctor --fix to repair its config first`
     );
   }
-  return ok("doorbell", `doorbell seat(s) live: ${roo.map((h) => h.defaultSeat).join(", ")}`);
+  // v0.7.12 Part 4 (2026-11-11 canary): two recorded hosts can share one
+  // default seat (two windows of one host) — the line then printed "zoo, zoo".
+  // Each seat is reported once.
+  return ok("doorbell", `doorbell seat(s) live: ${[...new Set(roo.map((h) => h.defaultSeat))].join(", ")}`);
 }
 
 /** Read a variable the way the owning session would: launchctl getenv on macOS,
@@ -1358,7 +1361,13 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
     checkAsideFolders(input.home ?? input.repo),
-    checkUpdaterState(updaterStateFile(input.home ?? input.repo)),
+    // v0.7.12 Part 4 (2026-11-11 canary): the updater writes its state into
+    // the WORKSPACE runtime (<ws>/.agent-bridge/runtime/update-state.json,
+    // updater.js runtimeStateFile) — not the home-style path below, which is
+    // why doctor said "no update state recorded yet" over a live
+    // updates-paused record. The runtime file wins when it exists; a legacy
+    // home install keeps its beside-the-clone state file.
+    checkUpdaterState(workspaceUpdaterStateFile(ws, input.home ?? input.repo)),
     checkFront(ws, serverVersion()),
     checkJournals(ws),
     checkBundles(ws, path.join(input.repo, "extension")),
@@ -1839,6 +1848,19 @@ function mergeJsonFile(file: string, mutate: Record<string, any>): void {
 /** The updater's state file path for a bridge home (next to the live clone, never in a workspace). */
 export function updaterStateFile(home: string): string {
   return path.join(path.dirname(path.resolve(home)), `.${path.basename(path.resolve(home))}-update-state.json`);
+}
+
+/**
+ * v0.7.12 Part 4: the state file doctor's updater check reads for a workspace.
+ * The updater (extension/updater.js runtimeStateFile) writes
+ * <ws>/.agent-bridge/runtime/update-state.json once a workspace runtime
+ * exists; only a legacy home install keeps its state beside the live clone
+ * (updaterStateFile). The runtime file wins whenever it is there.
+ */
+export function workspaceUpdaterStateFile(ws: string, home: string): string {
+  const runtime = path.join(ws, ".agent-bridge", "runtime", "update-state.json");
+  if (fs.existsSync(runtime)) return runtime;
+  return updaterStateFile(home);
 }
 
 export interface UpdaterState {
