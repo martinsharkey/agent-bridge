@@ -57,6 +57,12 @@ const requireMe = () => {
   return me;
 };
 const out = (x) => console.log(JSON.stringify(x, null, 2));
+// #182: the words after a command's N positional arguments, as an array —
+// `decide <id> <decision> <hash> [reason...]` has N=4 (the command word
+// counts as the first positional). --workspace is already spliced out of
+// argv above, so callers never see it. Join for a single trailing string;
+// interrupt also splits the result on `--` for its next instruction.
+const trailing = (n) => argv.slice(n);
 const body = (src) => (src === "-" ? fs.readFileSync(0, "utf8") : fs.existsSync(src) ? fs.readFileSync(src, "utf8") : src);
 
 // v0.6.8 (#53, spec 2026-10-25 §11; layout spec 2026-10-29 §3 rule 3): one
@@ -1043,7 +1049,7 @@ if (cmd === "ask") {
 // human seat, so the person at the terminal can cancel any request.
 else if (cmd === "cancel") {
   const seat = me || mb.HUMAN_SEAT;
-  out(mb.cancelRequest(ws, seat, a1, a2 || "cancelled by requester"));
+  out(mb.cancelRequest(ws, seat, a1, trailing(2).join(" ") || "cancelled by requester"));
   process.exit(0);
 }
 // v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
@@ -1055,7 +1061,7 @@ else if (cmd === "decide") {
   const seat = me || mb.HUMAN_SEAT;
   const decision = a2;
   const hash = a3;
-  const reason = argv.slice(5).join(" ");
+  const reason = trailing(4).join(" ");
   if (decision !== "approve" && decision !== "reject") {
     console.error("agent-bridge: decide takes approve|reject as its second argument");
     process.exit(64);
@@ -1069,7 +1075,7 @@ else if (cmd === "decide") {
 // seat. agent-bridge reload <seat> [reason...]
 else if (cmd === "reload") {
   const seat = me || mb.HUMAN_SEAT;
-  const reason = argv.slice(3).join(" ") || "reload requested over the bridge";
+  const reason = trailing(2).join(" ") || "reload requested over the bridge";
   out(mb.reloadSeat(ws, seat, a1, reason));
   process.exit(0);
 }
@@ -1095,11 +1101,11 @@ else if (cmd === "status") {
 // agent-bridge queue-reorder <seat> <messageId> [beforeMessageId]
 else if (cmd === "interrupt") {
   const seat = me || mb.HUMAN_SEAT;
-  const rest = argv.slice(3);
+  const rest = trailing(2);
   const sep = rest.indexOf("--");
   const reasonPart = sep >= 0 ? rest.slice(0, sep) : rest;
   const instruction = sep >= 0 ? rest.slice(sep + 1).join(" ") : "";
-  const reason = reasonPart.slice(1).join(" ") || "interrupted";
+  const reason = reasonPart.join(" ") || "interrupted";
   out(mb.interruptSeat(ws, seat, a1, reason, instruction));
   process.exit(0);
 }
@@ -1110,7 +1116,7 @@ else if (cmd === "queue") {
 }
 else if (cmd === "queue-drop") {
   const seat = me || mb.HUMAN_SEAT;
-  const reason = argv.slice(5).join(" ") || "dropped from the queue";
+  const reason = trailing(3).join(" ") || "dropped from the queue";
   out(mb.dropQueued(ws, seat, a1, a2, reason));
   process.exit(0);
 }

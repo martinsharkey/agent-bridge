@@ -66,6 +66,7 @@ import {
   dropQueued,
   reorderQueue,
   queuedFor,
+  appendAudit,
   discoverWorkspace,
   readAgentName,
   writeAgentName,
@@ -102,9 +103,31 @@ const workspace = rawWorkspace
 // An explicit override wins over anything the handshake reports. Everything
 // else waits for initialize, where the client finally tells us who it is.
 const override = arg("agent") ?? process.env.AGENT_BRIDGE_NAME ?? "";
-if (override !== "") assertName(override);
 
-let seat = override;
+// #145: how this process came by its seat, if it has one. "override" is the
+// explicit --agent/$AGENT_BRIDGE_NAME name; "handshake" is a name taken in
+// oninitialized (names.json for this host, or the clientInfo mapping);
+// "none" is no seat yet — discover remains the fallback. An MCP connection is
+// never the human seat by any path; the human seat is the owner's CLI, which
+// runs in-process against the mailbox directly.
+type SeatBinding = "override" | "handshake" | "none";
+const HUMAN_ERROR =
+  `the human seat is reserved for the owner's CLI; an MCP connection cannot be human by any path. ` +
+  `Use your own seat name (via discover or --agent)`;
+let humanOverrideRefused = false;
+if (override === "human") {
+  // Refused outright: no seat, nothing written — and the handshake below does
+  // not silently bind a derived seat instead. The process still starts, so
+  // every tool call explains the refusal rather than the client seeing a dead
+  // server it cannot read an error from.
+  humanOverrideRefused = true;
+  process.stderr.write(`agent-bridge: ${HUMAN_ERROR}\n`);
+} else if (override !== "") {
+  assertName(override);
+}
+
+let seat = override !== "human" ? override : "";
+let seatBinding: SeatBinding = seat === "" ? "none" : "override";
 let hostId: HostIdentity | null = null;
 // AGENT_BRIDGE_HOST_PROBE=0 turns off the process-tree probe, for tests that
 // must not inherit the identity of whatever launched them.
@@ -164,6 +187,10 @@ function seatMeta(): SeatMeta {
 /** The seat this process holds, or an error telling the caller how to get one. */
 function requireSeat(): string {
   if (seat === "") {
+    if (override === "human") {
+      // #145: a human override on an MCP connection is refused, not ignored.
+      throw new Error(HUMAN_ERROR);
+    }
     throw new Error(
       "No identity set: this client sent no usable clientInfo and no --agent was given. Call 'discover' with your agent name."
     );
@@ -220,8 +247,39 @@ server.registerTool(
   async ({ name, llm }) => {
     try {
       assertName(name);
+      // #145: a refused claim writes nothing — no seat record, no names.json
+      // entry, no retire — and is audited, so the attempt is on the record.
+      const refuse = (reason: string, detail: string): ReturnType<typeof fail> => {
+        appendAudit(workspace, { event: "discover-refused", seat: seat === "" ? null : seat, requested: name, reason });
+        return fail(new Error(detail));
+      };
+      // An MCP connection is never the human seat; the owner's CLI is.
+      if (name === "human") {
+        return refuse("human seat reserved for the owner's CLI", HUMAN_ERROR);
+      }
+      const pr = loadPolicy(workspace);
+      const lead = pr.error ? undefined : pr.policy?.lead;
+      if (lead && name === lead && seat !== name) {
+        return refuse(
+          "policy lead seat",
+          `the seat "${name}" is the policy lead; only a seat already bound as "${name}" may hold it`
+        );
+      }
+      // A bound seat cannot be renamed: the current registration is returned
+      // with a note naming --agent (the one way to choose a different seat).
+      if (seatBinding !== "none" && seat !== "" && seat !== name) {
+        const info = heartbeat(workspace, seat, seatMeta());
+        return ok({
+          registered: info,
+          host: hostId,
+          workspace,
+          note: `this process is already bound to the seat "${seat}" (${seatBinding}); a bound seat cannot be renamed. Start the server with --agent ${name} to take that seat.`,
+          agents: listAgents(workspace),
+        });
+      }
       const previous = seat;
       seat = name;
+      seatBinding = "override";
       writeAgentName(bridgeRoot(workspace), name, hostId?.host);
       const info = heartbeat(workspace, name, { ...seatMeta(), ...(llm ? { llm, llmSource: "declared" as const } : {}) });
       // A rename retires the seat this process held, rather than leaving it listed as alive.
@@ -730,7 +788,18 @@ server.server.oninitialized = () => {
       if (seat === "") {
         // The seat this host used last time beats the mapped default, so a
         // deliberate rename survives a restart.
-        seat = readAgentName(bridgeRoot(workspace), hostId.host) ?? hostId.name;
+        const fromNames = readAgentName(bridgeRoot(workspace), hostId.host);
+        const handshake = fromNames ?? hostId.name;
+        // #145: an MCP connection is never the human seat by any path; the
+        // owner's CLI is the human path, in-process. A refused human override
+        // leaves the process seatless rather than falling back to a derived
+        // seat the caller never asked for.
+        if (handshake === "human" || humanOverrideRefused) {
+          process.stderr.write(`agent-bridge: ${HUMAN_ERROR}\n`);
+        } else {
+          seat = handshake;
+          seatBinding = "handshake";
+        }
       }
     }
     if (seat !== "") {

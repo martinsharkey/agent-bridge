@@ -132,10 +132,15 @@ describe("v0.6.9 Part 2: end-to-end handover-resume (one seat, reload, resume)",
       const zoo2 = second.zoo;
       await until(() => zoo2.tasks.length === 1, 12000);
       const text = zoo2.tasks[0];
+      // #151 (v0.7.12): the resume is the interruption note, then the request
+      // envelope's text — the exact prompt the task started with, intact —
+      // then the journal progress (decision notes and steps).
       assert.match(text, /You were interrupted; continue from here\./, "the new task begins with the interruption note");
       assert.match(text, /harden the updater/, "the goal is restored");
       assert.match(text, /switch the updater to rename-aside/, "the decision note is restored");
       assert.match(text, /run the updater tests on node 20/, "the last step is restored");
+      const envelope = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "requests", `${req.id}.json`), "utf8"));
+      assert.ok(text.includes(envelope.text), "the envelope text is contained in full, byte for byte");
       // One RESUMED note naming the message.
       const resumed = mb.transcript(ws, 50).filter((m: any) => m.subject === "resumed");
       assert.strictEqual(resumed.length, 1, `one RESUMED note (got ${resumed.length})`);

@@ -2,6 +2,32 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.12 (2026-11-12): the security group, and quick fixes
+
+Gate: the full suite on a clean clone of the candidate (5a7c5d3) passed 922 of 922 on Node 24.21.0 and on Node 20.12.2, with no temp files left behind. Each fix's new tests were seen failing first; the lead re-ran each before-and-after check:
+- #182: 18 of 20 failed on v0.7.11.
+- #135: 2 of 9 failed.
+- #193: 1 of 5 failed.
+- #194: 2 of 7 failed.
+- Doctor: 2 of 2 failed.
+- #147: 3 of 4 failed.
+- #145: 5 of 8 failed.
+- #151: 7 of 8 failed (5 new, plus the 2 strengthened resume tests).
+- #120: 3 of 3 failed. A follow-up commit added 3 more, which failed on the first #120 commit.
+- #153: 2 of 2 failed, each on its own assertion.
+
+Changes:
+- **#182: the CLI keeps the whole reason.** `decide`, `reload`, `interrupt`, `queue-drop` and `cancel` now keep the full reason, wherever `--workspace` sits on the command line.
+- **#135: the `#98` guard keys on the working folder.** It decides by the folder the work runs in. A `cd` into a worktree counts as the worktree, and `git -C <folder>` decides on its own. Git in the main checkout is still refused.
+- **#193: a prompt after a vanished one still gets its alert.** When the prompt an approval was raised for disappears and a new one arrives, that new prompt still gets its alert.
+- **#194: the rejection reason reaches the worker in full, up to 4,000 characters.**
+- **Doctor reads real state.** The updater line reads the workspace's update state, and the doorbell line names each seat once.
+- **#147: a torn journal tail is quarantined before the next append.**
+- **#145: `discover` can't claim the human or lead seat, or rename a bound seat.**
+- **#151: a resumed task gets the full original brief.**
+- **#120: one terminal outcome per request.** No dispatch into a starting task; a failed resume never reports finished; each request gets exactly one terminal outcome.
+- **#153: audit write failures are recorded and reported; audited bodies are redacted.**
+
 ## 0.7.11 (2026-11-11) — approvals that land, and notices that arrive
 
 Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing first:

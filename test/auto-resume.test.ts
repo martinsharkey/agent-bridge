@@ -139,8 +139,13 @@ describe("auto-resume: an interrupted request restarts from its summary (Task 6)
       const zoo2 = second.zoo;
       await until(() => zoo2.tasks.length === 1, 12000);
       const text = zoo2.tasks[0];
+      // #151 (v0.7.12): the resume is the interruption note, then the request
+      // envelope's text — the exact prompt the task started with, intact —
+      // then the journal progress.
       assert.match(text, /You were interrupted; continue from here\./, "the new task begins with the interruption note");
-      assert.match(text, /build the thing/, "the original goal text is in the resume summary");
+      assert.match(text, /build the thing/, "the original goal text is in the resume");
+      const envelope = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "requests", `${req.id}.json`), "utf8"));
+      assert.ok(text.includes(envelope.text), "the envelope text is contained in full, byte for byte");
       await sleep(2500); // no second restart
       assert.strictEqual(zoo2.tasks.length, 1, "restarted exactly once");
       // One RESUMED note, subject resumed, naming the message.

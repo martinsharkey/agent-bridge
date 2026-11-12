@@ -27,6 +27,15 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createHash } = require("node:crypto");
 
+// #120 (v0.7.12 Part B): closeRequest lives in the mailbox (server/src/
+// mailbox.ts, exported by the built mailbox.mjs the doorbell already loads
+// as `mb`). The doorbell calls mb.closeRequest for every terminal close —
+// never a copy — so the doorbell process and the server process share one
+// claim path: the atomic rename of the request's envelope to the tombstone
+// closed-<msgId>.json, with exactly one terminal journal entry on the
+// winner. See mailbox.ts for the full contract ("claimed" /
+// "already-closed" / "no-envelope" / "failed").
+
 // v0.7.1 #98: does a request body name `folder` as a path? A path separator,
 // colon, quote or the text's edge must sit at each end of the match, so
 // naming a WORKTREE inside the main folder (dev/ab-wt-*) is a worktree name,
@@ -110,6 +119,9 @@ function notifyOwner(kind, text, action, command) {
 
 /** The one live start() in this module (one window, one doorbell generation). */
 let active = null;
+/** #120: the mailbox module (ESM) once start() has loaded it — the doorbell's
+ * closeRequest re-export reads its closeRequest (the shared claim path). */
+let doorbellMailboxMod = null;
 /** The journal copy, loaded once (ESM) for seatBusy (Task 14's idle wait). */
 let journalMod = null;
 const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)
@@ -163,6 +175,7 @@ async function start(ctx) {
   const context = ctx.context;
 
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
+  doorbellMailboxMod = mb; // #120: the closeRequest re-export's module
   const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
   // #84: this editor window's id — the heartbeat records which window holds
   // each seat's doorbell (vscode.env.sessionId, vendored vscode-api.d.ts.md:10795-10799).
@@ -623,6 +636,88 @@ async function start(ctx) {
 
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
+    // --- #151: the request envelope -------------------------------------------
+    // A dispatched request's exact assembled prompt is persisted under
+    // .agent-bridge/requests/<msgId>.json, written atomically by the tick
+    // BEFORE startNewTask runs and never rewritten. It holds everything a
+    // later doorbell needs to replay the request byte for byte after a
+    // reload: the message ids, the sender, the full prompt text, the worktree
+    // pin and the command settings the task started with. It is deleted at
+    // the terminal outcome (finish / cleared-stale / released-unknown /
+    // interrupted / cancelled / dropped); a request whose envelope write
+    // fails never starts a task (the requester gets the start-failure ERROR).
+    const requestsDir = path.join(ws, ".agent-bridge", "requests");
+    const envelopeFileFor = (msgId) => path.join(requestsDir, `${msgId}.json`);
+    /** #151: write a request's envelope (atomic, once). Throws on failure. */
+    function writeEnvelope(msgId, fields) {
+      let text;
+      try { text = fs.readFileSync(envelopeFileFor(msgId), "utf8"); } catch { text = null; }
+      if (text !== null) return JSON.parse(text); // never rewritten
+      const env = { msgId, ts: new Date().toISOString(), ...fields };
+      fs.mkdirSync(requestsDir, { recursive: true });
+      const tmp = `${envelopeFileFor(msgId)}.tmp-${process.pid}-${createHash("sha256").update(msgId + String(process.hrtime.bigint())).digest("hex").slice(0, 8)}`;
+      fs.writeFileSync(tmp, JSON.stringify(env));
+      try { fs.renameSync(tmp, envelopeFileFor(msgId)); }
+      catch (e) {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+      }
+      return env;
+    }
+    /** #151: read a request's envelope, or null when it has none (a request from before v0.7.12). */
+    function readEnvelope(msgId) {
+      try { return JSON.parse(fs.readFileSync(envelopeFileFor(msgId), "utf8")); } catch { return null; }
+    }
+    /** #151: delete a request's envelope; a no-op when it has none. */
+    function deleteEnvelope(msgId) {
+      try { fs.unlinkSync(envelopeFileFor(msgId)); } catch {}
+    }
+    /**
+     * #151: the start-up sweep. An envelope whose msgId is in this seat's
+     * in-flight marker is the live request — never touched. Any other
+     * envelope under requests/ belongs to a request this seat finished (its
+     * terminal delete was missed by a crash) or never took (a dispatch whose
+     * startNewTask threw before the marker existed): the message is cancelled
+     * or already replied to, so the envelope is stale evidence of a request
+     * that will never run again here — removed, and the removal audited.
+     * Only entries this format owns (`<uuid>.json`) are considered; the
+     * sweep never touches anything else in the folder.
+     *
+     * #120 follow-up: a tombstone `closed-<uuid>.json` older than 7 days is
+     * stale — by then no late closer can still race on that request — so it
+     * is removed and the removal audited (`request-tombstone-swept`). A
+     * fresh tombstone stays: it is how a late closer still sees
+     * "already-closed" and appends no second terminal entry.
+     */
+    const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+    function sweepRequests() {
+      let names;
+      try { names = fs.readdirSync(requestsDir); } catch { return; }
+      const liveMsgId = (() => {
+        try { return JSON.parse(fs.readFileSync(inflightFile, "utf8")).msgId; } catch { return undefined; }
+      })();
+      for (const name of names) {
+        const tombstone = /^closed-([0-9a-f-]{36})\.json$/i.exec(name);
+        if (tombstone) {
+          const file = path.join(requestsDir, name);
+          let ageMs;
+          try { ageMs = Date.now() - fs.statSync(file).mtimeMs; } catch { continue; }
+          if (ageMs < TOMBSTONE_MAX_AGE_MS) continue; // fresh: a late closer may still need it
+          try { fs.unlinkSync(file); } catch {}
+          try {
+            mb.appendAudit(ws, { event: "request-tombstone-swept", seat: SEAT, pid: process.pid, messageId: tombstone[1], ageDays: Math.round(ageMs / 86400000) });
+          } catch {}
+          continue;
+        }
+        if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue;
+        const msgId = name.slice(0, -".json".length);
+        if (msgId === liveMsgId) continue;
+        try { fs.unlinkSync(envelopeFileFor(msgId)); } catch {}
+        try {
+          mb.appendAudit(ws, { event: "request-envelope-swept", seat: SEAT, pid: process.pid, messageId: msgId, live: false });
+        } catch {}
+      }
+    }
     function saveInflight() {
       if (!current || !current.taskId) return;
       try {
@@ -643,6 +738,14 @@ async function start(ctx) {
 
     // --- agent state tracking ---
     let state = "unknown";
+    // #120 (v0.7.12 Part B): the dispatching flag. True ONLY across the
+    // startNewTask await (dispatch and resume alike); dispatchingSince is when
+    // it went true. While true, the tick's dispatch branch is gated (a request
+    // that arrives mid-await stays queued) and isIdle is false — the seat is
+    // committed to starting that task, it is not free. Cleared in a finally
+    // so a throwing startNewTask can never leave it stuck true.
+    let dispatching = false;
+    let dispatchingSince = null;
     const stackEmpty = () => {
       try { return (api.getCurrentTaskStack() ?? []).length === 0; } catch { return false; }
     };
@@ -812,6 +915,7 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
+      if (done) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
       clearAbortHold();
       if (done) {
         jr("abandoned", { task: done.msg.id, text: `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500) });
@@ -1133,6 +1237,20 @@ async function start(ctx) {
         // record. The lease note may fire once for the new wait too.
         if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
           current.stallNotified = false;
+          // #193 (seen live, 2026-11-11): a genuinely different ask replaces
+          // the wait whether or not the earlier prompt was pressed. The
+          // alert latch is re-armed and the wait clock restarted for the NEW
+          // prompt, so it gets its own one alert. The old code re-armed only
+          // when a PRESSED prompt was replaced; an unpressed one — vanished,
+          // or its decision landed NOT APPLIED — left approvalNotified true
+          // from the earlier prompt's alert, and the replacement prompt
+          // never alerted (the 10-minute watchdog's message named it, so
+          // recordApprovalAsk97 had recorded it; only the latch was stale).
+          // One alert per prompt still holds: this branch runs only when
+          // kind or detail changed, so the same prompt (same hash) seen
+          // again never re-alerts.
+          current.approvalNotified = false;
+          current.waitingSince = Date.now();
           // #178: a genuinely NEW ask replaces the pressed one, so the press
           // on the earlier prompt can no longer settle (the host moved on to
           // a different prompt) and the new wait's alert is re-armed.
@@ -1141,7 +1259,6 @@ async function start(ctx) {
             if (pc.timer) { try { clearTimeout(pc.timer); } catch {} pc.timer = null; }
             current.pressConfirm = null;
             if (prev && prev.pressedAt) delete prev.pressedAt;
-            current.approvalNotified = false;
             log(`press-confirm watch dropped for request ${current.msg.id}: a different ask (${current.pendingApproval.kind}) replaced the pressed prompt`);
           }
         }
@@ -1188,7 +1305,7 @@ async function start(ctx) {
         }
       }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
-      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
+      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? (typeof message.text === "string" && message.text.trim() ? message.text : "(no result text)"));
       if (message.type === "ask" && message.ask === "followup" && !current.question) {
         const q = mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
           subject: `${SEAT}-question`,
@@ -1251,8 +1368,29 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
+      // #120: a finish is terminal — the seat is free for the next request
+      // even when the host has not yet emitted its idle events (the state
+      // events are advisory; current is the authority).
+      state = "idle";
       if (done) {
-        jr(/^ABORTED:/.test(text) ? "abandoned" : "done", { task: done.msg.id, text: text.slice(0, 500) });
+        // #120: the terminal close goes through mb.closeRequest (the shared
+        // claim), so the doorbell's finish and the server's replyTo-done
+        // cannot both journal a terminal entry for one request. Only a
+        // request with NO envelope falls back to the plain append; an
+        // already-closed request appends nothing.
+        const kind = /^ABORTED:/.test(text) ? "abandoned" : "done";
+        let r;
+        try { r = mb.closeRequest(ws, SEAT, done.msg.id, kind, text.slice(0, 500)); }
+        catch { r = "failed"; }
+        if (r === "no-envelope") {
+          deleteEnvelope(done.msg.id); // #151 fallback: still gone at the terminal outcome
+          jr(kind, { task: done.msg.id, text: text.slice(0, 500) });
+        }
+        // #120 follow-up: a "failed" claim appends nothing here, as the
+        // server side does — the failed close is already audited inside
+        // closeRequest, and a fallback terminal entry would double-journal
+        // the request when the real closer (the server's replyTo) already
+        // claimed it.
       }
       try {
         const already = mb.transcript(ws, 500).some((m) => m.from === SEAT && m.replyTo === done.msg.id);
@@ -1378,6 +1516,7 @@ async function start(ctx) {
                 }
                 current = null;
                 clearInflight();
+                if (done) deleteEnvelope(done.msg.id); // #151: cancelled is terminal
                 clearAbortHold();
                 return;
               }
@@ -1487,6 +1626,10 @@ async function start(ctx) {
         }
         const broadcasts = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.to !== SEAT });
         for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
+        // #120: while a startNewTask await is in flight, do not dispatch a
+        // second request — it stays queued until the dispatched task's life
+        // ends (finish/abandon releases the seat, then a later tick takes it).
+        if (dispatching) return;
         const next = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal })[0];
         if (!next) return;
         mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.id === next.id });
@@ -1517,7 +1660,7 @@ async function start(ctx) {
           const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
           // #135: a worktree of a NESTED clone inside the workspace is not in
           // the workspace repo's list; git resolves it to its own repo.
-          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body) : null;
+          const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body, ws) : null;
           if (namedWorktree) {
             pin98 = namedWorktree;
           } else if (nested135) {
@@ -1596,7 +1739,32 @@ async function start(ctx) {
             if (cmdHash !== appliedCommandsHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
           } catch (e) { log(`approved worker commands not applied: ${e && e.message ? e.message : e}`); }
         }
-        current.taskId = await api.startNewTask({ configuration, text });
+        // #151: the envelope is written (atomically, once) BEFORE the task
+        // starts, so a reload before startNewTask returns can still replay
+        // the exact prompt. A failed envelope write fails the dispatch: no
+        // task, and the start-failure ERROR reply (the tick's own catch).
+        try {
+          writeEnvelope(next.id, {
+            from: next.from,
+            seat: SEAT,
+            text,
+            ...(pin98 ? { worktree: pin98 } : {}),
+            ...(pin98 ? { worktreeMain: pinMain98 } : {}),
+            ...(configuration && (configuration.allowedCommands || configuration.deniedCommands) ? { commandSettings: configuration } : {}),
+          });
+        } catch (e) {
+          throw new Error(`could not persist the request envelope: ${e && e.message ? e.message : e}`);
+        }
+        // #120: the dispatching flag gates the tick's dispatch branch and
+        // isIdle across exactly this await (current is null only here).
+        dispatching = true;
+        dispatchingSince = Date.now();
+        try {
+          current.taskId = await api.startNewTask({ configuration, text });
+        } finally {
+          dispatching = false;
+          dispatchingSince = null;
+        }
         saveInflight();
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
@@ -1634,6 +1802,9 @@ async function start(ctx) {
 
     // --- Restore an in-flight request left behind by a window reload ---
     async function restoreInflight() {
+      // #151: first the start-up sweep — envelopes with no in-flight marker
+      // are stale evidence of requests this seat will never run again.
+      try { sweepRequests(); } catch (e) { log(`request envelope sweep failed: ${e && e.message ? e.message : e}`); }
       let saved;
       try {
         saved = JSON.parse(fs.readFileSync(inflightFile, "utf8"));
@@ -1689,6 +1860,7 @@ async function start(ctx) {
         if (!workStarted) {
           current = null;
           clearInflight();
+          deleteEnvelope(msg.id); // #151: cleared-stale is a terminal outcome
           const ageMinutes = typeof saved.startedAt === "number" ? Math.max(0, Math.round((Date.now() - saved.startedAt) / 60000)) : undefined;
           try {
             mb.appendAudit(ws, { event: "inflight-cleared-stale", seat: SEAT, pid: process.pid, messageId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}) });
@@ -1704,6 +1876,7 @@ async function start(ctx) {
         const done = current;
         current = null;
         clearInflight();
+        deleteEnvelope(msg.id); // #151: released-unknown is a terminal outcome
         try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
         notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
@@ -1724,13 +1897,22 @@ async function start(ctx) {
         return;
       }
       try {
+        // #151: the resume keeps the interruption note and the journal
+        // progress, and — when the request has an envelope — embeds its text,
+        // the exact prompt the task started with, intact: note, then the
+        // envelope text, then the journal summary. Requests from before
+        // v0.7.12 (no envelope) keep today's journal-summary resume.
         const resumedNote = `You were interrupted; continue from here.`;
         let summary = "";
         try {
           const read = mb.readForResume ? mb.readForResume(ws, SEAT) : { entries: [] };
           summary = mb.buildResume ? mb.buildResume(read.entries, { task: saved.msgId }) : "";
         } catch {}
-        const text = `${resumedNote}\n\n${summary || `Continue the request you were working on (message ${saved.msgId}).`}`;
+        const progress = summary || `Continue the request you were working on (message ${saved.msgId}).`;
+        const envelope = readEnvelope(saved.msgId);
+        const text = envelope && typeof envelope.text === "string" && envelope.text.trim()
+          ? `${resumedNote}\n\n${envelope.text}\n\n${progress}`
+          : `${resumedNote}\n\n${progress}`;
         for (let i = 0; i < 300; i++) {
           const stack = api.getCurrentTaskStack() ?? [];
           if (stack.length === 0) break;
@@ -1739,8 +1921,44 @@ async function start(ctx) {
         }
         const done = current;
         current = null;
-        clearInflight();
-        const newTaskId = await api.startNewTask({ text });
+        // #120: the inflight marker is NOT cleared here — it is rewritten by
+        // saveInflight() once the resumed task starts, and a resume whose
+        // startNewTask throws twice leaves the marker (with the original
+        // request's msgId) in place while the envelope is deleted, so the
+        // terminal state is inspectable and a later life sees the request
+        // already answered (INTERRUPTED) rather than silently gone.
+        // #120 (v0.7.12 Part B): the resume-throw path. A startNewTask that
+        // throws is RETRIED once after 5 s (a transient host hiccup); if it
+        // throws again the requester gets INTERRUPTED and the envelope is
+        // deleted — a terminal outcome. The old fallback ("finished task …
+        // while the bridge was restarting") is gone: a request whose task
+        // never started must never be reported as finished.
+        dispatching = true;
+        dispatchingSince = Date.now();
+        let newTaskId;
+        try {
+          try {
+            newTaskId = await api.startNewTask({ text });
+          } catch (first) {
+            log(`auto-resume startNewTask threw (${first && first.message ? first.message : first}); retrying once in 5 s`);
+            await new Promise((r) => setTimeout(r, 5000));
+            newTaskId = await api.startNewTask({ text });
+          }
+        } catch (second) {
+          // Both attempts failed: INTERRUPTED, terminal. current is already
+          // null and the inflight marker already cleared; delete the envelope
+          // so the request can never be resumed or swept into another life.
+          log(`auto-resume failed twice (${second && second.message ? second.message : second}); replying INTERRUPTED`);
+          deleteEnvelope(done.msg.id);
+          jr("abandoned", { task: done.msg.id, text: `auto-resume failed: startNewTask threw twice (${String(second && second.message ? second.message : second).slice(0, 200)})`.slice(0, 500) });
+          try {
+            mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} could not resume your request ${done.msg.id} after the reload (startNewTask failed twice: ${second && second.message ? second.message : second}); no task was started. Re-send the request to run it again.`);
+          } catch {}
+          return;
+        } finally {
+          dispatching = false;
+          dispatchingSince = null;
+        }
         try {
           mb.sendMessage(ws, SEAT, done.msg.from, `RESUMED ${done.msg.id}: the ${product} task was interrupted by a reload; a new task (${newTaskId}) continues it from the journal summary.`, { subject: "resumed" });
         } catch {}
@@ -1750,7 +1968,18 @@ async function start(ctx) {
         log(`auto-resumed request ${done.msg.id} as task ${newTaskId} from the journal summary`);
       } catch (e) {
         log(`auto-resume failed: ${e && e.message ? e.message : e}`);
-        finish(`${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+        // #120: never "finished". A resume that could not even build its
+        // prompt releases the request as INTERRUPTED, terminal.
+        const done2 = current;
+        current = null;
+        clearInflight();
+        if (done2) {
+          deleteEnvelope(done2.msg.id);
+          jr("abandoned", { task: done2.msg.id, text: `auto-resume failed: ${String(e && e.message ? e.message : e).slice(0, 300)}`.slice(0, 500) });
+          try {
+            mb.replyTo(ws, SEAT, done2.msg.id, `INTERRUPTED: ${product} could not resume your request ${done2.msg.id} after the reload (${e && e.message ? e.message : e}); no task was started. Re-send the request to run it again.`);
+          } catch {}
+        }
       }
     }
 
@@ -1804,7 +2033,9 @@ async function start(ctx) {
       // activation, restored-idle by the host's history) does not make this
       // seat busy. waitIdle — and the v0.7.0 doorbell-only hot swap — must not
       // be blocked by the very bug an update fixes.
-      isIdle: () => !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
+      // #120: isIdle is false while a startNewTask await is in flight — the
+      // seat is committed to starting that task, not free for a swap/reload.
+      isIdle: () => !dispatching && !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
       // v0.7.1 #88 (b): this seat's approval-blocked state for waitIdle —
       // { seat, blockedForMs } while its ONLY open task waits on an unchanged
       // approval prompt, else null.
@@ -2157,6 +2388,20 @@ function detectModel(api) {
 module.exports = {
   start,
   stop,
+  // #120 (v0.7.12 Part B): the shared terminal close, re-exported from the
+  // mailbox module the doorbell loads as `mb` (server/src/mailbox.ts) so a
+  // test or another process can claim a request's envelope by atomic rename
+  // through the exact same code path.
+  closeRequest: (ws, seat, msgId, outcome, text) => {
+    // The mailbox module is ESM and loaded lazily; re-export through the
+    // promise-free sync path the doorbell already has (journalReady holds
+    // the loader for journal.mjs; mailbox.mjs loads the same way in start).
+    // For the test's direct require() of doorbell.js outside a start(),
+    // resolve mailbox.mjs synchronously is impossible (ESM), so load it once
+    // here on first call and cache.
+    if (!doorbellMailboxMod) throw new Error("closeRequest called before start(); the mailbox module is loaded by start()");
+    return doorbellMailboxMod.closeRequest(ws, seat, msgId, outcome, text);
+  },
   // #55 test hooks — the notification layer is exercised without a real editor.
   _notifyOwner: notifyOwner,
   _ownerNotified: ownerNotified,

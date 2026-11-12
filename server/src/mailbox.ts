@@ -23,7 +23,7 @@ import { requireInitialised, discoverInitialised } from "./workspace.js";
 export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
 // Task 6: the doorbell also resumes through these copies.
-import { appendJournal } from "./journal.js";
+import { appendJournal, redact } from "./journal.js";
 import * as resumeMod from "./resume.js";
 export { appendJournal };
 export const readForResume = resumeMod.readForResume;
@@ -902,9 +902,73 @@ export function replyTo(ws: string, from: string, messageId: string, body: strin
   if (!original) throw new Error(`no message with id ${messageId}`);
   const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
   // v0.7.0 Task 2 (#31): a reply to a request finishes that request's goal
-  // for the replying seat.
-  appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  // for the replying seat. #120 (v0.7.12 Part B): the terminal close is
+  // claimed by atomic rename through closeRequest, so the doorbell's finish
+  // and this replyTo-done cannot both journal a terminal entry for one
+  // request; the loser is a logged no-op. Only a request with NO envelope
+  // (pre-v0.7.12, or never dispatched to this seat) falls back to the plain
+  // append; an already-closed request appends nothing.
+  const r = closeRequest(ws, from, messageId, "done", body.slice(0, 500), [sent.id]);
+  if (r === "no-envelope") {
+    appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  }
   return sent;
+}
+
+// --- #120 (v0.7.12 Part B): the shared terminal close ------------------------
+//
+// A dispatched request's envelope lives at .agent-bridge/requests/<msgId>.json
+// (written by the doorbell before startNewTask, #151). Every TERMINAL outcome
+// for that request (the doorbell's finish, the server's replyTo-done, the
+// doorbell's interrupt/abandon paths) closes it through this one function:
+// the claim is fs.renameSync(<msgId>.json, closed-<msgId>.json) — atomic on
+// POSIX — so of two closers racing on one request exactly one wins, appends
+// exactly one terminal journal entry for the closing seat, and replaces the
+// envelope with the tombstone closed-<msgId>.json. The tombstone STAYS (until
+// the start-up sweep or the next sweep-worthy event): it is how a later
+// closer tells "already closed" (no second terminal entry, no second reply
+// claim) from "no envelope" (a request from before v0.7.12, or one never
+// dispatched here — the pre-#120 fallback append still applies). The
+// start-up sweep (#151) only considers `<uuid>.json` names, so the tombstone
+// is never swept as an envelope and never resurrects the request.
+export type CloseOutcome = "claimed" | "already-closed" | "no-envelope" | "failed";
+
+/**
+ * Claim a request's envelope and append its terminal journal entry.
+ * - "claimed": this call won the rename; the entry was appended and the
+ *   envelope replaced by the tombstone closed-<messageId>.json.
+ * - "already-closed": the tombstone exists; nothing appended.
+ * - "no-envelope": neither file exists (pre-v0.7.12 request, or one never
+ *   dispatched here); the caller's fallback applies.
+ * - "failed": the rename failed for another reason (logged); nothing
+ *   appended — the caller treats it as not claimed, conservatively.
+ */
+export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string, refs?: string[]): CloseOutcome {
+  const requestsDir = path.join(bridgeRoot(ws), "requests");
+  const envelopeFile = path.join(requestsDir, `${messageId}.json`);
+  const claimedFile = path.join(requestsDir, `closed-${messageId}.json`);
+  try {
+    fs.renameSync(envelopeFile, claimedFile); // the atomic claim
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOTDIR") return "no-envelope"; // no requests dir at all
+    if (code === "ENOENT") {
+      // No envelope: already closed (the tombstone proves it) or never had one.
+      let tombstone = false;
+      try { tombstone = fs.existsSync(claimedFile); } catch { /* unreadable: treat as closed */ tombstone = true; }
+      if (tombstone) {
+        appendAudit(ws, { event: "request-close-noop", seat, pid: process.pid, messageId, outcome, why: "already closed" });
+        return "already-closed";
+      }
+      appendAudit(ws, { event: "request-close-noop", seat, pid: process.pid, messageId, outcome, why: "no envelope" });
+      return "no-envelope";
+    }
+    appendAudit(ws, { event: "request-close-failed", seat, pid: process.pid, messageId, outcome, error: String((e as Error)?.message ?? e) });
+    return "failed";
+  }
+  // This process claimed the request: exactly one terminal journal entry.
+  appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge", ...(refs !== undefined ? { refs } : {}) });
+  return "claimed";
 }
 
 // --- F4: cancel an in-flight or queued request (issue #25) ------------------
@@ -1040,10 +1104,18 @@ function rawPaths(text: string): string[] {
  * workspace (dev/agent-bridge-116, a worktree of dev/agent-bridge) is found
  * too — `gitLayout(ws)` only lists the workspace repo's worktrees. A main
  * checkout, the workspace's or a nested clone's, is never returned.
+ *
+ * #135 (2026-11-11 incident): a brief may name its working folder RELATIVELY
+ * ("Work in the worktree dev/ab-c711") while naming absolute main-checkout
+ * paths for other reasons. With `ws`, a relative token that resolves under
+ * the workspace to an EXISTING folder gets the same toplevel check — the
+ * brief is pinned to that worktree instead of refused for the main-checkout
+ * paths it also names. A relative token counts only when
+ * `path.join(ws, token)` exists as a folder, so prose never matches.
  */
-export function namedWorktree(text: string): { worktree: string; main: string } | null {
+export function namedWorktree(text: string, ws?: string): { worktree: string; main: string } | null {
   const seen = new Set<string>();
-  for (const p of rawPaths(text)) {
+  for (const p of candidatePaths(text, ws)) {
     // The longest existing folder of the path: git -C needs a directory.
     let dir = p;
     for (;;) {
@@ -1064,6 +1136,29 @@ export function namedWorktree(text: string): { worktree: string; main: string } 
     if (layout.worktrees.some((w) => samePath(w, top))) return { worktree: top, main: layout.main };
   }
   return null;
+}
+
+/**
+ * #135: the absolute paths a text names, plus (when `ws` is given) every
+ * workspace-RELATIVE token that resolves to an existing folder under it. A
+ * token is relative when it contains a path separator but is neither an
+ * absolute path nor a URL; only `path.join(ws, token)` folders are kept.
+ */
+function candidatePaths(text: string, ws?: string): string[] {
+  const out = rawPaths(text);
+  if (!ws) return out;
+  for (const m of text.matchAll(/[^\s"'`]+/g)) {
+    const token = m[0].replace(/[.,;:)\]]+$/, "");
+    if (!token.includes("/")) continue; // no separator: not a path token
+    if (path.isAbsolute(token) || /^[A-Za-z]:[\\/]/.test(token) || token.includes("://")) continue;
+    let dir: string;
+    try {
+      dir = path.join(ws, token);
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch { continue; }
+    out.push(dir);
+  }
+  return out;
 }
 
 /** Is `folder` the main checkout of the repo around `ws`? False when unknown. */
@@ -1104,15 +1199,42 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
   // past, so -C cannot hide the sub-command (#135).
   let writes = 0;
   let scoped = 0;
+  // #135 (2026-11-11): track every `cd <dir>` in the text by its index, so a
+  // write is credited with the cd that scopes it — the LAST cd before the
+  // write in the same chain, not any cd earlier in the text.
+  const cds: { at: number; worktree: boolean }[] = [];
+  for (const m of pendingText.matchAll(/(?:^|[;&|:\n]\s*|\bthen\s+|\bdo\s+)cd\s+("[^"]+"|'[^']+'|\S+)/g)) {
+    const dir = m[1].replace(/^["']|["']$/g, "");
+    // `cd` proves a scope only when it names a worktree (absolute or
+    // workspace-relative, per namedWorktree); a `cd` to the main checkout or
+    // anywhere else is recorded so it CANCELS an earlier worktree cd.
+    cds.push({ at: m.index, worktree: namedWorktree(dir, ws) !== null });
+  }
   for (const m of pendingText.matchAll(/\bgit(?:\s+-C\s+("[^"]+"|'[^']+'|\S+))?\s+([A-Za-z-]+)/g)) {
     if (!GIT_WRITE_SUBCOMMANDS.has(m[2].toLowerCase())) continue;
     writes++;
     // #135: Zoo's ask text does not show the command's cwd, so a worktree path
-    // that is merely mentioned proves nothing. Only a write explicitly scoped
-    // with `git -C <worktree>` (the workspace's own or a nested clone's) is
-    // known to run outside the main checkout.
+    // that is merely mentioned proves nothing. A write is known to run
+    // outside the main checkout only when it is explicitly scoped with
+    // `git -C <worktree>` (the workspace's own or a nested clone's), or the
+    // last `cd` before it in the chain resolves to a worktree.
     const dir = m[1]?.replace(/^["']|["']$/g, "");
-    if (dir && path.isAbsolute(dir) && namedWorktree(dir)) scoped++;
+    if (dir) {
+      // Lead review (2026-11-12): a write with -C is decided by the -C
+      // directory ONLY — scoped when it is an absolute worktree path, NOT
+      // scoped otherwise, and never by a cd: `cd <worktree> && git -C <main>
+      // commit` writes in the main checkout despite the cd.
+      if (path.isAbsolute(dir) && namedWorktree(dir, ws)) scoped++;
+      continue;
+    }
+    // The nearest preceding cd: an intervening `cd` to somewhere else
+    // cancels a worktree cd earlier in the chain.
+    let nearestCd: { at: number; worktree: boolean } | null = null;
+    for (const c of cds) {
+      if (c.at >= m.index) break;
+      nearestCd = c;
+    }
+    if (nearestCd && nearestCd.worktree) scoped++;
   }
   return writes > 0 && scoped < writes;
 }
@@ -1196,6 +1318,11 @@ export interface ApprovalResult {
   /** The requester's message id the decision was made for. */
   requestId: string;
 }
+
+/** #194: the decision file's reason cap. The saved reason is the worker's
+ * instruction (#181 delivers it as the rejection's feedback), so it is far
+ * above the 500-character audit and journal caps; the marker names the cap. */
+const DECISION_REASON_CAP = 4000;
 
 /**
  * Record a decision on a request's pending approval and write the doorbell's
@@ -1289,11 +1416,26 @@ export function decideApproval(
   }
   // The doorbell's instruction, consumed on its next tick.
   const decisionFile = path.join(bridgeRoot(ws), `decision-${msg.to}.json`);
-  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: reason.slice(0, 500), by, at: new Date().toISOString() }));
+  // #194: the decision file's reason is the worker's instruction (#181
+  // delivers it as the rejection's feedback), so it is kept whole, up to a
+  // generous cap that stops a runaway string bloating the file. Over the cap
+  // the saved text ends with a plain marker naming it, so the worker and the
+  // decider both see that something was cut. The audit and journal caps stay
+  // at 500 — those are records, not instructions.
+  const savedReason = reason.length > DECISION_REASON_CAP
+    ? `${reason.slice(0, DECISION_REASON_CAP)}[reason cut at ${DECISION_REASON_CAP} characters]`
+    : reason;
+  writeAtomic(decisionFile, JSON.stringify({ requestId, decision, hash, reason: savedReason, by, at: new Date().toISOString() }));
   const what = decision === "approve" ? "APPROVED" : "REJECTED";
   appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, messageId: requestId, decision, approvalHash: hash, reason: reason.slice(0, 500) });
   appendJournal(ws, msg.to, { kind: "decision", task: requestId, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by } });
-  return { applied: true, result: `${what} by ${by}${reason ? `: ${reason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`, requestId };
+  return {
+    applied: true,
+    // savedReason already ends with the cut marker when the cap was hit, so
+    // the result says it was cut without appending the marker a second time.
+    result: `${what} by ${by}${reason ? `: ${savedReason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when the waiting prompt still matches hash ${hash.slice(0, 12)}`,
+    requestId,
+  };
 }
 
 /** #178: does the seat's recorded pending prompt for a request carry a press awaiting confirmation? */
@@ -1851,6 +1993,43 @@ export function auditFile(ws: string): string {
   return path.join(auditDir(ws), "audit.jsonl");
 }
 
+// #153 (v0.7.12 Part 8): the audit write-failure record,
+// <bridgeRoot>/audit/write-failures.jsonl, modelled on the journal's own
+// write-failures sidecar (v0.6.9 Part 1, spec §8): the action proceeds, the
+// failure is recorded durably and shown by doctor, and the lost seq stays a
+// visible gap in the chain so the next append never reuses it.
+export function auditWriteFailuresFile(ws: string): string {
+  return path.join(auditDir(ws), "write-failures.jsonl");
+}
+
+/** Record an audit write failure (#153). Best effort: never throws. */
+function recordAuditWriteFailure(ws: string, failedSeq: number, error: unknown): void {
+  try {
+    const message = error instanceof Error ? `${error.message}` : String(error);
+    fs.appendFileSync(auditWriteFailuresFile(ws), `${JSON.stringify({ ts: new Date().toISOString(), failedSeq, error: message })}\n`);
+  } catch {
+    // Recording the failure must never break the caller.
+  }
+}
+
+/** Read the recorded audit write failures (#153); empty when none. */
+export function readAuditWriteFailures(ws: string): Array<{ ts: string; failedSeq: number; error: string }> {
+  try {
+    return fs
+      .readFileSync(auditWriteFailuresFile(ws), "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .map((l) => JSON.parse(l) as { ts: string; failedSeq: number; error: string });
+  } catch {
+    return [];
+  }
+}
+
+/** The highest seq a recorded write failure took (#153): the next append skips past it. */
+function lastFailedAuditSeq(ws: string): number {
+  return readAuditWriteFailures(ws).reduce((max, f) => Math.max(max, typeof f.failedSeq === "number" ? f.failedSeq : 0), 0);
+}
+
 // v0.7.0 Task 1: the chain helpers (canonical JSON, entry hashing, last-line
 // read, the lock) moved VERBATIM to ./chain.ts, shared with the journal.
 import { canonical, entryHash as chainEntryHash, lastJsonlEntry, withLock } from "./chain.js";
@@ -1866,7 +2045,15 @@ function lastAuditEntry(file: string): AuditEntry | null {
   return lastJsonlEntry<AuditEntry>(file);
 }
 
-/** Append one event to the workspace's hash-chained audit trail. Never throws. */
+/**
+ * Append one event to the workspace's hash-chained audit trail. Never throws.
+ * #153 (v0.7.12 Part 8): a failed append is recorded durably in the sidecar
+ * (`auditWriteFailuresFile`) naming the seq it would have taken, and the next
+ * append's seq skips past every failed one — the lost seq stays a visible gap
+ * in the chain, never silently reused. Audited event bodies are passed through
+ * the journal's existing redaction (journal.ts `redact`), so no secret pattern
+ * is stored twice under two code paths.
+ */
 export function appendAudit(ws: string, event: { event: string; [key: string]: unknown }): AuditEntry | null {
   try {
     requireInitialised(ws);
@@ -1874,18 +2061,30 @@ export function appendAudit(ws: string, event: { event: string; [key: string]: u
     const file = auditFile(ws);
     return withLock(`${file}.lock`, () => {
       const last = lastAuditEntry(file);
+      // #153: account for recorded write failures — the seq a failed append
+      // took is never reused, so its gap stays visible in the chain.
+      const seq = Math.max(last?.seq ?? 0, lastFailedAuditSeq(ws)) + 1;
+      const { data: redacted } = redact("", event);
       const base = {
-        ...event,
-        seq: (last?.seq ?? 0) + 1,
+        ...(redacted ?? event),
+        seq,
         ts: new Date().toISOString(),
         prev: last?.hash ?? GENESIS,
       };
       const entry = { ...base, hash: entryHash(base) } as AuditEntry;
-      fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+      try {
+        fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+      } catch (e) {
+        // Auditing must not stop agents talking; the failure is recorded in
+        // the sidecar and the lost seq stays a gap (local tamper evidence
+        // for retained records).
+        recordAuditWriteFailure(ws, seq, e);
+        return null;
+      }
       return entry;
     });
   } catch {
-    // Auditing must not stop agents talking; a gap shows up as a missing seq.
+    // Auditing must not stop agents talking.
     return null;
   }
 }
