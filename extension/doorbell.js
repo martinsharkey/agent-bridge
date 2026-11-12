@@ -1133,6 +1133,20 @@ async function start(ctx) {
         // record. The lease note may fire once for the new wait too.
         if (!prev || prev.kind !== current.pendingApproval.kind || prev.detail !== current.pendingApproval.detail) {
           current.stallNotified = false;
+          // #193 (seen live, 2026-11-11): a genuinely different ask replaces
+          // the wait whether or not the earlier prompt was pressed. The
+          // alert latch is re-armed and the wait clock restarted for the NEW
+          // prompt, so it gets its own one alert. The old code re-armed only
+          // when a PRESSED prompt was replaced; an unpressed one — vanished,
+          // or its decision landed NOT APPLIED — left approvalNotified true
+          // from the earlier prompt's alert, and the replacement prompt
+          // never alerted (the 10-minute watchdog's message named it, so
+          // recordApprovalAsk97 had recorded it; only the latch was stale).
+          // One alert per prompt still holds: this branch runs only when
+          // kind or detail changed, so the same prompt (same hash) seen
+          // again never re-alerts.
+          current.approvalNotified = false;
+          current.waitingSince = Date.now();
           // #178: a genuinely NEW ask replaces the pressed one, so the press
           // on the earlier prompt can no longer settle (the host moved on to
           // a different prompt) and the new wait's alert is re-armed.
@@ -1141,7 +1155,6 @@ async function start(ctx) {
             if (pc.timer) { try { clearTimeout(pc.timer); } catch {} pc.timer = null; }
             current.pressConfirm = null;
             if (prev && prev.pressedAt) delete prev.pressedAt;
-            current.approvalNotified = false;
             log(`press-confirm watch dropped for request ${current.msg.id}: a different ask (${current.pendingApproval.kind}) replaced the pressed prompt`);
           }
         }

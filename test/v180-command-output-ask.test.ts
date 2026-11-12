@@ -187,4 +187,51 @@ describe("agent-bridge v0.7.11 #180: a command_output ask is not an approval", (
       assert.strictEqual(alerts(h).length, 0, `no approval alert after the ask was answered (got ${alerts(h).length})`);
     } finally { h.ext.deactivate(); }
   });
+
+  // #193 (seen live, 2026-11-11): a different approval ask replacing an
+  // UNPRESSED pending prompt (vanished, or its decision landed NOT APPLIED)
+  // must re-arm the alert. The 10-minute watchdog's message named the
+  // replacement prompt ("ps -eo pid,command | grep v188") with its
+  // approvalHash, so recordApprovalAsk97 HAD recorded the new ask — but
+  // approvalNotified stayed true from the vanished prompt's alert (the
+  // re-arm at the recordApprovalAsk97 call site runs only inside the
+  // pressConfirm branch, i.e. only when a PRESSED prompt was replaced), so
+  // the new, never-alerted prompt got no alert at all.
+  it("#193: a different approval ask replacing an unpressed prompt re-arms the alert (one alert for the new prompt)", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      await arrive(h, "run the suite");
+      h.zoo.emit("taskInteractive", "task-1");
+      // Prompt A: an approval ask that gets its one alert.
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => alerts(h).length === 1, 15000);
+      // Prompt A is never pressed and never answered: it just vanishes and a
+      // DIFFERENT prompt takes its place (recordApprovalAsk97 rewrites the
+      // pending record, but nothing resets the alert latch on this path).
+      h.zoo.ask("task-1", "command", "ps -eo pid,command | grep v188");
+      await sleep(1800); // well past the 500 ms grace, several ticks
+      const seen = alerts(h);
+      const forNew = seen.filter((m: any) => m.approvalHash === sha256("command:ps -eo pid,command | grep v188"));
+      assert.strictEqual(forNew.length, 1, `exactly one alert for the replacement prompt (got ${forNew.length} of ${seen.length} total)`);
+      assert.strictEqual(seen.filter((m: any) => m.approvalHash === sha256("command:npm test")).length, 1, "the first prompt keeps exactly its one alert");
+    } finally { h.ext.deactivate(); }
+  });
+
+  // #193 guard: one alert PER PROMPT. The same prompt (same hash) seen again
+  // must never re-alert — only a genuinely different ask re-arms the latch.
+  it("#193 guard: the same prompt seen twice gets exactly one alert", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      await arrive(h, "run the suite");
+      h.zoo.emit("taskInteractive", "task-1");
+      h.zoo.ask("task-1", "command", "npm test");
+      await until(() => alerts(h).length === 1, 15000);
+      await sleep(200); // let the first ask's ts settle into the past
+      // The host re-shows the SAME prompt (e.g. it is re-emitted while still
+      // waiting): kind and detail are unchanged, so the hash is unchanged.
+      h.zoo.ask("task-1", "command", "npm test", Date.now() + 5);
+      await sleep(1800); // well past the 500 ms grace, several ticks
+      assert.strictEqual(alerts(h).length, 1, "still exactly one alert for the same prompt");
+    } finally { h.ext.deactivate(); }
+  });
 });
