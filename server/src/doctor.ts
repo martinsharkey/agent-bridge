@@ -49,7 +49,7 @@ function serverVersion(): string {
 import { loadPolicy, workerInstructions, policyFile, recordedHosts, commandsHash, loadApprovedCommands, effectiveCommands, refusedAllowEntry, type Policy } from "./policy.js";
 import { loadRegistry, mergeHosts, toolsList, type HostEntry, type Registry } from "./hosts.js";
 import { verifyJournal, journalFile, readJournalWriteFailures } from "./journal.js";
-import { verifyAudit, auditFile, readAuditWriteFailures, auditWriteFailuresFile } from "./mailbox.js";
+import { verifyAudit, auditFile, readAuditWriteFailures } from "./mailbox.js";
 import { configuredHosts, isStray } from "./workspace.js";
 // #119 follow-up (2026-11-01): the ONE shared predicate that decides whether a
 // hook command is an agent-bridge CLI call — used by this checker and by the

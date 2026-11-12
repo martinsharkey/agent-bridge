@@ -2,6 +2,20 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.12 (2026-11-12)
+
+Changes:
+- **#182: the CLI keeps the whole reason.** A reason passed with a command is no longer truncated before it is used; the CLI keeps the whole reason.
+- **#135: the `#98` guard keys on the working folder.** The guard added for #98 now identifies the working folder by its identity, not by an incidental match.
+- **#193: a prompt after a vanished one still gets its alert.** When the prompt an approval was raised for disappears and a new one arrives, that new prompt still gets its alert.
+- **#194: the rejection reason reaches the worker in full, up to 4,000 characters.**
+- **Doctor reads real state.** The updater line reads the workspace's update state, and the doorbell line names each seat once.
+- **#147: a torn journal tail is quarantined before the next append.**
+- **#145: `discover` can't claim the human or lead seat, or rename a bound seat.**
+- **#151: a resumed task gets the full original brief.**
+- **#120: one terminal outcome per request.** No dispatch into a starting task; a failed resume never reports finished; each request gets exactly one terminal outcome.
+- **#153: audit write failures are recorded and reported; audited bodies are redacted.**
+
 ## 0.7.11 (2026-11-11) — approvals that land, and notices that arrive
 
 Gate: the full suite on a clean clone of the candidate, Node 24 and Node 20.12.2 (results in the release PR). Each fix's new tests were seen failing first:
