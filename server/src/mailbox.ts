@@ -908,7 +908,7 @@ export function replyTo(ws: string, from: string, messageId: string, body: strin
   // request; the loser is a logged no-op. Only a request with NO envelope
   // (pre-v0.7.12, or never dispatched to this seat) falls back to the plain
   // append; an already-closed request appends nothing.
-  const r = closeRequest(ws, from, messageId, "done", body.slice(0, 500));
+  const r = closeRequest(ws, from, messageId, "done", body.slice(0, 500), [sent.id]);
   if (r === "no-envelope") {
     appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
   }
@@ -943,7 +943,7 @@ export type CloseOutcome = "claimed" | "already-closed" | "no-envelope" | "faile
  * - "failed": the rename failed for another reason (logged); nothing
  *   appended — the caller treats it as not claimed, conservatively.
  */
-export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string): CloseOutcome {
+export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string, refs?: string[]): CloseOutcome {
   const requestsDir = path.join(bridgeRoot(ws), "requests");
   const envelopeFile = path.join(requestsDir, `${messageId}.json`);
   const claimedFile = path.join(requestsDir, `closed-${messageId}.json`);
@@ -967,7 +967,7 @@ export function closeRequest(ws: string, seat: string, messageId: string, outcom
     return "failed";
   }
   // This process claimed the request: exactly one terminal journal entry.
-  appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge" });
+  appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge", ...(refs !== undefined ? { refs } : {}) });
   return "claimed";
 }
 

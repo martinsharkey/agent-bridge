@@ -682,7 +682,14 @@ async function start(ctx) {
      * that will never run again here — removed, and the removal audited.
      * Only entries this format owns (`<uuid>.json`) are considered; the
      * sweep never touches anything else in the folder.
+     *
+     * #120 follow-up: a tombstone `closed-<uuid>.json` older than 7 days is
+     * stale — by then no late closer can still race on that request — so it
+     * is removed and the removal audited (`request-tombstone-swept`). A
+     * fresh tombstone stays: it is how a late closer still sees
+     * "already-closed" and appends no second terminal entry.
      */
+    const TOMBSTONE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
     function sweepRequests() {
       let names;
       try { names = fs.readdirSync(requestsDir); } catch { return; }
@@ -690,6 +697,18 @@ async function start(ctx) {
         try { return JSON.parse(fs.readFileSync(inflightFile, "utf8")).msgId; } catch { return undefined; }
       })();
       for (const name of names) {
+        const tombstone = /^closed-([0-9a-f-]{36})\.json$/i.exec(name);
+        if (tombstone) {
+          const file = path.join(requestsDir, name);
+          let ageMs;
+          try { ageMs = Date.now() - fs.statSync(file).mtimeMs; } catch { continue; }
+          if (ageMs < TOMBSTONE_MAX_AGE_MS) continue; // fresh: a late closer may still need it
+          try { fs.unlinkSync(file); } catch {}
+          try {
+            mb.appendAudit(ws, { event: "request-tombstone-swept", seat: SEAT, pid: process.pid, messageId: tombstone[1], ageDays: Math.round(ageMs / 86400000) });
+          } catch {}
+          continue;
+        }
         if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue;
         const msgId = name.slice(0, -".json".length);
         if (msgId === liveMsgId) continue;
@@ -1363,10 +1382,15 @@ async function start(ctx) {
         let r;
         try { r = mb.closeRequest(ws, SEAT, done.msg.id, kind, text.slice(0, 500)); }
         catch { r = "failed"; }
-        if (r === "no-envelope" || r === "failed") {
+        if (r === "no-envelope") {
           deleteEnvelope(done.msg.id); // #151 fallback: still gone at the terminal outcome
           jr(kind, { task: done.msg.id, text: text.slice(0, 500) });
         }
+        // #120 follow-up: a "failed" claim appends nothing here, as the
+        // server side does — the failed close is already audited inside
+        // closeRequest, and a fallback terminal entry would double-journal
+        // the request when the real closer (the server's replyTo) already
+        // claimed it.
       }
       try {
         const already = mb.transcript(ws, 500).some((m) => m.from === SEAT && m.replyTo === done.msg.id);

@@ -206,4 +206,103 @@ describe("#120 (v0.7.12 Part B): dispatching, resume-throw, closeRequest", () =>
       assert.ok(replies.some((m: any) => /first done/.test(m.body)), "the first request got its completion reply");
     } finally { try { first.ext.deactivate(); } catch {} }
   });
+
+  // --- #120 follow-up (the lead's three review fixes) -------------------------
+
+  const tombstoneFile = (ws: string, msgId: string) => path.join(ws, ".agent-bridge", "requests", `closed-${msgId}.json`);
+
+  function auditLines(ws: string): any[] {
+    const f = path.join(ws, ".agent-bridge", "audit", "audit.jsonl");
+    try {
+      return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch { return []; }
+  }
+
+  it("(9) the start-up sweep removes a tombstone older than 7 days, and a fresh one survives", { timeout: 25000 }, async () => {
+    const first = await start();
+    const { ws, zoo, mb } = first;
+    let msgId = "";
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "close me twice for tombstones");
+      await until(() => zoo.tasks.length === 1);
+      await until(() => fs.existsSync(path.join(ws, ".agent-bridge", "inflight-zoo.json")));
+      msgId = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "inflight-zoo.json"), "utf8")).msgId;
+      // The worker closes through the server: the tombstone exists.
+      mb.replyTo(ws, "zoo", msgId, "done by reply");
+      assert.ok(fs.existsSync(tombstoneFile(ws, msgId)), "the tombstone exists after the claim");
+      // A late closer still sees already-closed while the tombstone is fresh.
+      assert.strictEqual(mb.closeRequest(ws, "zoo", msgId, "done", "late"), "already-closed");
+    } finally { try { first.ext.deactivate(); } catch {} }
+    // Second life: the tombstone is now 8 days old; the start-up sweep must
+    // remove it and audit the removal.
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    fs.utimesSync(tombstoneFile(ws, msgId), old, old);
+    const second = await start({ reuseWs: ws });
+    try {
+      await sleep(1000);
+      assert.ok(!fs.existsSync(tombstoneFile(ws, msgId)), "the 8-day-old tombstone was swept at start-up");
+      const swept = auditLines(ws).filter((e: any) => e.event === "request-tombstone-swept" && e.messageId === msgId);
+      assert.strictEqual(swept.length, 1, "the tombstone removal is audited exactly once");
+      // A fresh tombstone must survive the same sweep.
+      const freshId = "11111111-2222-3333-4444-555555555555";
+      fs.mkdirSync(path.join(ws, ".agent-bridge", "requests"), { recursive: true });
+      fs.writeFileSync(tombstoneFile(ws, freshId), JSON.stringify({ msgId: freshId, ts: new Date().toISOString() }));
+      // Re-run the sweep by starting a third doorbell life on the same ws.
+    } finally { try { second.ext.deactivate(); } catch {} }
+    const third = await start({ reuseWs: ws });
+    try {
+      await sleep(1000);
+      assert.ok(fs.existsSync(tombstoneFile(ws, "11111111-2222-3333-4444-555555555555")), "a fresh tombstone survives the sweep");
+      // And a late closer on that fresh tombstone still sees already-closed.
+      assert.strictEqual(
+        mb.closeRequest(ws, "zoo", "11111111-2222-3333-4444-555555555555", "done", "late closer"),
+        "already-closed",
+        "a late closer still sees already-closed on the fresh tombstone"
+      );
+    } finally { try { third.ext.deactivate(); } catch {} }
+  });
+
+  it("(10) a failed claim in the doorbell's finish adds no terminal journal entry", { timeout: 25000 }, async () => {
+    const first = await start();
+    const { ws, zoo, mb } = first;
+    let msgId = "";
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "finish with a failed close");
+      await until(() => zoo.tasks.length === 1);
+      await until(() => fs.existsSync(path.join(ws, ".agent-bridge", "inflight-zoo.json")));
+      msgId = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "inflight-zoo.json"), "utf8")).msgId;
+      // Sabotage: make the rename inside closeRequest fail with something
+      // other than ENOENT/ENOTDIR (a file blocks the tombstone path), so the
+      // doorbell's finish sees "failed" rather than "no-envelope".
+      fs.mkdirSync(tombstoneFile(ws, msgId), { recursive: true });
+      zoo.emit("message", { taskId: "task-1", message: { type: "ask", ask: "completion_result", text: "done but the close failed" } });
+      await sleep(800);
+      const journal = (await import(pathToFileURL(path.join(root, "server", "src", "journal.ts")).href)).readJournal(ws, "zoo").entries;
+      const terminal = journal.filter((e: any) => e.task === msgId && (e.kind === "done" || e.kind === "abandoned"));
+      assert.strictEqual(terminal.length, 0, `a failed claim appends no terminal journal entry (got ${terminal.length})`);
+      const failed = auditLines(ws).filter((e: any) => e.event === "request-close-failed" && e.messageId === msgId);
+      assert.ok(failed.length >= 1, "the failed close is audited");
+    } finally { try { first.ext.deactivate(); } catch {} }
+  });
+
+  it("(11) the terminal entry from a claimed replyTo carries the reply id in refs", { timeout: 25000 }, async () => {
+    const first = await start();
+    const { ws, zoo, mb } = first;
+    let msgId = "";
+    try {
+      mb.sendMessage(ws, "claude", "zoo", "reply with refs");
+      await until(() => zoo.tasks.length === 1);
+      await until(() => fs.existsSync(path.join(ws, ".agent-bridge", "inflight-zoo.json")));
+      msgId = JSON.parse(fs.readFileSync(path.join(ws, ".agent-bridge", "inflight-zoo.json"), "utf8")).msgId;
+      // The worker answers through the server: replyTo claims the close.
+      const sent = mb.replyTo(ws, "zoo", msgId, "done by reply");
+      const journal = (await import(pathToFileURL(path.join(root, "server", "src", "journal.ts")).href)).readJournal(ws, "zoo").entries;
+      const terminal = journal.filter((e: any) => e.task === msgId && (e.kind === "done" || e.kind === "abandoned"));
+      assert.strictEqual(terminal.length, 1, "exactly one terminal entry (the replyTo claim)");
+      assert.ok(
+        Array.isArray(terminal[0].refs) && terminal[0].refs.includes(sent.id),
+        `the terminal entry keeps the reply id in refs (got ${JSON.stringify(terminal[0].refs)})`
+      );
+    } finally { try { first.ext.deactivate(); } catch {} }
+  });
 });
