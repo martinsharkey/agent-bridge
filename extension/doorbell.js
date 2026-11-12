@@ -27,6 +27,15 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createHash } = require("node:crypto");
 
+// #120 (v0.7.12 Part B): closeRequest lives in the mailbox (server/src/
+// mailbox.ts, exported by the built mailbox.mjs the doorbell already loads
+// as `mb`). The doorbell calls mb.closeRequest for every terminal close —
+// never a copy — so the doorbell process and the server process share one
+// claim path: the atomic rename of the request's envelope to the tombstone
+// closed-<msgId>.json, with exactly one terminal journal entry on the
+// winner. See mailbox.ts for the full contract ("claimed" /
+// "already-closed" / "no-envelope" / "failed").
+
 // v0.7.1 #98: does a request body name `folder` as a path? A path separator,
 // colon, quote or the text's edge must sit at each end of the match, so
 // naming a WORKTREE inside the main folder (dev/ab-wt-*) is a worktree name,
@@ -110,6 +119,9 @@ function notifyOwner(kind, text, action, command) {
 
 /** The one live start() in this module (one window, one doorbell generation). */
 let active = null;
+/** #120: the mailbox module (ESM) once start() has loaded it — the doorbell's
+ * closeRequest re-export reads its closeRequest (the shared claim path). */
+let doorbellMailboxMod = null;
 /** The journal copy, loaded once (ESM) for seatBusy (Task 14's idle wait). */
 let journalMod = null;
 const journalReady = import(pathToFileURL(path.join(__dirname, "journal.mjs")).href)
@@ -163,6 +175,7 @@ async function start(ctx) {
   const context = ctx.context;
 
   const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
+  doorbellMailboxMod = mb; // #120: the closeRequest re-export's module
   const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
   // #84: this editor window's id — the heartbeat records which window holds
   // each seat's doorbell (vscode.env.sessionId, vendored vscode-api.d.ts.md:10795-10799).
@@ -706,6 +719,14 @@ async function start(ctx) {
 
     // --- agent state tracking ---
     let state = "unknown";
+    // #120 (v0.7.12 Part B): the dispatching flag. True ONLY across the
+    // startNewTask await (dispatch and resume alike); dispatchingSince is when
+    // it went true. While true, the tick's dispatch branch is gated (a request
+    // that arrives mid-await stays queued) and isIdle is false — the seat is
+    // committed to starting that task, it is not free. Cleared in a finally
+    // so a throwing startNewTask can never leave it stuck true.
+    let dispatching = false;
+    let dispatchingSince = null;
     const stackEmpty = () => {
       try { return (api.getCurrentTaskStack() ?? []).length === 0; } catch { return false; }
     };
@@ -1265,7 +1286,7 @@ async function start(ctx) {
         }
       }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
-      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? "(no result text)");
+      if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? (typeof message.text === "string" && message.text.trim() ? message.text : "(no result text)"));
       if (message.type === "ask" && message.ask === "followup" && !current.question) {
         const q = mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
           subject: `${SEAT}-question`,
@@ -1328,9 +1349,24 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
-      if (done) deleteEnvelope(done.msg.id); // #151: the envelope goes at the terminal outcome
+      // #120: a finish is terminal — the seat is free for the next request
+      // even when the host has not yet emitted its idle events (the state
+      // events are advisory; current is the authority).
+      state = "idle";
       if (done) {
-        jr(/^ABORTED:/.test(text) ? "abandoned" : "done", { task: done.msg.id, text: text.slice(0, 500) });
+        // #120: the terminal close goes through mb.closeRequest (the shared
+        // claim), so the doorbell's finish and the server's replyTo-done
+        // cannot both journal a terminal entry for one request. Only a
+        // request with NO envelope falls back to the plain append; an
+        // already-closed request appends nothing.
+        const kind = /^ABORTED:/.test(text) ? "abandoned" : "done";
+        let r;
+        try { r = mb.closeRequest(ws, SEAT, done.msg.id, kind, text.slice(0, 500)); }
+        catch { r = "failed"; }
+        if (r === "no-envelope" || r === "failed") {
+          deleteEnvelope(done.msg.id); // #151 fallback: still gone at the terminal outcome
+          jr(kind, { task: done.msg.id, text: text.slice(0, 500) });
+        }
       }
       try {
         const already = mb.transcript(ws, 500).some((m) => m.from === SEAT && m.replyTo === done.msg.id);
@@ -1566,6 +1602,10 @@ async function start(ctx) {
         }
         const broadcasts = mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.to !== SEAT });
         for (const b of broadcasts) log(`broadcast from ${b.from} noted, not a task: ${b.body.slice(0, 120)}`);
+        // #120: while a startNewTask await is in flight, do not dispatch a
+        // second request — it stays queued until the dispatched task's life
+        // ends (finish/abandon releases the seat, then a later tick takes it).
+        if (dispatching) return;
         const next = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal })[0];
         if (!next) return;
         mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.id === next.id });
@@ -1691,7 +1731,16 @@ async function start(ctx) {
         } catch (e) {
           throw new Error(`could not persist the request envelope: ${e && e.message ? e.message : e}`);
         }
-        current.taskId = await api.startNewTask({ configuration, text });
+        // #120: the dispatching flag gates the tick's dispatch branch and
+        // isIdle across exactly this await (current is null only here).
+        dispatching = true;
+        dispatchingSince = Date.now();
+        try {
+          current.taskId = await api.startNewTask({ configuration, text });
+        } finally {
+          dispatching = false;
+          dispatchingSince = null;
+        }
         saveInflight();
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
         log(`started ${product} task ${current.taskId} for ${next.from} message ${next.id}`);
@@ -1848,8 +1897,44 @@ async function start(ctx) {
         }
         const done = current;
         current = null;
-        clearInflight();
-        const newTaskId = await api.startNewTask({ text });
+        // #120: the inflight marker is NOT cleared here — it is rewritten by
+        // saveInflight() once the resumed task starts, and a resume whose
+        // startNewTask throws twice leaves the marker (with the original
+        // request's msgId) in place while the envelope is deleted, so the
+        // terminal state is inspectable and a later life sees the request
+        // already answered (INTERRUPTED) rather than silently gone.
+        // #120 (v0.7.12 Part B): the resume-throw path. A startNewTask that
+        // throws is RETRIED once after 5 s (a transient host hiccup); if it
+        // throws again the requester gets INTERRUPTED and the envelope is
+        // deleted — a terminal outcome. The old fallback ("finished task …
+        // while the bridge was restarting") is gone: a request whose task
+        // never started must never be reported as finished.
+        dispatching = true;
+        dispatchingSince = Date.now();
+        let newTaskId;
+        try {
+          try {
+            newTaskId = await api.startNewTask({ text });
+          } catch (first) {
+            log(`auto-resume startNewTask threw (${first && first.message ? first.message : first}); retrying once in 5 s`);
+            await new Promise((r) => setTimeout(r, 5000));
+            newTaskId = await api.startNewTask({ text });
+          }
+        } catch (second) {
+          // Both attempts failed: INTERRUPTED, terminal. current is already
+          // null and the inflight marker already cleared; delete the envelope
+          // so the request can never be resumed or swept into another life.
+          log(`auto-resume failed twice (${second && second.message ? second.message : second}); replying INTERRUPTED`);
+          deleteEnvelope(done.msg.id);
+          jr("abandoned", { task: done.msg.id, text: `auto-resume failed: startNewTask threw twice (${String(second && second.message ? second.message : second).slice(0, 200)})`.slice(0, 500) });
+          try {
+            mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} could not resume your request ${done.msg.id} after the reload (startNewTask failed twice: ${second && second.message ? second.message : second}); no task was started. Re-send the request to run it again.`);
+          } catch {}
+          return;
+        } finally {
+          dispatching = false;
+          dispatchingSince = null;
+        }
         try {
           mb.sendMessage(ws, SEAT, done.msg.from, `RESUMED ${done.msg.id}: the ${product} task was interrupted by a reload; a new task (${newTaskId}) continues it from the journal summary.`, { subject: "resumed" });
         } catch {}
@@ -1859,7 +1944,18 @@ async function start(ctx) {
         log(`auto-resumed request ${done.msg.id} as task ${newTaskId} from the journal summary`);
       } catch (e) {
         log(`auto-resume failed: ${e && e.message ? e.message : e}`);
-        finish(`${product} finished task ${saved.taskId} while the bridge was restarting; result is in the ${product} panel.`);
+        // #120: never "finished". A resume that could not even build its
+        // prompt releases the request as INTERRUPTED, terminal.
+        const done2 = current;
+        current = null;
+        clearInflight();
+        if (done2) {
+          deleteEnvelope(done2.msg.id);
+          jr("abandoned", { task: done2.msg.id, text: `auto-resume failed: ${String(e && e.message ? e.message : e).slice(0, 300)}`.slice(0, 500) });
+          try {
+            mb.replyTo(ws, SEAT, done2.msg.id, `INTERRUPTED: ${product} could not resume your request ${done2.msg.id} after the reload (${e && e.message ? e.message : e}); no task was started. Re-send the request to run it again.`);
+          } catch {}
+        }
       }
     }
 
@@ -1913,7 +2009,9 @@ async function start(ctx) {
       // activation, restored-idle by the host's history) does not make this
       // seat busy. waitIdle — and the v0.7.0 doorbell-only hot swap — must not
       // be blocked by the very bug an update fixes.
-      isIdle: () => !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
+      // #120: isIdle is false while a startNewTask await is in flight — the
+      // seat is committed to starting that task, not free for a swap/reload.
+      isIdle: () => !dispatching && !current && (stackEmpty() || state === "idle" || restoredIdle(topTask()) === true),
       // v0.7.1 #88 (b): this seat's approval-blocked state for waitIdle —
       // { seat, blockedForMs } while its ONLY open task waits on an unchanged
       // approval prompt, else null.
@@ -2266,6 +2364,20 @@ function detectModel(api) {
 module.exports = {
   start,
   stop,
+  // #120 (v0.7.12 Part B): the shared terminal close, re-exported from the
+  // mailbox module the doorbell loads as `mb` (server/src/mailbox.ts) so a
+  // test or another process can claim a request's envelope by atomic rename
+  // through the exact same code path.
+  closeRequest: (ws, seat, msgId, outcome, text) => {
+    // The mailbox module is ESM and loaded lazily; re-export through the
+    // promise-free sync path the doorbell already has (journalReady holds
+    // the loader for journal.mjs; mailbox.mjs loads the same way in start).
+    // For the test's direct require() of doorbell.js outside a start(),
+    // resolve mailbox.mjs synchronously is impossible (ESM), so load it once
+    // here on first call and cache.
+    if (!doorbellMailboxMod) throw new Error("closeRequest called before start(); the mailbox module is loaded by start()");
+    return doorbellMailboxMod.closeRequest(ws, seat, msgId, outcome, text);
+  },
   // #55 test hooks — the notification layer is exercised without a real editor.
   _notifyOwner: notifyOwner,
   _ownerNotified: ownerNotified,

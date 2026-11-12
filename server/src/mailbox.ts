@@ -902,9 +902,73 @@ export function replyTo(ws: string, from: string, messageId: string, body: strin
   if (!original) throw new Error(`no message with id ${messageId}`);
   const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
   // v0.7.0 Task 2 (#31): a reply to a request finishes that request's goal
-  // for the replying seat.
-  appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  // for the replying seat. #120 (v0.7.12 Part B): the terminal close is
+  // claimed by atomic rename through closeRequest, so the doorbell's finish
+  // and this replyTo-done cannot both journal a terminal entry for one
+  // request; the loser is a logged no-op. Only a request with NO envelope
+  // (pre-v0.7.12, or never dispatched to this seat) falls back to the plain
+  // append; an already-closed request appends nothing.
+  const r = closeRequest(ws, from, messageId, "done", body.slice(0, 500));
+  if (r === "no-envelope") {
+    appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  }
   return sent;
+}
+
+// --- #120 (v0.7.12 Part B): the shared terminal close ------------------------
+//
+// A dispatched request's envelope lives at .agent-bridge/requests/<msgId>.json
+// (written by the doorbell before startNewTask, #151). Every TERMINAL outcome
+// for that request (the doorbell's finish, the server's replyTo-done, the
+// doorbell's interrupt/abandon paths) closes it through this one function:
+// the claim is fs.renameSync(<msgId>.json, closed-<msgId>.json) — atomic on
+// POSIX — so of two closers racing on one request exactly one wins, appends
+// exactly one terminal journal entry for the closing seat, and replaces the
+// envelope with the tombstone closed-<msgId>.json. The tombstone STAYS (until
+// the start-up sweep or the next sweep-worthy event): it is how a later
+// closer tells "already closed" (no second terminal entry, no second reply
+// claim) from "no envelope" (a request from before v0.7.12, or one never
+// dispatched here — the pre-#120 fallback append still applies). The
+// start-up sweep (#151) only considers `<uuid>.json` names, so the tombstone
+// is never swept as an envelope and never resurrects the request.
+export type CloseOutcome = "claimed" | "already-closed" | "no-envelope" | "failed";
+
+/**
+ * Claim a request's envelope and append its terminal journal entry.
+ * - "claimed": this call won the rename; the entry was appended and the
+ *   envelope replaced by the tombstone closed-<messageId>.json.
+ * - "already-closed": the tombstone exists; nothing appended.
+ * - "no-envelope": neither file exists (pre-v0.7.12 request, or one never
+ *   dispatched here); the caller's fallback applies.
+ * - "failed": the rename failed for another reason (logged); nothing
+ *   appended — the caller treats it as not claimed, conservatively.
+ */
+export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string): CloseOutcome {
+  const requestsDir = path.join(bridgeRoot(ws), "requests");
+  const envelopeFile = path.join(requestsDir, `${messageId}.json`);
+  const claimedFile = path.join(requestsDir, `closed-${messageId}.json`);
+  try {
+    fs.renameSync(envelopeFile, claimedFile); // the atomic claim
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOTDIR") return "no-envelope"; // no requests dir at all
+    if (code === "ENOENT") {
+      // No envelope: already closed (the tombstone proves it) or never had one.
+      let tombstone = false;
+      try { tombstone = fs.existsSync(claimedFile); } catch { /* unreadable: treat as closed */ tombstone = true; }
+      if (tombstone) {
+        appendAudit(ws, { event: "request-close-noop", seat, pid: process.pid, messageId, outcome, why: "already closed" });
+        return "already-closed";
+      }
+      appendAudit(ws, { event: "request-close-noop", seat, pid: process.pid, messageId, outcome, why: "no envelope" });
+      return "no-envelope";
+    }
+    appendAudit(ws, { event: "request-close-failed", seat, pid: process.pid, messageId, outcome, error: String((e as Error)?.message ?? e) });
+    return "failed";
+  }
+  // This process claimed the request: exactly one terminal journal entry.
+  appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge" });
+  return "claimed";
 }
 
 // --- F4: cancel an in-flight or queued request (issue #25) ------------------
