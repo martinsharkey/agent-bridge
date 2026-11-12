@@ -623,6 +623,69 @@ async function start(ctx) {
 
     // --- In-flight persistence (survives a window reload) ---
     const inflightFile = path.join(ws, ".agent-bridge", `inflight-${SEAT}.json`);
+    // --- #151: the request envelope -------------------------------------------
+    // A dispatched request's exact assembled prompt is persisted under
+    // .agent-bridge/requests/<msgId>.json, written atomically by the tick
+    // BEFORE startNewTask runs and never rewritten. It holds everything a
+    // later doorbell needs to replay the request byte for byte after a
+    // reload: the message ids, the sender, the full prompt text, the worktree
+    // pin and the command settings the task started with. It is deleted at
+    // the terminal outcome (finish / cleared-stale / released-unknown /
+    // interrupted / cancelled / dropped); a request whose envelope write
+    // fails never starts a task (the requester gets the start-failure ERROR).
+    const requestsDir = path.join(ws, ".agent-bridge", "requests");
+    const envelopeFileFor = (msgId) => path.join(requestsDir, `${msgId}.json`);
+    /** #151: write a request's envelope (atomic, once). Throws on failure. */
+    function writeEnvelope(msgId, fields) {
+      let text;
+      try { text = fs.readFileSync(envelopeFileFor(msgId), "utf8"); } catch { text = null; }
+      if (text !== null) return JSON.parse(text); // never rewritten
+      const env = { msgId, ts: new Date().toISOString(), ...fields };
+      fs.mkdirSync(requestsDir, { recursive: true });
+      const tmp = `${envelopeFileFor(msgId)}.tmp-${process.pid}-${createHash("sha256").update(msgId + String(process.hrtime.bigint())).digest("hex").slice(0, 8)}`;
+      fs.writeFileSync(tmp, JSON.stringify(env));
+      try { fs.renameSync(tmp, envelopeFileFor(msgId)); }
+      catch (e) {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+      }
+      return env;
+    }
+    /** #151: read a request's envelope, or null when it has none (a request from before v0.7.12). */
+    function readEnvelope(msgId) {
+      try { return JSON.parse(fs.readFileSync(envelopeFileFor(msgId), "utf8")); } catch { return null; }
+    }
+    /** #151: delete a request's envelope; a no-op when it has none. */
+    function deleteEnvelope(msgId) {
+      try { fs.unlinkSync(envelopeFileFor(msgId)); } catch {}
+    }
+    /**
+     * #151: the start-up sweep. An envelope whose msgId is in this seat's
+     * in-flight marker is the live request — never touched. Any other
+     * envelope under requests/ belongs to a request this seat finished (its
+     * terminal delete was missed by a crash) or never took (a dispatch whose
+     * startNewTask threw before the marker existed): the message is cancelled
+     * or already replied to, so the envelope is stale evidence of a request
+     * that will never run again here — removed, and the removal audited.
+     * Only entries this format owns (`<uuid>.json`) are considered; the
+     * sweep never touches anything else in the folder.
+     */
+    function sweepRequests() {
+      let names;
+      try { names = fs.readdirSync(requestsDir); } catch { return; }
+      const liveMsgId = (() => {
+        try { return JSON.parse(fs.readFileSync(inflightFile, "utf8")).msgId; } catch { return undefined; }
+      })();
+      for (const name of names) {
+        if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue;
+        const msgId = name.slice(0, -".json".length);
+        if (msgId === liveMsgId) continue;
+        try { fs.unlinkSync(envelopeFileFor(msgId)); } catch {}
+        try {
+          mb.appendAudit(ws, { event: "request-envelope-swept", seat: SEAT, pid: process.pid, messageId: msgId, live: false });
+        } catch {}
+      }
+    }
     function saveInflight() {
       if (!current || !current.taskId) return;
       try {
@@ -812,6 +875,7 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
+      if (done) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
       clearAbortHold();
       if (done) {
         jr("abandoned", { task: done.msg.id, text: `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500) });
@@ -1264,6 +1328,7 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
+      if (done) deleteEnvelope(done.msg.id); // #151: the envelope goes at the terminal outcome
       if (done) {
         jr(/^ABORTED:/.test(text) ? "abandoned" : "done", { task: done.msg.id, text: text.slice(0, 500) });
       }
@@ -1391,6 +1456,7 @@ async function start(ctx) {
                 }
                 current = null;
                 clearInflight();
+                if (done) deleteEnvelope(done.msg.id); // #151: cancelled is terminal
                 clearAbortHold();
                 return;
               }
@@ -1609,6 +1675,22 @@ async function start(ctx) {
             if (cmdHash !== appliedCommandsHash) configuration = { allowedCommands: eff.allow, deniedCommands: eff.deny };
           } catch (e) { log(`approved worker commands not applied: ${e && e.message ? e.message : e}`); }
         }
+        // #151: the envelope is written (atomically, once) BEFORE the task
+        // starts, so a reload before startNewTask returns can still replay
+        // the exact prompt. A failed envelope write fails the dispatch: no
+        // task, and the start-failure ERROR reply (the tick's own catch).
+        try {
+          writeEnvelope(next.id, {
+            from: next.from,
+            seat: SEAT,
+            text,
+            ...(pin98 ? { worktree: pin98 } : {}),
+            ...(pin98 ? { worktreeMain: pinMain98 } : {}),
+            ...(configuration && (configuration.allowedCommands || configuration.deniedCommands) ? { commandSettings: configuration } : {}),
+          });
+        } catch (e) {
+          throw new Error(`could not persist the request envelope: ${e && e.message ? e.message : e}`);
+        }
         current.taskId = await api.startNewTask({ configuration, text });
         saveInflight();
         jr("step", { task: next.id, text: `${product} task ${current.taskId} started` });
@@ -1647,6 +1729,9 @@ async function start(ctx) {
 
     // --- Restore an in-flight request left behind by a window reload ---
     async function restoreInflight() {
+      // #151: first the start-up sweep — envelopes with no in-flight marker
+      // are stale evidence of requests this seat will never run again.
+      try { sweepRequests(); } catch (e) { log(`request envelope sweep failed: ${e && e.message ? e.message : e}`); }
       let saved;
       try {
         saved = JSON.parse(fs.readFileSync(inflightFile, "utf8"));
@@ -1702,6 +1787,7 @@ async function start(ctx) {
         if (!workStarted) {
           current = null;
           clearInflight();
+          deleteEnvelope(msg.id); // #151: cleared-stale is a terminal outcome
           const ageMinutes = typeof saved.startedAt === "number" ? Math.max(0, Math.round((Date.now() - saved.startedAt) / 60000)) : undefined;
           try {
             mb.appendAudit(ws, { event: "inflight-cleared-stale", seat: SEAT, pid: process.pid, messageId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}) });
@@ -1717,6 +1803,7 @@ async function start(ctx) {
         const done = current;
         current = null;
         clearInflight();
+        deleteEnvelope(msg.id); // #151: released-unknown is a terminal outcome
         try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
         notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
@@ -1737,13 +1824,22 @@ async function start(ctx) {
         return;
       }
       try {
+        // #151: the resume keeps the interruption note and the journal
+        // progress, and — when the request has an envelope — embeds its text,
+        // the exact prompt the task started with, intact: note, then the
+        // envelope text, then the journal summary. Requests from before
+        // v0.7.12 (no envelope) keep today's journal-summary resume.
         const resumedNote = `You were interrupted; continue from here.`;
         let summary = "";
         try {
           const read = mb.readForResume ? mb.readForResume(ws, SEAT) : { entries: [] };
           summary = mb.buildResume ? mb.buildResume(read.entries, { task: saved.msgId }) : "";
         } catch {}
-        const text = `${resumedNote}\n\n${summary || `Continue the request you were working on (message ${saved.msgId}).`}`;
+        const progress = summary || `Continue the request you were working on (message ${saved.msgId}).`;
+        const envelope = readEnvelope(saved.msgId);
+        const text = envelope && typeof envelope.text === "string" && envelope.text.trim()
+          ? `${resumedNote}\n\n${envelope.text}\n\n${progress}`
+          : `${resumedNote}\n\n${progress}`;
         for (let i = 0; i < 300; i++) {
           const stack = api.getCurrentTaskStack() ?? [];
           if (stack.length === 0) break;
