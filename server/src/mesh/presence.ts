@@ -79,7 +79,7 @@ export class Presence {
       if (!full || a.alive !== true || a.stale === true || !full.startsWith(`${remoteAlias}-`)) continue;
       const seat = full.slice(remoteAlias.length + 1);
       if (!SEAT_RE.test(seat) || seat === BRIDGE_SEAT || seat === "human") continue;
-      const local = proxyName(peer, seat, BRIDGE_SEAT, this.o.ws);
+      const local = proxyName(peer, seat, BRIDGE_SEAT, this.o.ws, cfg);
       if (!local) continue;
       try {
         heartbeat(this.o.ws, local, {

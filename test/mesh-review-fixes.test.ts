@@ -11,7 +11,7 @@ import { Mirror } from "../server/src/mesh/mirror.js";
 import { MeshError } from "../server/src/mesh/protocol.js";
 import { RpcServer, makeAllow } from "../server/src/mesh/rpc.js";
 import { loadConfig, proxyName, saveConfig, updateConfig, realLocalSeats, type MeshPeer } from "../server/src/mesh/config.js";
-import { heartbeat, readInbox, sendMessage } from "../server/src/mailbox.js";
+import { allMessages, listAgents, heartbeat, readInbox, sendMessage } from "../server/src/mailbox.js";
 
 after(closeServers);
 
@@ -156,5 +156,40 @@ describe("review finding 5: a queued message can not outlive the seven-day limit
     const notices = readInbox(t.a.ws, "zoo");
     assert.ok(notices.some((n) => /waited more than 7 days/.test(n.body) && n.replyTo === m.id), JSON.stringify(notices.map((n) => n.body)));
     t.mirror.stop();
+  });
+});
+
+describe("review round 2: the local-seat protection has no side door", () => {
+  it("a bridge-generated reply can not label a real local seat as a mesh proxy", () => {
+    const a = node("alpha");
+    const b = node("beta");
+    pairDirectly(a, b);
+    const mirror = new Mirror({ ws: b.ws, getConfig: () => loadConfig(b.ws), getLink: () => undefined, log: () => {} });
+    heartbeat(b.ws, "alpha-zoo", { host: "local-host", product: "Claude Code" }); // a real local seat inside alpha's namespace
+    const orig = sendMessage(b.ws, "carl", "alpha-zoo", "a request");
+    const peer = loadConfig(b.ws)!.peers[0];
+    assert.throws(
+      () => mirror.handleInbound(peer, { id: "reply-0001", from: "agent-bridge", to: "carl", body: "CANCELLED by alpha", replyTo: orig.id }),
+      (e: unknown) => e instanceof MeshError && e.code === "bad_request",
+    );
+    const rec = listAgents(b.ws).find((x) => x.name === "alpha-zoo")!;
+    assert.strictEqual(rec.host, "local-host", "the local seat keeps its own host");
+    assert.ok(realLocalSeats(b.ws).has("alpha-zoo"), "and is still recognised as local");
+    assert.ok(!allMessages(b.ws).some((m) => m.via === "mesh:alpha"), "nothing was written under its name");
+  });
+
+  it("pairing a peer whose namespace holds another peer's mapped name is refused, whatever the order", () => {
+    const a = node("alpha");
+    const x = node("xray");
+    const y = node("yank");
+    const mk = (n: typeof x, extra: Partial<MeshPeer> = {}): MeshPeer => ({ alias: n.alias, fingerprint: n.identity.fingerprint, publicKey: n.identity.publicKey, pairingSecret: Buffer.alloc(32, 2).toString("base64"), caps: [], pairedAt: new Date().toISOString(), ...extra });
+    updateConfig(a.ws, (c) => ({ ...c, enabled: true, peers: [mk(x, { seats: { boss: "yank-lead" } })] }));
+    assert.throws(() => updateConfig(a.ws, (c) => ({ ...c, peers: [...c.peers, mk(y)] })), /inside the namespace of peer yank|already uses/);
+    assert.deepStrictEqual(loadConfig(a.ws)!.peers.map((p) => p.alias), ["xray"], "the config was not changed");
+    // and a hand-edited config that gets there anyway leaves both peers refused at runtime
+    const cfg = { ...loadConfig(a.ws)!, peers: [...loadConfig(a.ws)!.peers, mk(y)] };
+    assert.strictEqual(proxyName(cfg.peers[0], "boss", "agent-bridge", a.ws, cfg), null);
+    assert.strictEqual(proxyName(cfg.peers[1], "lead", "agent-bridge", a.ws, cfg), null);
+    assert.strictEqual(proxyName(cfg.peers[1], "other", "agent-bridge", a.ws, cfg), "yank-other");
   });
 });

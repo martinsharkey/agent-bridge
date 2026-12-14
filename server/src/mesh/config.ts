@@ -15,6 +15,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { bridgeRoot, heartbeat } from "../mailbox.js";
 import { withLock } from "../chain.js";
+import { MeshError } from "./errors.js";
 
 export const CONFIG_VERSION = 1;
 /** A workspace's name on the mesh and the prefix of its remote seats' local names. */
@@ -200,6 +201,19 @@ export function validateConfig(raw: unknown): MeshConfig {
   for (const x of aliases) for (const y of aliases) if (x !== y && x.startsWith(`${y}-`)) throw new Error(`mesh peer alias "${x}" starts with "${y}-": remote seat names would be ambiguous`);
   for (const x of aliases) if (typeof c.alias === "string" && (x.startsWith(`${c.alias}-`) || c.alias.startsWith(`${x}-`))) throw new Error(`mesh peer alias "${x}" overlaps this workspace's alias "${c.alias}"`);
 
+  // A local name may belong to only one peer's seat: no two explicit mappings share a name, and no
+  // mapping sits inside another peer's `<alias>-` namespace.
+  const owners = new Map<string, string>();
+  for (const peer of peers) {
+    for (const [remote, local] of Object.entries(peer.seats ?? {})) {
+      const other = owners.get(local);
+      if (other) throw new Error(`mesh peer ${peer.alias}: seats["${remote}"] maps to "${local}", which peer ${other} already uses`);
+      owners.set(local, peer.alias);
+      const ns = peers.find((q) => q.alias !== peer.alias && local.startsWith(`${q.alias}-`));
+      if (ns) throw new Error(`mesh peer ${peer.alias}: seats["${remote}"] maps to "${local}", inside the namespace of peer ${ns.alias}`);
+    }
+  }
+
   return {
     v: CONFIG_VERSION,
     enabled: c.enabled,
@@ -265,11 +279,18 @@ export function realLocalSeats(ws: string): Set<string> {
  * The local seat name for one of a peer's seats, or null when that name is not a valid seat name,
  * is reserved, or (when `ws` is given) is already one of this workspace's own seats.
  */
-export function proxyName(peer: MeshPeer, remoteSeat: string, bridgeSeat: string, ws?: string): string | null {
+export function proxyName(peer: MeshPeer, remoteSeat: string, bridgeSeat: string, ws?: string, cfg?: MeshConfig): string | null {
   if (!SEAT_RE.test(remoteSeat)) return null;
   const name = peer.seats?.[remoteSeat] ?? `${peer.alias}-${remoteSeat}`;
   if (!SEAT_RE.test(name) || name === "human" || name === bridgeSeat) return null;
   if (ws !== undefined && realLocalSeats(ws).has(name)) return null;
+  // One local name belongs to exactly one peer's seat: a hand-edited config that lets two peers
+  // reach the same name leaves both refused here rather than letting either act as the other.
+  if (cfg) {
+    const owner = resolveProxy(cfg, name);
+    if (!owner || owner.peer.alias !== peer.alias || owner.seat !== remoteSeat) return null;
+    if (cfg.peers.some((q) => q.alias !== peer.alias && resolveProxy({ ...cfg, peers: [q] }, name))) return null;
+  }
   return name;
 }
 
@@ -278,6 +299,8 @@ export function proxyName(peer: MeshPeer, remoteSeat: string, bridgeSeat: string
  * peer's message created for one of this workspace's own.
  */
 export function markProxySeat(ws: string, peer: MeshPeer, name: string): void {
+  // Never re-label a real local seat: that would hide it from every later collision check.
+  if (realLocalSeats(ws).has(name)) throw new MeshError("bad_request", "that sender name cannot be mirrored here");
   heartbeat(ws, name, { host: `mesh:${peer.alias}` });
 }
 

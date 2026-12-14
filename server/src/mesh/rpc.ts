@@ -116,7 +116,7 @@ export class RpcServer {
 
   /** The caller's own seat as a local proxy name. */
   private by(peer: MeshPeer, as: string): string {
-    const n = proxyName(peer, as, BRIDGE_SEAT, this.o.ws);
+    const n = proxyName(peer, as, BRIDGE_SEAT, this.o.ws, this.o.getConfig() ?? undefined);
     if (!n) throw new MeshError("bad_request", "that seat name cannot be used here");
     markProxySeat(this.o.ws, peer, n);
     return n;

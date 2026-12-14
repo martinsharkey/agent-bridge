@@ -27,7 +27,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { BRIDGE_SEAT, allMessages, bridgeNotice, bridgeRoot, sendMessage, type Message } from "../mailbox.js";
-import { markProxySeat, meshDir, proxyName, resolveProxy, writePrivate, type MeshConfig, type MeshPeer } from "./config.js";
+import { markProxySeat, meshDir, realLocalSeats, proxyName, resolveProxy, writePrivate, type MeshConfig, type MeshPeer } from "./config.js";
 import { MeshError, type Link, type LogFn } from "./protocol.js";
 
 const ID = z.string().regex(/^[A-Za-z0-9-]{8,64}$/);
@@ -312,8 +312,8 @@ export class Mirror {
   /** The peer's workspace refused our message by policy: answer the sender as the addressee would. */
   private relayRefusal(cfg: MeshConfig, peer: MeshPeer, msg: Message, body: string): void {
     try {
-      const addressee = msg.to === "*" ? proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws) : msg.to;
-      if (!addressee) return;
+      const addressee = msg.to === "*" ? proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws, cfg) : msg.to;
+      if (!addressee || realLocalSeats(this.opts.ws).has(addressee)) return;
       sendMessage(this.opts.ws, addressee, msg.from, body, { replyTo: msg.id, subject: "refused", via: `mesh:${peer.alias}`, generatedBy: `mesh:${peer.alias}` });
     } catch (e) {
       this.opts.log("warn", "mirror.refusal_relay_failed", { peer: peer.alias, error: e instanceof Error ? e.message : String(e) });
@@ -349,7 +349,7 @@ export class Mirror {
 
     const bridge = a.from === BRIDGE_SEAT;
     let from: string | null;
-    if (!bridge) from = proxyName(peer, a.from, BRIDGE_SEAT, this.opts.ws);
+    if (!bridge) from = proxyName(peer, a.from, BRIDGE_SEAT, this.opts.ws, cfg);
     else {
       // A bridge-generated reply (CANCELLED, a refusal notice): attribute it to the proxy seat
       // the original request was addressed to, so a waiting ask() resolves; never to a local seat.
@@ -360,8 +360,9 @@ export class Mirror {
           remember();
           return { delivered: true, duplicate: true }; // we cancelled it ourselves and already told the sender
         }
-        from = orig.to;
-      } else from = proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws);
+        // The original addressee is a name this peer owns; refuse it when a real local seat holds it.
+        from = realLocalSeats(this.opts.ws).has(orig.to) ? null : orig.to;
+      } else from = proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws, cfg);
     }
     if (!from) throw new MeshError("bad_request", "that sender name cannot be mirrored here");
 
