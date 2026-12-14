@@ -17,18 +17,42 @@ describe("MCP instructions", () => {
   });
 
   it("only name tools that exist", () => {
-    const text = buildInstructions(workspace("ab-instr-"));
+    const ws = workspace("ab-instr-");
+    fs.mkdirSync(path.join(ws, "backlog"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "backlog", "config.yml"), "statuses: []\n");
+    const text = buildInstructions(ws);
+    // The board's own tools come from Backlog.md, so check them against its pinned tools/list.
+    const backlog = new Set(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "fixtures", "backlog-md-1.55.3-tools-list.json"), "utf8")).tools);
     const named = new Set([...text.matchAll(/\b([a-z]+(?:_[a-z]+)+)\b/g)].map((m) => m[1]));
-    for (const n of named) assert.ok((BRIDGE_TOOLS as readonly string[]).includes(n), `${n} is a registered tool`);
+    for (const n of named) assert.ok((BRIDGE_TOOLS as readonly string[]).includes(n) || backlog.has(n) || n === "attempt_completion", `${n} is a registered tool`);
     for (const t of ["whoami", "list_agents", "ask", "send", "reply", "read_inbox", "wait_for_messages", "cancel", "decide", "interrupt", "queue", "queue_drop", "queue_reorder", "reload", "update_check", "status", "note", "resume"]) {
       assert.ok((BRIDGE_TOOLS as readonly string[]).includes(t), `${t} is registered`);
     }
   });
 
+  it("explain interrupt, the queue, needs, discover and when not to reply", () => {
+    const text = buildInstructions(workspace("ab-instr-"));
+    for (const must of ["INTERRUPT AND QUEUE", "interruptibleBy", "audited", "queue_drop", "queue_reorder", "needs", "git:push", "discover", "lookup_integration", "attempt_completion"]) {
+      assert.ok(text.includes(must), `the instructions mention ${must}`);
+    }
+  });
+
+  it("describe the board only where one is set up, and never tell an agent to run backlog init", () => {
+    const ws = workspace("ab-instr-");
+    assert.doesNotMatch(buildInstructions(ws), /THE BOARD/);
+    fs.mkdirSync(path.join(ws, "backlog"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "backlog", "config.yml"), "statuses: []\n");
+    const text = buildInstructions(ws);
+    assert.match(text, /THE BOARD/);
+    assert.match(text, /get_backlog_instructions/);
+    assert.match(text, /do not run backlog init/);
+    assert.match(text, /backlog task list/);
+  });
+
   it("stay short enough for a host to put in front of the model", () => {
     const peered = node("alpha");
     pairDirectly(peered, node("beta"));
-    assert.ok(buildInstructions(peered.ws).length < 3000);
+    assert.ok(buildInstructions(peered.ws).length < 5500);
   });
 
   it("say no workspace is paired until one is, then name the peers", () => {
