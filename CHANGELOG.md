@@ -4,7 +4,12 @@
 
 ## 0.7.13 (2026-12-14): the agent mesh, and agents that know how to use the bridge
 
-GATE_PLACEHOLDER
+Gate (clean clone of the candidate, 6395f93; the CHANGELOG-only commit after it changes no code), run on macOS by one seat:
+- Node 24.21.0: 1057 of 1059. The 2 failures also occur on v0.7.12 on this machine: "a malformed manifest field is reported exactly once" (reproduced on a clean v0.7.12 clone: Node's `cpSync` refuses to copy a tree into a scratch folder inside it) and "(4) under a live runner, a runner started with a rebuilt env refuses".
+- Node 20.12.2: 931 of 937, 2 skipped (the mesh-pairing instruction tests, which need Node 24.7). The 4 failures are the same 2 plus 2 runner-scratch tests ("a run through the runner's real entry point..." and "a NESTED runner...") that flake on this machine. The default 120 s per-file limit was too short for `updater.test.ts` here (it takes about 128 s on Node 20 and passes alone), so this run used `AGENT_BRIDGE_TEST_TIMEOUT_MS=300000`.
+- `npm audit`: 0 vulnerabilities (root and server). Node 20.12.2: the MCP server starts, lists 21 tools and sends the instructions; doctor reports no failures.
+- Two independent code reviews (Codex) of the mesh; all findings fixed, each with a regression test.
+- **Not done, owner decision of 2026-12-14:** the Windows run is waived. The client-terms scan ran against a dummy terms file, because the owner's `.client-terms` is not on this machine; run it on the owner's machine. The two-machine and internet acceptance test in `docs/mesh.md` has not been run. The mesh does nothing in a workspace that has not set it up.
 
 Links paired workspaces that share no folder, on the home LAN (mDNS and an opt-in subnet scan) and over the internet (Hyperswarm hole punching, public bootstrap nodes, nothing hosted by the owner). See `docs/mesh.md`.
 - **Remote seats are proxy seats.** `home-zoo` is the seat `zoo` of peer `home`, so every existing authority check (issuer, lead, `interruptibleBy`, `ownerOnly`, the git guard) decides on the receiving side unchanged.
