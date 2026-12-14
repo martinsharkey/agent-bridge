@@ -8,7 +8,7 @@
 | CLI | `~/.local/bin/codex` (version 0.153.4) |
 | Install date | Pre-existing at session 2026-10-29 |
 | Bridge seat | `codex` (also responds as `claude` on some messages — confirm seat) |
-| API type | `codex-hooks` |
+| API type | `mcp-only` (hosts/registry.json; `codex-hooks` is proposed, not implemented) |
 
 ---
 
@@ -69,7 +69,7 @@ Proposed hook (not yet configured):
     "Stop": [{
       "hooks": [{
         "type": "command",
-        "command": "node ~/.agent-bridge/integrations/codex/0.153/wake-poll.mjs",
+        "command": "node <workspace>/.agent-bridge/runtime/<version>/integrations/codex/0.153/wake-poll.mjs",
         "asyncRewake": true
       }]
     }]
@@ -148,4 +148,4 @@ To verify headless resume:
 - Codex CLI `0.153.4` confirmed: `~/.local/bin/codex --version` (2026-10-29)
 - Extension `openai.codex-audio@26.1021.22027` confirmed via `bobide-insiders --list-extensions` (2026-10-29)
 - Claude Code hooks reference (asyncRewake pattern): `code.claude.com/docs/en/hooks` (read 2026-10-29) — asyncRewake field applies to Codex same-family hooks
-- hosts/registry.json: Codex not yet explicitly listed — uses `.mcp.json` Claude-format config
+- hosts/registry.json lists `codex` with `api: "mcp-only"`; `init --hosts codex` writes its MCP config

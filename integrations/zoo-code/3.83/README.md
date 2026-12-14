@@ -40,7 +40,7 @@ Workspace entry (example, .roo/mcp.json):
 
 ## Hook config
 
-Zoo Code (Roo family) does **not** use a `settings.json` hook system equivalent to Claude Code or IBM Bob. It exposes its automation surface via an **IPC socket API** instead (see Wake mechanism below).
+Zoo Code (Roo family) does **not** use a `settings.json` hook system equivalent to Claude Code or IBM Bob. The bridge starts Zoo tasks through Zoo's own **extension API** from the doorbell (the shipped wake path). Zoo also exposes an IPC socket API, described under Wake mechanism below; the bridge does not use it.
 
 There is no hook event for `SessionStart` or `Stop` in the Zoo extension. Zoo's equivalent for bridge notification is:
 - Zoo calls MCP tools (including agent-bridge tools) during a task.

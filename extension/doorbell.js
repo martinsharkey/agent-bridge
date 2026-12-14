@@ -298,7 +298,10 @@ async function start(ctx) {
     const boardToolMod = require("./board-tool.js");
     const { spawnBoardServer, runCliOutput } = require("./board-spawn.js");
     const http = require("node:http");
-    const boardCfg = vscode.workspace.getConfiguration("agentBridge");
+    // The board modules read fully-qualified keys ("agentBridge.board.autoOpen"), so
+    // they get the root configuration; a section-scoped one made those lookups
+    // resolve to agentBridge.agentBridge.board.* and always return the default.
+    const boardCfg = vscode.workspace.getConfiguration();
     const urlOf = () => {
       try {
         const YAML = require("yaml");
@@ -312,7 +315,9 @@ async function start(ctx) {
       for (const f of files) {
         try {
           const cfg = JSON.parse(fs.readFileSync(path.join(root, ...f.split("/")), "utf8"));
-          if ((cfg.mcpServers ?? cfg.servers ?? {}).backlog) return true;
+          // The bridge writes the entry under the registry id "backlog.md".
+          const servers = cfg.mcpServers ?? cfg.servers ?? {};
+          if (servers["backlog.md"] || servers.backlog) return true;
         } catch { /* absent or not JSON */ }
       }
       return false;

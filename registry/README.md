@@ -17,7 +17,7 @@ registry/
 
 **Source lives here. Data lives in the workspace.**
 
-- Server source is in `~/.agent-bridge/registry/<id>/` — shared, updated with agent-bridge releases.
+- Server source ships in the bridge release and runs from the workspace's own runtime copy, `<workspace>/.agent-bridge/runtime/<version>/registry/<id>/`; it is replaced when the workspace updates to a new release.
 - Runtime data (databases, caches) goes in `<workspace>/.agent-bridge/<id>/` — per-workspace, gitignored.
 - No registry source is ever committed to an application workspace.
 
@@ -27,20 +27,29 @@ registry/
 {
   "profile": "my-workspace",
   "registry": [
-    { "id": "backlog" }
+    { "id": "source-library", "roots": ["sources/corpus"] }
   ]
 }
 ```
 
-`agent-bridge init` reads the profile and writes the correct `.mcp.json` entries, passing `--workspace` so data lands in the right place.
+`agent-bridge init` reads the profile and writes the correct entry into each host's MCP config (`.mcp.json`, `.roo/mcp.json`, `.bob/mcp.json`, `.vscode/mcp.json` as that host uses), passing `--workspace` so data lands in the right place.
 
 ## Current entries
 
 | id | version | runtime | what it does |
 |---|---|---|---|
-| `source-library` | 0.7.7 | node | Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace via the profile's `registry` entry (`{ "id": "source-library", "roots": [...] }`); meaning search is an open gap pending the owner's embedding decision. |
+| `source-library` | 0.7.13 | node | Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace via the profile's `registry` entry (`{ "id": "source-library", "roots": [...] }`); meaning search is an open gap pending the owner's embedding decision. |
 
 `session-memory` (agent session-memory vector store) is **withdrawn from the shipped registry until v0.8.0** (owner ruling, 2026-10-31): it returns with search and an owner-approved embedding model, which will also settle its python runtime. A workspace profile listing `session-memory` today resolves no registry server — the CLI's unknown-id path already skips it as the workspace's own business.
+
+## Workspace tools: not servers
+
+`registry/tools.json` is a separate catalogue of **tools** a workspace needs, not servers in this folder:
+
+| id | kind | installed |
+|---|---|---|
+| `backlog.md` (1.55.3) | npm package, pinned; the delivery board and its MCP server | by default on `init` and `doctor --fix`; opt out with `{ "id": "backlog.md", "optOut": true }` in the profile's `workspace_tools` |
+| `pandoc`, `python3` | system programs | never installed by the bridge; `doctor` reports them if missing |
 
 ## Adding a new server
 
