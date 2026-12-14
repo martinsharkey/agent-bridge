@@ -38,7 +38,7 @@ registry/
 
 | id | version | runtime | what it does |
 |---|---|---|---|
-| `source-library` | 0.7.12 | node | Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace via the profile's `registry` entry (`{ "id": "source-library", "roots": [...] }`); meaning search is an open gap pending the owner's embedding decision. |
+| `source-library` | 0.7.13 | node | Local, searchable source library: BM25 and exact-phrase search over the workspace's catalogued source texts, citation validation, and a tamper-evident retrieval ledger. Opt-in per workspace via the profile's `registry` entry (`{ "id": "source-library", "roots": [...] }`); meaning search is an open gap pending the owner's embedding decision. |
 
 `session-memory` (agent session-memory vector store) is **withdrawn from the shipped registry until v0.8.0** (owner ruling, 2026-10-31): it returns with search and an owner-approved embedding model, which will also settle its python runtime. A workspace profile listing `session-memory` today resolves no registry server — the CLI's unknown-id path already skips it as the workspace's own business.
 

@@ -985,6 +985,13 @@ if (invokedDirectly) {
   // Positional args ending in .test.ts (relative or absolute) restrict the run
   // to those files, so a gate can target one suite without the env var.
   const positional = argv.filter((a) => a.endsWith(".test.ts"));
+  // The agent mesh needs Node 24.7+ (ML-KEM and ML-DSA in node:crypto). Its test files are left out of a
+  // whole-suite run on an older Node, and said so; name them in the arguments to run them anyway.
+  const [nMajor, nMinor] = process.versions.node.split(".").map(Number);
+  const meshNodeOk = nMajor > 24 || (nMajor === 24 && nMinor >= 7);
+  if (!meshNodeOk && positional.length === 0 && nestedFiles.length === 0) {
+    process.stdout.write(`agent-bridge run-tests: Node ${process.versions.node} is older than 24.7, so the mesh-*.test.ts files are not run (the mesh gateway needs Node 24.7+)\n`);
+  }
   // #142 round 3: a nested run NEVER runs the whole suite — with a file list
   // there is no directory fallback at all.
   const files = nestedFiles.length > 0
@@ -993,7 +1000,7 @@ if (invokedDirectly) {
       ? []
       : positional.length > 0
         ? positional
-        : fs.readdirSync("test").filter((n) => n.endsWith(".test.ts")).sort().map((n) => `test/${n}`);
+        : fs.readdirSync("test").filter((n) => n.endsWith(".test.ts") && (meshNodeOk || !n.startsWith("mesh-"))).sort().map((n) => `test/${n}`);
   if (alreadyInside && nestedOptIn && files.length === 0) {
     process.stderr.write("agent-bridge run-tests: refusing to start: a nested run must name specific files in AB_TEST_FILES; it never runs the whole suite\n");
     process.exit(1);

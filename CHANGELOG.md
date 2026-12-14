@@ -2,7 +2,9 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
-## Unreleased: the agent mesh
+## 0.7.13 (2026-12-14): the agent mesh, and agents that know how to use the bridge
+
+GATE_PLACEHOLDER
 
 Links paired workspaces that share no folder, on the home LAN (mDNS and an opt-in subnet scan) and over the internet (Hyperswarm hole punching, public bootstrap nodes, nothing hosted by the owner). See `docs/mesh.md`.
 - **Remote seats are proxy seats.** `home-zoo` is the seat `zoo` of peer `home`, so every existing authority check (issuer, lead, `interruptibleBy`, `ownerOnly`, the git guard) decides on the receiving side unchanged.
@@ -16,6 +18,7 @@ Links paired workspaces that share no folder, on the home LAN (mDNS and an opt-i
 - **Agent text corrected and extended.** The MCP instructions and `.agent-bridge/GUIDE.md` now explain `interrupt`, the queue tools, who may use them and that every use is audited, `needs`, `discover`, `lookup_integration`, the mesh defaults, and when not to call `reply` (a Zoo or Roo task finishing with `attempt_completion`). GUIDE.md named five Backlog.md tools and two CLI forms that do not exist; it now gives the real ones (`task_list`, `task_create`, `task_edit`, `task_view`, `get_backlog_instructions`; `backlog task list`, `backlog task create`) and says the board is already set up, so agents do not run `backlog init`. `docs/tool-audit.md` lists every MCP tool, CLI command, registry tool, extension command and integration, with what agents are told about each.
 - **Two board settings now work.** The doorbell read `agentBridge.board.autoOpen` and `autoStart` from a section-scoped configuration, so both always returned their default; and it looked for the MCP entry `backlog`, but the bridge writes `backlog.md`.
 - **Stale documentation removed or corrected:** the retired shared `~/.agent-bridge` layout in the README (Updates, Use, doctor, cancel, the wake hook example) and `registry/README.md`; the integration READMEs (Bob, Codex and Claude Code host types and wake paths, six bundles rather than four, `lookup_integration` is built); the init output table; the CLI usage line (`journal-hook`, `--peer`); a duplicate of `VRAG-SPEC.md` under `docs/archive`.
+- **Node.** The bridge, CLI and extension still run on Node 20+. Only the mesh gateway needs Node 24.7+, and nothing in a workspace that has not set the mesh up loads it. A whole-suite run on an older Node leaves the `mesh-*` test files out and says so.
 - **Licence: Apache-2.0** (`LICENSE`, `NOTICE`); `extension/package.json` no longer says UNLICENSED. The new dependencies (`hyperswarm`, `multicast-dns`) are optional and permissively licensed.
 
 ## 0.7.12 (2026-11-12): the security group, and quick fixes

@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge-server",
-  "version": "0.7.12",
+  "version": "0.7.13",
   "license": "Apache-2.0",
   "description": "Workspace-scoped agent mailbox exposed as an MCP stdio server",
   "type": "module",
