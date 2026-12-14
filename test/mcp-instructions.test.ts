@@ -8,6 +8,10 @@ import { node, pairDirectly, workspace } from "./helpers/mesh.js";
 import { BRIDGE_TOOLS } from "../server/src/hosts.js";
 import { buildInstructions } from "../server/src/instructions.js";
 
+// Pairing two workspaces needs the post-quantum keys of Node 24.7+; the instructions themselves do not.
+const [nMajor, nMinor] = process.versions.node.split(".").map(Number);
+const meshNode = nMajor > 24 || (nMajor === 24 && nMinor >= 7);
+
 describe("MCP instructions", () => {
   it("cover identity, talking, listening, answering, control and other workspaces", () => {
     const text = buildInstructions(workspace("ab-instr-"));
@@ -47,15 +51,16 @@ describe("MCP instructions", () => {
     assert.match(text, /get_backlog_instructions/);
     assert.match(text, /do not run backlog init/);
     assert.match(text, /backlog task list/);
+    assert.ok(text.length < 5500, "short enough for a host to put in front of the model, board included");
   });
 
-  it("stay short enough for a host to put in front of the model", () => {
+  it("stay short enough for a host to put in front of the model", { skip: !meshNode }, () => {
     const peered = node("alpha");
     pairDirectly(peered, node("beta"));
     assert.ok(buildInstructions(peered.ws).length < 5500);
   });
 
-  it("say no workspace is paired until one is, then name the peers", () => {
+  it("say no workspace is paired until one is, then name the peers", { skip: !meshNode }, () => {
     const a = node("alpha");
     const b = node("beta");
     assert.match(buildInstructions(a.ws), /none are paired/);
