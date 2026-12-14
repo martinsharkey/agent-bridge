@@ -259,6 +259,17 @@ server.registerTool(
       if (name === "human") {
         return refuse("human seat reserved for the owner's CLI", HUMAN_ERROR);
       }
+      // A name inside a paired peer's namespace (<alias>-...) stands for that peer's seat; a local
+      // seat there would be unreachable and could be mistaken for the remote one.
+      let proxyRoute: ReturnType<typeof meshRoute> = null;
+      try {
+        proxyRoute = meshRoute(workspace, name);
+      } catch {
+        /* a broken mesh config is doctor's to report */
+      }
+      if (proxyRoute && seat !== name) {
+        return refuse("mesh proxy namespace", `the name "${name}" belongs to the paired workspace "${proxyRoute.alias}"; choose another seat name`);
+      }
       const pr = loadPolicy(workspace);
       const lead = pr.error ? undefined : pr.policy?.lead;
       if (lead && name === lead && seat !== name) {

@@ -77,11 +77,15 @@ function generateKeyPairAny(type: string): crypto.KeyPairKeyObjectResult {
   return (crypto.generateKeyPairSync as unknown as (t: string) => crypto.KeyPairKeyObjectResult)(type);
 }
 
-function canonicalJson(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+/** Deepest nesting canonicalJson accepts. Real frames are a few levels deep; a deeper value is an attack on the stack. */
+export const MAX_JSON_DEPTH = 64;
+
+function canonicalJson(v: unknown, depth = 0): string {
+  if (depth > MAX_JSON_DEPTH) throw new RangeError(`value is nested more than ${MAX_JSON_DEPTH} levels deep`);
+  if (Array.isArray(v)) return `[${v.map((x) => canonicalJson(x, depth + 1)).join(",")}]`;
   if (v && typeof v === "object") {
     const o = v as Record<string, unknown>;
-    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k], depth + 1)}`).join(",")}}`;
   }
   return JSON.stringify(v);
 }

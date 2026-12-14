@@ -31,7 +31,7 @@ import {
   requestUpdateCheck,
   type Message,
 } from "../mailbox.js";
-import { hasCap, proxyName, resolveProxy, type MeshConfig, type MeshPeer, type Op } from "./config.js";
+import { hasCap, markProxySeat, proxyName, resolveProxy, type MeshConfig, type MeshPeer, type Op } from "./config.js";
 import type { Mirror } from "./mirror.js";
 import { MeshError, type LogFn } from "./protocol.js";
 
@@ -116,8 +116,9 @@ export class RpcServer {
 
   /** The caller's own seat as a local proxy name. */
   private by(peer: MeshPeer, as: string): string {
-    const n = proxyName(peer, as, BRIDGE_SEAT);
+    const n = proxyName(peer, as, BRIDGE_SEAT, this.o.ws);
     if (!n) throw new MeshError("bad_request", "that seat name cannot be used here");
+    markProxySeat(this.o.ws, peer, n);
     return n;
   }
 

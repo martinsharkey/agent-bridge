@@ -31,6 +31,9 @@ repeated here for people reading along. Once the owner has paired a workspace:
 
 - `list_agents` shows its seats as `<alias>-<seat>`, and `status`, `list_agents` and `transcript`
   accept `peer=<alias>` to read the other workspace itself.
+- The `<alias>-` prefix belongs to the peer. A local seat may not take a name inside it (`discover`
+  refuses it), and pairing a peer is refused while a local seat already holds such a name; if a
+  collision still appears, the remote seat is the one refused, never the local seat.
 - `ask`, `send`, `reply`, `cancel`, `decide`, `interrupt`, `queue`, `queue_drop`, `queue_reorder`,
   `reload` and `update_check` work on a remote seat exactly as on a local one.
 - A `forbidden` answer is not an error to work around: the other owner has not granted that

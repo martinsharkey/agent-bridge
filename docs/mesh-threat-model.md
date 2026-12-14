@@ -57,8 +57,8 @@ verify and encrypt. The OpenSSL PQC modules are not claimed to be FIPS 140 valid
 | Replay | Resend a captured frame or message | Per-peer sequence, timestamp window, bounded persisted dedupe by message id. | 3 |
 | Revoked or removed peer | Keep a live link | Revoke closes live links and removes the key from the allowlist. | 2, 4 |
 | Compromised paired peer | Send hostile instructions or control requests | Default-deny capability list per peer. Receiving workspace's own policy still decides (lead, interruptibleBy, needs, ownerOnly, workers.files, main-checkout git guard). Everything audited on both sides. Messages carry a `via` mesh marker. Residual risk, see below. | 5, 6 |
-| Impersonation of a local seat or the human | A remote message claims `from: human` or a local seat | `from` is always rewritten to the peer's proxy name. Names that collide with local seats or `human` are refused at config load. | 1, 5 |
-| Resource exhaustion | Oversize frames, floods, RPC storms | Frame size cap, per-peer rate limit, in-flight RPC cap, bounded replay cache, connection caps. | 3 |
+| Impersonation of a local seat or the human | A remote message claims `from: human` or a local seat | `from` is always rewritten to the peer's proxy name. `human` and the bridge's own name are refused. A name that is already a real local seat (a seat record not marked `mesh:`) is refused at call time, in mirror and in presence; adding or re-mapping a peer is refused while it would claim such a name or another peer's. `discover` refuses a local seat name inside a paired peer's namespace. | 1, 5 |
+| Resource exhaustion | Oversize frames, floods, RPC storms, deeply nested JSON | Frame size cap, per-peer rate limit, in-flight RPC cap, bounded replay cache, connection caps. Nesting depth is capped at 64 before any signature work, and a frame that fails to process closes only its own link. A frame too large to send is refused before it takes a sequence number; an oversized result is answered with a short error. | 3 |
 | Local attacker with file access | Read or replace the identity key | File mode 0600, ownership check at load, refuse to start otherwise. Same trust as the mailbox files themselves. | 2 |
 | Log leakage | Secrets in logs | Structured logs, never keys, pairing secrets, bodies. Fingerprints only. | 7 |
 
@@ -71,7 +71,9 @@ verify and encrypt. The OpenSSL PQC modules are not claimed to be FIPS 140 valid
 3. **A compromised paired peer** with full capabilities can act as the proxy seat it is mapped to.
    If that proxy seat is the receiving workspace's `lead`, it has lead power there. The owner
    controls this by choosing which seat names `policy.json` makes lead and the `caps` per peer, and
-   can revoke at any time. A new peer gets only `message`, `list_agents` and `status`.
+   can revoke at any time. A new peer gets only `message`, `list_agents` and `status`. A policy name
+   such as `lead: "alpha-zoo"` that has no local seat record is read as the remote seat, on purpose;
+   once a real local seat of that name exists, the remote caller is refused instead.
 4. **Prompt injection by a paired peer.** Peer text reaches local agents. Mitigated by pairing,
    signing, the receiver's policy refusals and a visible `via` marker, not eliminated.
 5. **Bootstrap availability.** First contact over the internet depends on the community-run
@@ -91,7 +93,7 @@ verify and encrypt. The OpenSSL PQC modules are not claimed to be FIPS 140 valid
    LAN-only setting (`agent-bridge mesh set wan.enabled false`) nothing leaves the network.
 10. **A cancel for a peer that is offline is local only.** The local request is cancelled at once
     and `remoteError` says the peer was not told; a message not yet delivered is dropped from the
-    queue and never sent. The queue keeps a message for at most 7 days.
+    queue and never sent. The queue keeps a message for at most 7 days; the age and the peer's `forwardBroadcasts` setting are re-checked at the moment of sending, so a broadcast switched off or a message past the limit is dropped, not delivered late.
 11. **Windows.** mDNS binds the multicast address with one interface address; where that is not
     possible the gateway falls back to the subnet scan or a fixed `lan-address`.
 12. **Transport settings apply at the next gateway start** (`lan.*`, `wan.*`). Peers, caps and

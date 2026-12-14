@@ -27,7 +27,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { BRIDGE_SEAT, allMessages, bridgeNotice, bridgeRoot, sendMessage, type Message } from "../mailbox.js";
-import { meshDir, proxyName, resolveProxy, writePrivate, type MeshConfig, type MeshPeer } from "./config.js";
+import { markProxySeat, meshDir, proxyName, resolveProxy, writePrivate, type MeshConfig, type MeshPeer } from "./config.js";
 import { MeshError, type Link, type LogFn } from "./protocol.js";
 
 const ID = z.string().regex(/^[A-Za-z0-9-]{8,64}$/);
@@ -221,6 +221,26 @@ export class Mirror {
           this.opts.log("info", "mirror.dropped_withdrawn", { peer: alias, id: msg.id });
           continue;
         }
+        // The owner's settings are checked again at the moment of sending, not only when the
+        // message was queued: a broadcast the owner has since switched off, or a message that
+        // waited out the queue limit while the peer was away, is dropped, not delivered late.
+        if (msg.to === "*" && !peer.forwardBroadcasts) {
+          this.finish(alias, q, msg);
+          this.opts.log("info", "mirror.dropped_broadcasts_off", { peer: alias, id: msg.id });
+          continue;
+        }
+        if (this.expired(msg)) {
+          this.finish(alias, q, msg);
+          if (msg.to !== "*") {
+            try {
+              bridgeNotice(this.opts.ws, msg.from, `mesh: your message ${msg.id} to ${msg.to} was not delivered: it waited more than 7 days for ${alias} to be reachable`, { subject: "mesh", replyTo: msg.id });
+            } catch {
+              /* the sender may not be addressable; the log has it */
+            }
+          }
+          this.opts.log("info", "mirror.dropped_expired", { peer: alias, id: msg.id });
+          continue;
+        }
         const remote = msg.to === "*" ? "*" : resolveProxy(cfg, msg.to)?.seat;
         if (!remote) {
           q.shift();
@@ -261,6 +281,13 @@ export class Mirror {
     }
   }
 
+  /** True when the message is older than the queue limit (by its own timestamp, else its file's). */
+  private expired(msg: Message): boolean {
+    const at = Date.parse(String((msg as { ts?: unknown }).ts ?? ""));
+    const stamp = Number.isFinite(at) ? at : Number((this.files.get(msg.id) ?? "").slice(0, 15));
+    return Number.isFinite(stamp) && stamp < this.now() - QUEUE_TTL_MS;
+  }
+
   /** True when the queued message's file is gone or the message was cancelled since it was queued. */
   private withdrawn(msg: Message): boolean {
     const file = this.files.get(msg.id);
@@ -285,7 +312,7 @@ export class Mirror {
   /** The peer's workspace refused our message by policy: answer the sender as the addressee would. */
   private relayRefusal(cfg: MeshConfig, peer: MeshPeer, msg: Message, body: string): void {
     try {
-      const addressee = msg.to === "*" ? proxyName(peer, "agent-bridge", BRIDGE_SEAT) : msg.to;
+      const addressee = msg.to === "*" ? proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws) : msg.to;
       if (!addressee) return;
       sendMessage(this.opts.ws, addressee, msg.from, body, { replyTo: msg.id, subject: "refused", via: `mesh:${peer.alias}`, generatedBy: `mesh:${peer.alias}` });
     } catch (e) {
@@ -322,7 +349,7 @@ export class Mirror {
 
     const bridge = a.from === BRIDGE_SEAT;
     let from: string | null;
-    if (!bridge) from = proxyName(peer, a.from, BRIDGE_SEAT);
+    if (!bridge) from = proxyName(peer, a.from, BRIDGE_SEAT, this.opts.ws);
     else {
       // A bridge-generated reply (CANCELLED, a refusal notice): attribute it to the proxy seat
       // the original request was addressed to, so a waiting ask() resolves; never to a local seat.
@@ -334,11 +361,12 @@ export class Mirror {
           return { delivered: true, duplicate: true }; // we cancelled it ourselves and already told the sender
         }
         from = orig.to;
-      } else from = proxyName(peer, "agent-bridge", BRIDGE_SEAT);
+      } else from = proxyName(peer, "agent-bridge", BRIDGE_SEAT, this.opts.ws);
     }
     if (!from) throw new MeshError("bad_request", "that sender name cannot be mirrored here");
 
     const via = `mesh:${peer.alias}`;
+    markProxySeat(this.opts.ws, peer, from);
     const sent = sendMessage(this.opts.ws, from, a.to, a.body, {
       ...(a.subject ? { subject: a.subject } : {}),
       ...(a.replyTo ? { replyTo: a.replyTo } : {}),

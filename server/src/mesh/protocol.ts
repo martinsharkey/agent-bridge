@@ -21,6 +21,7 @@
 import * as crypto from "node:crypto";
 import { z } from "zod";
 import type { AuthedSession, FrameConn } from "./channel.js";
+import { MAX_FRAME_BYTES } from "./channel.js";
 import { canonicalJson, verifyHybrid, type HybridSignature, type Identity } from "./identity.js";
 import type { MeshPeer } from "./config.js";
 
@@ -94,7 +95,10 @@ export class Link {
     this.rate = opts.ratePerSec ?? 50;
     this.tokens = this.rate * 2;
     this.tokenAt = this.now();
-    this.conn.setHandler((f) => void this.onFrame(f));
+    this.conn.setHandler((f) => {
+      // One bad frame closes this link only; it must never escape as an unhandled rejection.
+      this.onFrame(f).catch((e) => this.violation("frame could not be processed", { error: e instanceof Error ? e.message : String(e) }));
+    });
     this.conn.onClose(() => this.teardown("connection closed"));
   }
 
@@ -131,10 +135,15 @@ export class Link {
   // --- sending ---------------------------------------------------------------
 
   private signed(body: Record<string, unknown>): Record<string, unknown> {
-    const seq = ++this.sendSeq;
+    // The sequence number is only consumed by a frame that can actually be sent: the receiver
+    // requires every number in order, so one oversized frame must not leave a gap.
+    const seq = this.sendSeq + 1;
     const frame = { ...body, seq, ts: this.now() };
     const sig = this.identity.sign("frame", Buffer.from(canonicalJson({ sid: this.sid, ...frame }), "utf8"));
-    return { ...frame, sig };
+    const signed = { ...frame, sig };
+    if (Buffer.byteLength(JSON.stringify(signed), "utf8") > MAX_FRAME_BYTES) throw new MeshError("bad_request", "the message is too large to send over the mesh");
+    this.sendSeq = seq;
+    return signed;
   }
 
   /** Ask the peer to run `op`. Rejects with a MeshError on refusal, failure, timeout or close. */
@@ -161,8 +170,12 @@ export class Link {
     try {
       if (outcome.ok) this.conn.send(this.signed({ t: "res", id, ok: true, result: outcome.result ?? null }));
       else this.conn.send(this.signed({ t: "res", id, ok: false, error: { code: outcome.code, message: outcome.message.slice(0, 500) } }));
-    } catch {
-      /* the link is going down; the caller's timeout covers it */
+    } catch (e) {
+      if (outcome.ok && e instanceof MeshError && e.code === "bad_request") {
+        // The result does not fit in a frame: say so, so the caller does not wait for its timeout.
+        this.reply(id, { ok: false, code: "failed", message: "the result is too large to return" });
+      }
+      /* otherwise the link is going down; the caller's timeout covers it */
     }
   }
 

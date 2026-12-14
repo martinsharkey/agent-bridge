@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { bridgeRoot } from "../mailbox.js";
+import { bridgeRoot, heartbeat } from "../mailbox.js";
 import { withLock } from "../chain.js";
 
 export const CONFIG_VERSION = 1;
@@ -236,12 +236,49 @@ export function hasCap(peer: MeshPeer, op: Op): boolean {
   return peer.caps.includes("*") || peer.caps.includes(op);
 }
 
-/** The local seat name for one of a peer's seats, or null when that name is not a valid seat name. */
-export function proxyName(peer: MeshPeer, remoteSeat: string, bridgeSeat: string): string | null {
+/**
+ * The names of this workspace's own seats: every seat record whose host is not a mesh proxy. A
+ * remote seat must never take one of these names, or its calls would carry that seat's authority.
+ * A name that only the policy mentions (for example a lead of "alpha-zoo" the owner set on purpose
+ * to make a remote seat the lead) has no seat record, so it is not a local seat and stays usable.
+ */
+export function realLocalSeats(ws: string): Set<string> {
+  const out = new Set<string>();
+  try {
+    const dir = path.join(bridgeRoot(ws), "agents");
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".json") || f.endsWith(".acked.json")) continue;
+      try {
+        const a = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as { name?: unknown; host?: unknown };
+        if (typeof a.name === "string" && !(typeof a.host === "string" && a.host.startsWith("mesh:"))) out.add(a.name);
+      } catch {
+        /* a stray file is not a seat */
+      }
+    }
+  } catch {
+    /* no agents folder yet: no seats */
+  }
+  return out;
+}
+
+/**
+ * The local seat name for one of a peer's seats, or null when that name is not a valid seat name,
+ * is reserved, or (when `ws` is given) is already one of this workspace's own seats.
+ */
+export function proxyName(peer: MeshPeer, remoteSeat: string, bridgeSeat: string, ws?: string): string | null {
   if (!SEAT_RE.test(remoteSeat)) return null;
   const name = peer.seats?.[remoteSeat] ?? `${peer.alias}-${remoteSeat}`;
   if (!SEAT_RE.test(name) || name === "human" || name === bridgeSeat) return null;
+  if (ws !== undefined && realLocalSeats(ws).has(name)) return null;
   return name;
+}
+
+/**
+ * Record a proxy seat as such (host `mesh:<alias>`), so realLocalSeats never mistakes the seat a
+ * peer's message created for one of this workspace's own.
+ */
+export function markProxySeat(ws: string, peer: MeshPeer, name: string): void {
+  heartbeat(ws, name, { host: `mesh:${peer.alias}` });
 }
 
 /** Which peer and remote seat a local seat name stands for, or null when it is a plain local seat. */
@@ -276,9 +313,37 @@ export function updateConfig(ws: string, fn: (cfg: MeshConfig) => MeshConfig): M
     const cur = loadConfig(ws);
     if (!cur) throw new Error("this workspace has no mesh config; run `agent-bridge mesh init` first");
     const next = fn(structuredClone(cur));
+    assertNoSeatCollisions(ws, cur, next);
     saveConfig(ws, next);
     return next;
   });
+}
+
+/**
+ * A peer that is new or whose seat names changed must not claim a name this workspace's own seats
+ * already hold: a local seat called `alpha-zoo` and a peer `alpha` whose caller `zoo` becomes the
+ * same name would let the remote caller act with the local seat's authority. Unchanged peers are
+ * not re-checked, so an unrelated change (revoke, caps) is never blocked by an older collision.
+ */
+export function assertNoSeatCollisions(ws: string, before: MeshConfig, after: MeshConfig): void {
+  const real = realLocalSeats(ws);
+  const was = new Map(before.peers.map((p) => [p.alias, JSON.stringify([p.alias, p.seats ?? null])]));
+  const unchanged = (p: MeshPeer) => was.get(p.alias) === JSON.stringify([p.alias, p.seats ?? null]);
+  const mapped = new Map<string, string>();
+  for (const peer of after.peers) if (unchanged(peer)) for (const local of Object.values(peer.seats ?? {})) mapped.set(local, peer.alias);
+  for (const peer of after.peers) {
+    if (unchanged(peer)) continue;
+    for (const name of real) {
+      if (name.startsWith(`${peer.alias}-`)) throw new Error(`peer alias "${peer.alias}": this workspace already has a seat named "${name}", which a remote seat could take over; rename that seat or choose another alias`);
+    }
+    for (const [remote, local] of Object.entries(peer.seats ?? {})) {
+      if (real.has(local)) throw new Error(`peer ${peer.alias}: seats["${remote}"] maps to "${local}", which is already a seat of this workspace`);
+      const other = mapped.get(local);
+      if (other) throw new Error(`peer ${peer.alias}: seats["${remote}"] maps to "${local}", which peer ${other} already uses`);
+      if (after.peers.some((q) => q.alias !== peer.alias && local.startsWith(`${q.alias}-`))) throw new Error(`peer ${peer.alias}: seats["${remote}"] maps to "${local}", inside another peer's namespace`);
+      mapped.set(local, peer.alias);
+    }
+  }
 }
 
 /** Parse a caps argument: `all`, `none`, or a comma list of ops. */
