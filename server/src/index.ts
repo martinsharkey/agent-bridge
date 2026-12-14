@@ -55,6 +55,7 @@ import {
   ask,
   replyTo,
   transcript,
+  allMessages,
   cancelRequest,
   decideApproval,
   approvalHash,
@@ -86,6 +87,8 @@ import { buildResume, readForResume, BRIDGE_SEAT } from "./resume.js";
 import * as fs from "node:fs";
 import { detectAncestry, readExtension, attributeClient, claudeCodeModel, codexModel, type ExtensionInfo } from "./host.js";
 import { lookupIntegration } from "./lookup-integration.js";
+import { buildInstructions } from "./instructions.js";
+import { describeMeshError, meshCall, meshRoute, meshSummary, requirePeer } from "./mesh/client.js";
 
 export * from "./mailbox.js";
 
@@ -221,13 +224,12 @@ export function serverVersion(): string {
 const server = new McpServer(
   { name: "mcp-agent-bridge", version: SERVER_VERSION },
   {
-    instructions:
-      "agent-bridge connects the agents working in this workspace. Call 'whoami' to learn which seat, " +
-      "product and model you are. Every message you receive is marked addressedTo 'you' or 'all seats' " +
-      "and forYou true or false: act only on messages that are for you, treat broadcasts as information, " +
-      "and never act, sign or record anything under another seat's name.",
+    // What an agent is told on first contact: see instructions.ts.
+    instructions: buildInstructions(workspace),
   }
 );
+
+const PEER_PARAM = z.string().optional().describe("Alias of a paired workspace (agent-bridge mesh peers). Omit to act on this workspace.");
 
 server.registerTool(
   "discover",
@@ -390,10 +392,11 @@ server.registerTool(
   "send",
   {
     description:
-      "Send a message to another agent in this workspace (or '*' to broadcast). Returns the message id. " +
-      "Address a request to the one seat that should act on it: a broadcast reaches every seat as information only.",
+      "Send a message to another agent (or '*' to broadcast) without waiting for an answer. Returns the message id; the answer, if any, arrives in your inbox (read_inbox / wait_for_messages). " +
+      "Use ask when you need the answer now. Address a request to the one seat that should act on it: a broadcast reaches every seat as information only. " +
+      "A seat of a paired workspace is '<alias>-<seat>' (list_agents shows them).",
     inputSchema: {
-      to: z.string().describe("Recipient agent name (e.g. 'claude', 'zoo', 'bob') or '*' for all agents"),
+      to: z.string().describe("Recipient seat name as list_agents shows it (e.g. 'claude', 'zoo', 'bob'; '<alias>-<seat>' for a paired workspace's seat) or '*' for all local seats"),
       body: z.string().describe("Message text"),
       subject: z.string().optional().describe("Optional short subject"),
       needs: z
@@ -416,8 +419,8 @@ server.registerTool(
   "read_inbox",
   {
     description:
-      "Return unread messages for this agent without waiting, with who you are. Each message says whether it " +
-      "was sent to you (forYou: true) or broadcast to all seats (information only). Set ack=true to mark them read.",
+      "Return unread messages for this agent without waiting, with who you are. Call it at the start of a session and after each task: nothing reaches you unless you read, or your host wakes you. " +
+      "Each message says whether it was sent to you (forYou: true, act on it, then reply) or broadcast to all seats (information only). Set ack=true to mark them read.",
     inputSchema: { ack: z.boolean().optional().describe("Mark returned messages as read (default true)") },
   },
   async ({ ack }) => {
@@ -435,7 +438,7 @@ server.registerTool(
   {
     description:
       "Block until at least one unread message arrives for this agent (returned and marked read) or the timeout " +
-      "passes (no messages). Returns who you are and each message marked as sent to you or broadcast. Use this to listen.",
+      "passes (no messages). Returns who you are and each message marked as sent to you or broadcast. Use this to listen when you are idle and expect work; answer requests with reply.",
     inputSchema: {
       timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_S).optional().describe("Maximum seconds to wait (default 300)"),
     },
@@ -454,7 +457,8 @@ server.registerTool(
   "ask",
   {
     description:
-      "Send a message to one agent and wait for its reply (synchronous). Returns {sent, reply}; reply is null on timeout and the request stays in the recipient's inbox.",
+      "Send a request to one agent and wait for its reply (synchronous). Returns {sent, reply}; reply is null on timeout and the request stays in the recipient's inbox, so the answer can still arrive later in yours. " +
+      "Works on a paired workspace's seat ('<alias>-<seat>') too.",
     inputSchema: {
       to: z.string().describe("Recipient agent name"),
       body: z.string().describe("Request text"),
@@ -480,7 +484,8 @@ server.registerTool(
 server.registerTool(
   "reply",
   {
-    description: "Reply to a received message by id; the reply is linked to it so a waiting 'ask' returns it.",
+    description:
+      "Answer a request you received, by its message id. Do this for every request you act on: the reply is linked to it so the sender's waiting 'ask' returns it, and without one the sender waits until it times out.",
     inputSchema: {
       messageId: z.string().describe("Id of the message being answered"),
       body: z.string().describe("Reply text"),
@@ -515,7 +520,17 @@ server.registerTool(
   async ({ messageId, reason }) => {
     try {
       const identity = requireSeat();
-      return ok(cancelRequest(workspace, identity, messageId, reason));
+      const local = cancelRequest(workspace, identity, messageId, reason);
+      // A request to a seat of a paired workspace is cancelled there too. The local
+      // cancel stands even when the peer cannot be reached; the result says so.
+      const route = meshRoute(workspace, local.message.to);
+      if (!route) return ok(local);
+      try {
+        const remote = await meshCall(workspace, route.alias, "cancel", { as: identity, id: messageId, ...(reason ? { reason: reason.slice(0, 500) } : {}) });
+        return ok({ ...local, remote });
+      } catch (e) {
+        return ok({ ...local, remoteError: describeMeshError(e), note: `cancelled here; ${route.alias} could not be told, so it may still act on the request` });
+      }
     } catch (e) {
       return fail(e);
     }
@@ -543,6 +558,10 @@ server.registerTool(
   async ({ requestId, decision, reason, approvalHash }) => {
     try {
       const identity = requireSeat();
+      // A request that was sent to a paired workspace's seat is decided there.
+      const sent = allMessages(workspace).find((m) => m.id === requestId);
+      const route = sent ? meshRoute(workspace, sent.to) : null;
+      if (route) return ok(await meshCall(workspace, route.alias, "decide", { as: identity, id: requestId, decision, hash: approvalHash, ...(reason ? { reason: reason.slice(0, 4000) } : {}) }));
       return ok(decideApproval(workspace, identity, requestId, decision, approvalHash, reason));
     } catch (e) {
       return fail(e);
@@ -570,6 +589,8 @@ server.registerTool(
   async ({ seat, reason, instruction }) => {
     try {
       const identity = requireSeat();
+      const route = meshRoute(workspace, seat);
+      if (route) return ok(await meshCall(workspace, route.alias, "interrupt", { as: identity, seat: route.seat, ...(reason ? { reason } : {}), ...(instruction ? { instruction } : {}) }));
       return ok(interruptSeat(workspace, identity, seat, reason ?? "interrupted", instruction ?? ""));
     } catch (e) {
       return fail(e);
@@ -594,6 +615,8 @@ server.registerTool(
   async ({ seat, reason }) => {
     try {
       const identity = requireSeat();
+      const route = meshRoute(workspace, seat);
+      if (route) return ok(await meshCall(workspace, route.alias, "reload", { as: identity, seat: route.seat, ...(reason ? { reason } : {}) }));
       return ok(reloadSeat(workspace, identity, seat, reason ?? "reload requested over the bridge"));
     } catch (e) {
       return fail(e);
@@ -613,12 +636,14 @@ server.registerTool(
       "One plain per-machine agent-bridge status report: the installed server version and this workspace's runtime version, the last update check and its result, " +
       "whether an update check is waiting, each seat's doorbell state, and the policy lead with the approved rulebook's hash. " +
       "A lead relays this to the owner; nothing here changes anything.",
-    inputSchema: {},
+    inputSchema: { peer: PEER_PARAM },
   },
-  async () => {
+  async ({ peer }) => {
     try {
       requireSeat();
-      return ok(bridgeStatus(workspace));
+      if (peer) return ok(await meshCall(workspace, requirePeer(workspace, peer), "status", {}));
+      const mesh = meshSummary(workspace);
+      return ok(mesh ? { ...bridgeStatus(workspace), mesh } : bridgeStatus(workspace));
     } catch (e) {
       return fail(e);
     }
@@ -635,11 +660,12 @@ server.registerTool(
       "Request an agent-bridge update check now (lead or human seat only, audited), instead of waiting for the 6-hour timer or a command-palette click. " +
       "The doorbell runs one forced check on its next tick and the result (staged, applied, deferred or failed) is broadcast as usual. " +
       "A check already waiting or running is not started twice.",
-    inputSchema: {},
+    inputSchema: { peer: PEER_PARAM },
   },
-  async () => {
+  async ({ peer }) => {
     try {
       const identity = requireSeat();
+      if (peer) return ok(await meshCall(workspace, requirePeer(workspace, peer), "update_check", { as: identity }));
       return ok(requestUpdateCheck(workspace, identity));
     } catch (e) {
       return fail(e);
@@ -660,6 +686,8 @@ server.registerTool(
   async ({ seat }) => {
     try {
       const identity = requireSeat();
+      const route = meshRoute(workspace, seat);
+      if (route) return ok(await meshCall(workspace, route.alias, "queue", { as: identity, seat: route.seat }));
       return ok(listQueue(workspace, identity, seat));
     } catch (e) {
       return fail(e);
@@ -683,6 +711,8 @@ server.registerTool(
   async ({ seat, messageId, reason }) => {
     try {
       const identity = requireSeat();
+      const route = meshRoute(workspace, seat);
+      if (route) return ok(await meshCall(workspace, route.alias, "queue_drop", { as: identity, seat: route.seat, id: messageId, ...(reason ? { reason: reason.slice(0, 500) } : {}) }));
       return ok(dropQueued(workspace, identity, seat, messageId, reason ?? "dropped from the queue"));
     } catch (e) {
       return fail(e);
@@ -705,6 +735,8 @@ server.registerTool(
   async ({ seat, messageId, before }) => {
     try {
       const identity = requireSeat();
+      const route = meshRoute(workspace, seat);
+      if (route) return ok(await meshCall(workspace, route.alias, "queue_reorder", { as: identity, seat: route.seat, id: messageId, ...(before ? { before } : {}) }));
       return ok(reorderQueue(workspace, identity, seat, messageId, before));
     } catch (e) {
       return fail(e);
@@ -714,9 +746,15 @@ server.registerTool(
 
 server.registerTool(
   "list_agents",
-  { description: "List agents that have used this workspace's mailbox, with last-seen time.", inputSchema: {} },
-  async () => {
+  {
+    description:
+      "List agents that have used this workspace's mailbox, with last-seen time. Seats of paired workspaces appear here as '<alias>-<seat>'. " +
+      "Set peer to list a paired workspace's own seats instead.",
+    inputSchema: { peer: PEER_PARAM },
+  },
+  async ({ peer }) => {
     try {
+      if (peer) return ok(await meshCall(workspace, requirePeer(workspace, peer), "list_agents", {}));
       return ok(listAgents(workspace));
     } catch (e) {
       return fail(e);
@@ -727,11 +765,14 @@ server.registerTool(
 server.registerTool(
   "transcript",
   {
-    description: "Return the most recent messages in this workspace's mailbox (all agents).",
-    inputSchema: { limit: z.number().int().min(1).max(500).optional().describe("Number of messages (default 50)") },
+    description:
+      "Return the most recent messages in this workspace's mailbox (all agents). " +
+      "Set peer to read what a paired workspace has exchanged with you (only that; at most 200).",
+    inputSchema: { limit: z.number().int().min(1).max(500).optional().describe("Number of messages (default 50)"), peer: PEER_PARAM },
   },
-  async ({ limit }) => {
+  async ({ limit, peer }) => {
     try {
+      if (peer) return ok(await meshCall(workspace, requirePeer(workspace, peer), "transcript", { limit: Math.min(limit ?? 50, 200) }));
       return ok(transcript(workspace, limit ?? 50));
     } catch (e) {
       return fail(e);

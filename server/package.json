@@ -1,6 +1,7 @@
 {
   "name": "agent-bridge-server",
   "version": "0.7.12",
+  "license": "Apache-2.0",
   "description": "Workspace-scoped agent mailbox exposed as an MCP stdio server",
   "type": "module",
   "engines": {
@@ -16,6 +17,11 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "hyperdht": "^6.37.0",
     "typescript": "^5.5.0"
+  },
+  "optionalDependencies": {
+    "hyperswarm": "^4.17.2",
+    "multicast-dns": "^7.2.5"
   }
 }

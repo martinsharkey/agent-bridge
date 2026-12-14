@@ -81,10 +81,15 @@ function guideText(ws, catalog, installed) {
   lines.push("");
   lines.push("### agent-bridge — the mailbox you are reading this through");
   lines.push("");
-  lines.push("- **Prompt another seat:** `ask <seat> \"<request>\"` (waits for the reply) or `send` (fire and forget).");
+  lines.push("- **Start of a session:** `whoami` (your seat), `list_agents` (who is here and alive), then `read_inbox`. Nothing interrupts you unless your host wakes you, so read your inbox at the start and after every task, or `wait_for_messages` when you are idle and expect work.");
+  lines.push("- **Prompt another seat:** `ask <seat> \"<request>\"` (waits for the reply) or `send` (fire and forget). Address a request to the one seat that should act; a broadcast (`*`) is information only.");
+  lines.push("- **Answer a request:** act only on messages marked `forYou`, then `reply <messageId> \"<result>\"`. Without a reply the sender waits until it times out.");
+  lines.push("- **Cancel** a request you sent: `cancel <messageId>`.");
   lines.push("- **Decide a worker's pending approval:** `decide <requestId> approve|reject <hash> [reason]` (the lead or the issuer). On a reject of a tool/command/use_mcp_server prompt, the reason is delivered to the worker as the rejection's feedback; otherwise it is journaled only.");
-  lines.push("- **Interrupt a worker or control its queue:** `interrupt <seat>`, `queue <seat>`, `queue-drop`, `queue-reorder`.");
+  lines.push("- **Interrupt a worker or control its queue (lead):** `interrupt <seat>`, `queue <seat>`, `queue-drop`, `queue-reorder`.");
   lines.push("- **Status:** `agents` (who is live), `inbox` (your unread), `doctor` (the whole install's health), `audit verify`.");
+  lines.push("- **Keep your place across reloads:** `note` (a decision, promise or blocker) and `resume` (your open goals).");
+  lines.push("- **Other workspaces:** when the owner has paired workspaces (`agent-bridge mesh peers`), their seats are `<alias>-<seat>` in `list_agents`, and every tool above works on them; `status`, `list_agents` and `transcript` take `peer=<alias>`. A `forbidden` answer means that workspace's owner has not granted the operation: report it. Pairing is an owner command (`agent-bridge mesh`, see docs/mesh.md), not a tool.");
   lines.push("- Broadcasts are information only; act on the messages sent to your seat.");
   lines.push("");
   lines.push("## The rules");

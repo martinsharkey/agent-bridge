@@ -35,6 +35,9 @@ const HOME_DIR = path.resolve(process.env.AGENT_BRIDGE_HOME || path.dirname(file
 const argv = process.argv.slice(2);
 const wsFlag = argv.indexOf("--workspace");
 const explicitWs = wsFlag >= 0 ? argv.splice(wsFlag, 2)[1] : undefined;
+// Mesh: --peer <alias> sends status / agents / transcript / update-check to a paired workspace.
+const peerFlag = argv.indexOf("--peer");
+const explicitPeer = peerFlag >= 0 ? argv.splice(peerFlag, 2)[1] : undefined;
 const [cmd, a1, a2, a3] = argv;
 
 function workspace() {
@@ -978,6 +981,26 @@ function replyHeld(seat, replyToId) {
 const heldReplyFilter = (seat) => (m) =>
   !m.replyTo || ALERT_SUBJECT.test(m.subject ?? "") || !replyHeld(seat, m.replyTo);
 
+// Mesh: a seat name that stands for a paired workspace's seat is routed through the
+// mesh gateway. Loaded lazily; a workspace that never ran `mesh init` costs one stat.
+async function meshRoute(name) {
+  if (!fs.existsSync(path.join(ws, ".agent-bridge", "mesh", "config.json"))) return null;
+  return (await import(pathToFileURL(path.join(HOME_DIR, "server/build/mesh/client.js")).href)).meshRoute(ws, name);
+}
+async function meshCall(alias, op, args) {
+  const client = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mesh/client.js")).href);
+  return client.meshCall(ws, client.requirePeer(ws, alias), op, args);
+}
+const meshErr = (e) => (e && e.code && e.name === "MeshError" ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
+async function meshCallOrExit(alias, op, args) {
+  try {
+    return await meshCall(alias, op, args);
+  } catch (e) {
+    console.error(`agent-bridge: ${meshErr(e)}`);
+    process.exit(1);
+  }
+}
+
 // #49: ask must not return on the first alert. While waiting for the reply
 // (the message whose replyTo is the request id), every other unread message —
 // an approval alert, a forwarded question, anything — is printed to stderr
@@ -1049,7 +1072,18 @@ if (cmd === "ask") {
 // human seat, so the person at the terminal can cancel any request.
 else if (cmd === "cancel") {
   const seat = me || mb.HUMAN_SEAT;
-  out(mb.cancelRequest(ws, seat, a1, trailing(2).join(" ") || "cancelled by requester"));
+  const reason = trailing(2).join(" ") || "cancelled by requester";
+  const local = mb.cancelRequest(ws, seat, a1, reason);
+  // A request to a paired workspace's seat is cancelled there too (the local cancel stands either way).
+  const route = await meshRoute(local.message.to);
+  if (!route) out(local);
+  else {
+    try {
+      out({ ...local, remote: await meshCall(route.alias, "cancel", { as: seat, id: a1, reason: reason.slice(0, 500) }) });
+    } catch (e) {
+      out({ ...local, remoteError: meshErr(e), note: `cancelled here; ${route.alias} could not be told, so it may still act on the request` });
+    }
+  }
   process.exit(0);
 }
 // v0.6.6: decide a worker's pending approval (issuer or lead; hash-guarded).
@@ -1066,7 +1100,10 @@ else if (cmd === "decide") {
     console.error("agent-bridge: decide takes approve|reject as its second argument");
     process.exit(64);
   }
-  out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
+  const sent = mb.allMessages(ws).find((m) => m.id === a1);
+  const route = sent ? await meshRoute(sent.to) : null;
+  if (route) out(await meshCallOrExit(route.alias, "decide", { as: seat, id: a1, decision, hash, ...(reason ? { reason: reason.slice(0, 4000) } : {}) }));
+  else out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
   process.exit(0);
 }
 // v0.7.1 #88: reload a worker seat's window over the bridge (lead or human
@@ -1076,20 +1113,24 @@ else if (cmd === "decide") {
 else if (cmd === "reload") {
   const seat = me || mb.HUMAN_SEAT;
   const reason = trailing(2).join(" ") || "reload requested over the bridge";
-  out(mb.reloadSeat(ws, seat, a1, reason));
+  const route = await meshRoute(a1);
+  if (route) out(await meshCallOrExit(route.alias, "reload", { as: seat, seat: route.seat, reason: reason.slice(0, 500) }));
+  else out(mb.reloadSeat(ws, seat, a1, reason));
   process.exit(0);
 }
 // v0.7.1 #86: request an update check over the bridge (lead or human seat
 // only, audited). agent-bridge update-check
 else if (cmd === "update-check") {
   const seat = me || mb.HUMAN_SEAT;
-  out(mb.requestUpdateCheck(ws, seat));
+  if (explicitPeer) out(await meshCallOrExit(explicitPeer, "update_check", { as: seat }));
+  else out(mb.requestUpdateCheck(ws, seat));
   process.exit(0);
 }
 // v0.7.3 #86: the plain per-machine status report (any seat; pure reads).
 // agent-bridge status
 else if (cmd === "status") {
-  out(mb.bridgeStatus(ws));
+  if (explicitPeer) out(await meshCallOrExit(explicitPeer, "status", {}));
+  else out(mb.bridgeStatus(ws));
   process.exit(0);
 }
 // #59: interrupt a worker seat and control its queue. With AGENT_BRIDGE_NAME
@@ -1106,28 +1147,47 @@ else if (cmd === "interrupt") {
   const reasonPart = sep >= 0 ? rest.slice(0, sep) : rest;
   const instruction = sep >= 0 ? rest.slice(sep + 1).join(" ") : "";
   const reason = reasonPart.join(" ") || "interrupted";
-  out(mb.interruptSeat(ws, seat, a1, reason, instruction));
+  const route = await meshRoute(a1);
+  if (route) out(await meshCallOrExit(route.alias, "interrupt", { as: seat, seat: route.seat, reason: reason.slice(0, 500), ...(instruction ? { instruction } : {}) }));
+  else out(mb.interruptSeat(ws, seat, a1, reason, instruction));
   process.exit(0);
 }
 else if (cmd === "queue") {
   const seat = me || mb.HUMAN_SEAT;
-  out(mb.listQueue(ws, seat, a1));
+  const route = await meshRoute(a1);
+  if (route) out(await meshCallOrExit(route.alias, "queue", { as: seat, seat: route.seat }));
+  else out(mb.listQueue(ws, seat, a1));
   process.exit(0);
 }
 else if (cmd === "queue-drop") {
   const seat = me || mb.HUMAN_SEAT;
   const reason = trailing(3).join(" ") || "dropped from the queue";
-  out(mb.dropQueued(ws, seat, a1, a2, reason));
+  const route = await meshRoute(a1);
+  if (route) out(await meshCallOrExit(route.alias, "queue_drop", { as: seat, seat: route.seat, id: a2, reason: reason.slice(0, 500) }));
+  else out(mb.dropQueued(ws, seat, a1, a2, reason));
   process.exit(0);
 }
 else if (cmd === "queue-reorder") {
   const seat = me || mb.HUMAN_SEAT;
-  out(mb.reorderQueue(ws, seat, a1, a2, a3));
+  const route = await meshRoute(a1);
+  if (route) out(await meshCallOrExit(route.alias, "queue_reorder", { as: seat, seat: route.seat, id: a2, ...(a3 ? { before: a3 } : {}) }));
+  else out(mb.reorderQueue(ws, seat, a1, a2, a3));
   process.exit(0);
 }
+// Mesh: pair this workspace with others and run the gateway that links them. Loaded
+// only here, so no other command pays for it. See docs/mesh.md.
+else if (cmd === "mesh") {
+  const meshCli = await import(pathToFileURL(path.join(HOME_DIR, "server/build/mesh/cli.js")).href);
+  const code = await meshCli.meshCommand(ws, argv.slice(1), {
+    out: (s) => console.log(s),
+    err: (s) => console.error(s),
+    entry: path.join(HOME_DIR, "server/build/mesh/gateway-main.js"),
+  });
+  process.exit(code);
+}
 else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
-else if (cmd === "agents") out(mb.listAgents(ws));
-else if (cmd === "transcript") out(mb.transcript(ws, Number(a1 || 20)));
+else if (cmd === "agents") out(explicitPeer ? await meshCallOrExit(explicitPeer, "list_agents", {}) : mb.listAgents(ws));
+else if (cmd === "transcript") out(explicitPeer ? await meshCallOrExit(explicitPeer, "transcript", { limit: Math.min(Number(a1 || 20), 200) }) : mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
   // #140: the filter is heldReplyFilter — ONE shared filter, the same one
   // `wake` uses, so the two commands can never disagree about what counts as
@@ -1362,6 +1422,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check | status | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs | inbox | watch | wake | agents | transcript [n] | session-start | audit verify | audit tail [n] | doctor [--json] [--fix]");
   process.exit(64);
 }

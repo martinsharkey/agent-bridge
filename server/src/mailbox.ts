@@ -57,6 +57,12 @@ export interface Message {
   refusal?: boolean;
   /** Needs the sender declared for this message (F7a: policy beats brief). */
   needs?: string[];
+  /**
+   * Mesh: set when the message arrived over the agent mesh from a paired
+   * workspace, as "mesh:<peer alias>". `from` is then the peer's proxy seat
+   * name, never a local seat. Absent on every local message.
+   */
+  via?: string;
 }
 
 /**
@@ -676,7 +682,7 @@ export function sendMessage(
   from: string,
   to: string,
   body: string,
-  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string } = {}
+  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string; id?: string; via?: string; generatedBy?: string } = {}
 ): Message {
   assertName(from, "sender");
   if (to !== "*") assertName(to, "recipient");
@@ -748,7 +754,9 @@ export function sendMessage(
   }
   const fromHandle = handleFor(policy, from);
   const msg: Message = {
-    id: crypto.randomUUID(),
+    // Mesh: an inbound message from a paired peer keeps its original id, so
+    // replyTo, cancel and decide references match on both sides.
+    id: opts.id ?? crypto.randomUUID(),
     ts: new Date().toISOString(),
     from,
     to,
@@ -758,6 +766,8 @@ export function sendMessage(
     ...(fromHandle ? { fromHandle } : {}),
     ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
     ...(opts.approvalHash ? { approvalHash: opts.approvalHash } : {}),
+    ...(opts.via ? { via: opts.via } : {}),
+    ...(opts.generatedBy ? { generatedBy: opts.generatedBy } : {}),
   };
   const sent = publish(ws, msg);
   heartbeat(ws, from);
@@ -768,6 +778,26 @@ export function sendMessage(
     appendJournal(ws, to, { kind: "goal", task: sent.id, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
   }
   return sent;
+}
+
+/**
+ * Mesh: a message the bridge itself writes (a delivery-failure notice), signed
+ * as the bridge and never as a seat, like the CANCELLED reply. `replyTo` links
+ * it to the request so a waiting `ask` resolves with it.
+ */
+export function bridgeNotice(ws: string, to: string, body: string, opts: { subject?: string; replyTo?: string } = {}): Message {
+  assertName(to, "recipient");
+  ensureDirs(ws);
+  return publish(ws, {
+    id: crypto.randomUUID(),
+    ts: new Date().toISOString(),
+    from: BRIDGE_SEAT,
+    to,
+    ...(opts.subject ? { subject: opts.subject } : {}),
+    ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+    generatedBy: BRIDGE_SEAT,
+    body: body.slice(0, MAX_BODY),
+  });
 }
 
 /** Write a message file: filename sorts chronologically; id suffix keeps it unique. */

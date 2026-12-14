@@ -61,6 +61,9 @@ export { isAgentBridgeHookCommand, BRIDGE_HOOK_COMMAND_RE } from "./hook-command
 // catalogue sha256 check. corpus.ts uses only node: crypto/fs/path (no SDK),
 // so doctor still loads in a tree without server/node_modules.
 import { loadCorpusIndex, profileCorpusRoots, profileHasSourceLibrary } from "./source-library/corpus.js";
+// The mesh config and gateway heartbeat: both modules import nothing network-related.
+import { configFile as meshConfigFile, loadConfig as loadMeshConfig, type MeshConfig } from "./mesh/config.js";
+import { gatewayRunning } from "./mesh/client.js";
 export { profileCorpusRoots, profileHasSourceLibrary };
 
 export type CheckStatus = "OK" | "WARN" | "FAIL";
@@ -1355,6 +1358,34 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
   return ok("registry-servers", `${wanted.length} profile registry server(s) registered in the host MCP configs: ${wanted.join(", ")}`);
 }
 
+/**
+ * The agent mesh (docs/mesh.md): only for a workspace that ran `agent-bridge mesh init`
+ * (no config, no row). The config must validate; Node must be new enough for the
+ * post-quantum TLS group; a paired peer with no gateway running is a WARN.
+ */
+export function checkMesh(ws: string): CheckResult {
+  const file = meshConfigFile(ws);
+  let cfg: MeshConfig | null;
+  try {
+    cfg = loadMeshConfig(ws);
+  } catch (e) {
+    return fail("mesh", `the mesh config is invalid (${(e as Error).message})`, `fix or delete ${file}, then run agent-bridge mesh init`);
+  }
+  if (!cfg) return fail("mesh", "the mesh config is unreadable", `delete ${file}, then run agent-bridge mesh init`);
+  if (!cfg.enabled) return ok("mesh", "the mesh is disabled in this workspace");
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 24 || (major === 24 && minor < 7)) {
+    return fail("mesh", `Node ${process.versions.node} cannot negotiate X25519MLKEM768; the gateway refuses to start`, "install Node 24.7 or newer");
+  }
+  if (cfg.peers.length === 0) return ok("mesh", `alias ${cfg.alias}; no peers paired yet`);
+  const gw = gatewayRunning(ws);
+  if (!gw) {
+    return warn("mesh", `${cfg.peers.length} peer(s) paired (${cfg.peers.map((p) => p.alias).join(", ")}) but the gateway is not running`, "agent-bridge mesh start --detach");
+  }
+  const links = Object.entries(gw.links).map(([a, l]) => `${a}:${l.state}`).join(", ");
+  return ok("mesh", `alias ${cfg.alias}; gateway pid ${gw.pid}; links ${links || "none"}`);
+}
+
 export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
   // #79 fix 4: the system-tools check runs only for the tools the workspace's
   // profile opted into (`workspace_tools`), through the injected
@@ -1416,6 +1447,8 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     // (the bridge lead's condition 1, like stage 1's no-pins system-tools
     // omission).
     ...(profileHasSourceLibrary(ws) ? [checkSourceLibrary(ws)] : []),
+    // The agent mesh: a row only for a workspace that set it up.
+    ...(fs.existsSync(meshConfigFile(ws)) ? [checkMesh(ws)] : []),
   ];
   const anyFail = checks.some((c) => c.status === "FAIL");
   return { checks, anyFail, exitCode: anyFail ? 1 : 0 };
