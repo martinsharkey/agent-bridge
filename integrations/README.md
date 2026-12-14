@@ -3,12 +3,15 @@
 This directory holds the integration bundles that ship with the agent-bridge
 extension: per-vendor READMEs (how each agent is onboarded) and, for hosts
 with a bundle, the `install.json` manifest the extension installs into a
-workspace (modes, rules, skills, MCP timeout).
+workspace (modes, rules, skills, MCP timeout, and for the board and creative-writing bundles `configKeys`, documents and `policyKeys`).
 
-**Opt-in per workspace (v0.6.6, the owner's decision of 2026-10-30).** A bundle
-installs into a workspace only when that workspace's `.workspace-profile.json`
-lists it (`bundles: ["ibm-bob"]`, or `workspace_tools: ["backlog.md"]` for the
-board bundle). A file, mode or config key the owner deletes stays deleted —
+**Which bundles install.** The `backlog-md` board bundle installs by default
+on `agent-bridge init` and `doctor --fix` (`backlog.md` is `default: true` in
+`registry/tools.json`); a workspace opts out with `{ "id": "backlog.md",
+"optOut": true }` in `workspace_tools`. Other bundles (for example
+`bundles: ["ibm-bob"]`, `creative-writing`) install only when that
+workspace's `.workspace-profile.json` lists them (the owner's decision of
+2026-10-30). A file, mode or config key the owner deletes stays deleted —
 never reinstalled — and `agent-bridge doctor` reports it as WARN. Nothing is
 read or written outside the workspace (one copy per workspace): hooks and
 settings always live in the workspace's own config files, never in global
@@ -33,10 +36,12 @@ When an extension is upgraded, create a new `<version>/` subfolder alongside the
 
 | Vendor | Version | Extension ID | API type | Wake mechanism | Documented |
 |---|---|---|---|---|---|
-| [zoo-code](zoo-code/3.83/README.md) | 3.83.100486 | `zoocodeorganization.zoo-code` | `roo-family` | IPC Unix socket — `StartNewTask` JSON | ✅ |
-| [claude-code](claude-code/2.1/README.md) | 2.1.310 | `anthropic.claude-code` | `claude-code-hooks` | `asyncRewake: true` Stop hook | ✅ |
-| [ibm-bob](ibm-bob/2.3/README.md) | 2.3.0-insider.3 | `ibm.bob-code` | `bob-ide-hooks` | `bobide-insiders chat --reuse-window` | ✅ |
-| [codex](codex/0.153/README.md) | CLI 0.153.4 / ext 26.1021 | `openai.codex-audio` | `codex-hooks` | `codex --resume <id>` or `--bg` dispatch | ✅ |
+| [zoo-code](zoo-code/3.83/README.md) | 3.83.100486 | `zoocodeorganization.zoo-code` | `roo-family` | the doorbell starts a task through Zoo's own extension API | ✅ |
+| [claude-code](claude-code/2.1/README.md) | 2.1.310 | `anthropic.claude-code` | `claude-code-hooks` | `init` writes `SessionStart` and journal hooks; a blocking `agent-bridge wake` hook is a manual setup | ✅ |
+| [ibm-bob](ibm-bob/2.3/README.md) | 2.3.0-insider.3 | `ibm.bob-code` | `bob-api` | the doorbell's Bob wake path (listener, falling back to a new task); `bobide-insiders chat --reuse-window` is **not** a wake path | ✅ |
+| [codex](codex/0.153/README.md) | CLI 0.153.4 / ext 26.1021 | `openai.codex-audio` | `mcp-only` | none yet: `codex-hooks` is proposed, not implemented | ✅ |
+| [backlog-md](backlog-md/1.55/README.md) | 1.55.3 | (npm package) | n/a | not an agent host: the delivery board bundle | ✅ |
+| [creative-writing](creative-writing/1.0/README.md) | 1.0 | (workspace bundle) | n/a | not an agent host: a restricted policy and the source library | ✅ |
 
 ---
 
@@ -46,12 +51,12 @@ The agent-bridge MCP server exposes a `lookup_integration` tool so agents can di
 
 ```
 Tool:   lookup_integration
-Input:  { "vendor": "zoo-code" | "claude-code" | "ibm-bob" | "codex",
+Input:  { "vendor": "zoo-code" | "claude-code" | "ibm-bob" | "codex" | "backlog-md" | "creative-writing",
           "version": "3.83" }   ← optional; omit for latest documented
 Output: full text of integrations/<vendor>/<version>/README.md
 ```
 
-See `registry/agent-bridge/` for the server implementation (not yet built — see §Adding a new integration).
+The tool is implemented in `server/src/lookup-integration.ts` and registered in `server/src/index.ts`; it reads the README from the workspace's runtime copy of this folder.
 
 ---
 

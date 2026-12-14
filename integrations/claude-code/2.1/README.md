@@ -52,7 +52,7 @@ Both files are merged; global always runs. Workspace hooks apply only to the cur
 | `Stop` | No | Notify bridge when task finishes |
 | `asyncRewake` | — | Background command; wakes Claude on exit 2 (see below) |
 
-**Current state:** workspace hooks (`.claude/settings.json`) are written by `agent-bridge init --hooks`; the bridge never writes global config.
+**Current state:** workspace hooks (`.claude/settings.json`) are written by `agent-bridge init` (default; `--no-hooks` skips them): `SessionStart` runs `session-start`, and `PostToolUse`, `UserPromptSubmit` and `Stop` run `journal-hook`. No wake hook is written. The bridge never writes global config.
 
 ---
 
@@ -73,7 +73,7 @@ Proposed hook (not yet configured):
         "hooks": [
           {
             "type": "command",
-            "command": "node ~/.agent-bridge/integrations/claude-code/2.1/wake-poll.mjs",
+            "command": "node <workspace>/.agent-bridge/runtime/<version>/integrations/claude-code/2.1/wake-poll.mjs",
             "asyncRewake": true
           }
         ]
@@ -105,7 +105,7 @@ process.exit(0);  // nothing pending — stay idle
 
 When the owner opens Claude Code (or a session resumes/compacts), `SessionStart` fires. The workspace hook runs `agent-bridge session-start`, which reads the bridge inbox and injects pending messages as model context — Claude starts the session already briefed.
 
-Proposed `SessionStart` hook (not yet configured):
+`init` writes this hook by default; the shape it writes is:
 ```json
 {
   "hooks": {
@@ -114,7 +114,7 @@ Proposed `SessionStart` hook (not yet configured):
         "hooks": [
           {
             "type": "command",
-            "command": "node ~/.agent-bridge/integrations/claude-code/2.1/session-start-pull.mjs",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.agent-bridge/runtime/<version>/cli/agent-bridge.mjs\" session-start",
             "timeout": 10
           }
         ]
@@ -163,8 +163,8 @@ writeFileSync(
 |---|---|
 | MCP config (`.mcp.json`) | ✅ Configured — agent-bridge MCP server registered |
 | Bridge seat `claude` registered | ✅ Live |
-| `asyncRewake` Stop hook | ❌ Not configured — proposal above |
-| `SessionStart` pull hook | ❌ Not configured — proposal above |
+| `asyncRewake` Stop hook | ❌ Not written by `init`; a manual `agent-bridge wake` hook (see the README) |
+| `SessionStart` hook | ✅ Written by `init` (`session-start`) |
 | Stop notification script | ❌ Not deployed — proposal above |
 
 ---

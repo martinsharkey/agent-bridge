@@ -13,7 +13,7 @@ Five standard columns. Each belongs to one of the three status categories (To Do
 | Column | Category | Means | Moved in by | Leaves when |
 |---|---|---|---|---|
 | Backlog | To Do | Captured, not yet authorised | anyone may create; the lead triages | the lead authorises it (plan gate and dependencies met) |
-| To Do | To Do | Authorised, sized, has a brief; ready to pull | lead | a worker claims it (assignee, plus a bridge request with `ref`) |
+| To Do | To Do | Authorised, sized, has a brief; ready to pull | lead | a worker claims it (assignee, plus a bridge request that names the task id) |
 | In Progress | In Progress | One named writer working on its own branch | the claiming worker | the worker opens a PR and starts the independent review |
 | In Review | In Progress | Independent review, then lead verification and merge, then approval if needed | worker | the lead accepts it (and the approver, if flagged) |
 | Done | Done (final) | Evidence, review and any approval recorded | lead only | archived at clean-up; never reopened |

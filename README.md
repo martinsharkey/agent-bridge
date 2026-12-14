@@ -26,8 +26,8 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 |---|---|
 | `server/` | MCP stdio server: `send`, `ask` (send and wait for the reply), `reply`, `wait_for_messages`, `read_inbox`, `cancel`, `decide`, `interrupt`, `queue`, `queue_drop`, `queue_reorder`, `reload`, `update_check`, `status`, `list_agents`, `transcript`, `whoami`, `discover`, `note`, `resume`, `lookup_integration`. Each process takes a **seat** discovered from the MCP handshake (see [Seats](#seats)), and tells the agent how to use the bridge (see [How agents learn to use it](#how-agents-learn-to-use-it)). |
 | `extension/` | VS Code extension. Starts with each window (`onStartupFinished`), only in workspaces set up with `agent-bridge init`. Broadcasts **BRIDGE UP**, then for each message to `zoo` starts a Zoo task through Zoo's own extension API and writes Zoo's result back as the reply. Never interrupts an open Zoo task. Forwards Zoo's follow-up questions, and tells the sender if Zoo waits more than 20 s on an approval click. |
-| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `send`, `cancel`, `inbox`, `watch`, `wake`, `agents`, `transcript`, `session-start`, `init`, `audit`, `doctor`, `mesh`. Needs `AGENT_BRIDGE_NAME` (except `init`, `cancel` and `doctor`); it never guesses a seat. |
-| `templates/zoo/listen.md` | Fallback Zoo `/listen` command if the extension is not installed. |
+| `cli/agent-bridge.mjs` | Shell access (for Claude Code's Bash tool): `ask`, `wait`, `send`, `cancel`, `decide`, `interrupt`, `reload`, `update-check`, `status`, `queue`, `queue-drop`, `queue-reorder`, `inbox`, `watch`, `wake`, `agents`, `transcript`, `session-start`, `journal-hook`, `init`, `audit`, `doctor`, `mesh`. `ask`, `wait`, `send`, `inbox`, `watch` and `wake` need `AGENT_BRIDGE_NAME` (the CLI never guesses a seat); the control commands act as the human seat when it is unset. |
+| `templates/listen.md` | Fallback Zoo `/listen` command if the extension is not installed. |
 
 ### Both directions
 
@@ -49,7 +49,7 @@ installed extension the entry matches. "Compatible" means one of three `api` typ
 | `api` | What the agent needs | How the bridge reaches it |
 |---|---|---|
 | `roo-family` | a VS Code extension exporting the task API (`startNewTask`, `sendMessage`, `getCurrentTaskStack`, task events — observed in Zoo Code 3.91, shared by Roo-family forks) | the doorbell extension starts a task in the agent's own window, one doorbell per installed host, seat = the entry's `defaultSeat` (or the policy handle for that seat) |
-| `claude-code-hooks` | hooks in a settings file (`SessionStart`/`Stop`) | `agent-bridge wake` blocks in a hook until a message for that seat arrives, exits 2 to wake the session |
+| `claude-code-hooks` | hooks in a settings file; `init` writes `SessionStart` (status and re-arm reminder) plus `PostToolUse`, `UserPromptSubmit` and `Stop` journal hooks | to wake an idle session, add a blocking `agent-bridge wake` hook yourself (see below): it waits until a message for that seat arrives and exits 2 to wake the session. `init` does not write it |
 | `mcp-only` | an MCP client that can run a stdio server | can send/receive through the mailbox tools, but nothing can wake it; it must listen (`wait_for_messages`) or poll |
 
 The entry to add (in `hosts/registry.json` for a permanent addition, or
@@ -179,9 +179,9 @@ waker per seat (pid lock); a message already announced does not wake it again. P
   "env": { "AGENT_BRIDGE_NAME": "claude" },
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "async": true, "asyncRewake": true, "timeout": 86400,
-      "command": "node ~/.agent-bridge/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }],
+      "command": "node /path/to/workspace/.agent-bridge/runtime/<version>/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }],
     "Stop":         [{ "hooks": [{ "type": "command", "async": true, "asyncRewake": true, "timeout": 86400,
-      "command": "node ~/.agent-bridge/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }]
+      "command": "node /path/to/workspace/.agent-bridge/runtime/<version>/cli/agent-bridge.mjs --workspace /path/to/workspace wake" }] }]
   }
 }
 ```
@@ -215,19 +215,13 @@ workspace's own runtime, then writes the configs):
 node /tmp/agent-bridge/cli/agent-bridge.mjs init /path/to/your/project
 ```
 
-Requires Node.js 20+ and Zoo Code (the agent mesh needs Node 24.7+ on the machine that runs its gateway). VS Code activates a newly installed extension without a reload.
+Requires Node.js 20+; the default hosts are Claude Code and Zoo Code, and `--hosts` picks others (the agent mesh needs Node 24.7+ on the machine that runs its gateway). VS Code activates a newly installed extension without a reload.
 
 **Migrating from a shared install:** a workspace still using `~/.agent-bridge` (a v0.6.x shared clone)
 keeps running the release it had: the self-heal repair copies it into the workspace runtime
 (`<workspace>/.agent-bridge/runtime/<version>/`) on the next session start, without jumping versions. The
 home copy is left untouched until no workspace uses it. A brand-new workspace never installs from the home
 copy — only from a release tag.
-
-**Windows (releases before v0.6.8 only):** those releases' workspace configs referred to the bridge as
-`${HOME}/.agent-bridge/...` (with `/`, so the same committed files work on macOS too). Windows does not set
-`HOME` itself, so set it once for your user (`setx HOME %USERPROFILE%`) and then fully quit and reopen VS
-Code; a window reload keeps the old environment. From v0.6.8 the configs use the host's own workspace
-variable, so this workaround is no longer needed.
 
 ## Set up a workspace
 
@@ -236,10 +230,14 @@ already there:
 
 | File | Purpose |
 |---|---|
+| `.agent-bridge/runtime/<version>/` | this workspace's own copy of the bridge (CLI, server, extension helpers) |
+| `.agent-bridge/GUIDE.md`, `init.json`, `policy.json` | the generated guide agents are pointed at, the install record, and the workspace policy |
 | `.mcp.json` | Claude Code → `agent-bridge`; the seat comes from the handshake (workspace from `CLAUDE_PROJECT_DIR`) |
-| `.roo/mcp.json` | Zoo → `agent-bridge`, `--workspace ${workspaceFolder}`, timeout 3600 s; seat from the handshake |
-| `.claude/settings.json` | SessionStart hook: bridge status + reminder to re-arm the watcher |
-| `.roo/commands/listen.md` | Fallback `/listen` command for Zoo |
+| `.roo/mcp.json`, `.bob/mcp.json`, `.vscode/mcp.json` | the same server for Zoo/Roo, IBM Bob and VS Code, as `--hosts` selects; `--workspace ${workspaceFolder}`, timeout 3600 s for Zoo |
+| `.claude/settings.json`, `.bob/settings.json` | hooks: `SessionStart` (bridge status + reminder to re-arm the watcher) and the `PostToolUse`, `UserPromptSubmit` and `Stop` journal hooks; `--no-hooks` skips them |
+| `.roo/commands/listen.md` | Fallback `/listen` command for Zoo and Roo |
+| `tools/backlog.md/` and `backlog/` | the Backlog.md board: the pinned tool, `backlog/config.yml` and the board guides (opt out in `.workspace-profile.json`); its MCP server `backlog.md` is added to every host config |
+| registry servers | any server the `.workspace-profile.json` `registry` lists (for example `source-library`), in every host config |
 | `.gitignore` | ignores the `.agent-bridge/` mailbox |
 
 Paths use the host's own workspace variable (`${CLAUDE_PROJECT_DIR}` for Claude Code, `${workspaceFolder}`
@@ -302,7 +300,7 @@ node $B init /path/to/ws --workspace-name agenticsquadtemplate --handle claude=b
 A sender that no longer wants a reply — the question was answered another way, the task changed — cancels it:
 
 ```bash
-node ~/.agent-bridge/cli/agent-bridge.mjs cancel <messageId> [reason]
+agent-bridge cancel <messageId> [reason]
 ```
 
 Cancellation is issuer-only: a seat can cancel its own request, never another seat's. With `AGENT_BRIDGE_NAME` unset the CLI acts as the human seat, so the person at the terminal can cancel any request. A request still queued is dropped and never picked up. A request already running in a doorbell host (Zoo, Roo) is cancelled through the host's own API only when the host's current task is that request's task; otherwise nothing is cancelled and the sender gets `CANCEL NOT APPLIED`, so a cancel can never stop the owner's own task. The sender gets exactly one `CANCELLED` reply, so a waiting `ask` returns instead of running to its timeout, and a reload never re-runs a cancelled request. Cancelling while the host has handed work to a subtask is not covered by the tests yet.
@@ -316,7 +314,7 @@ records it. Agents sign commits and posts with their handle — never as the own
 ### doctor
 
 ```bash
-node ~/.agent-bridge/cli/agent-bridge.mjs doctor          # or --json
+agent-bridge doctor          # or --json; add --fix to repair what it can
 ```
 
 One command that checks the whole install and says exactly what to fix; exit 1 on any FAIL:
@@ -376,7 +374,7 @@ the workspace policy (`policy.json`), checked in this order:
 
 ```bash
 export AGENT_BRIDGE_NAME=claude        # the CLI never guesses a seat
-B=~/.agent-bridge/cli/agent-bridge.mjs
+B="$PWD/.agent-bridge/runtime/<version>/cli/agent-bridge.mjs"   # this workspace's own copy
 node $B agents                         # every seat, its host and whether it is alive
 node $B ask zoo "Run the tests and summarise failures" 1800
 node $B transcript 20
@@ -595,25 +593,25 @@ deployed until they are tagged.
 What the extension does (one minute after VS Code starts, then every 6 hours, or on demand with
 **Agent Bridge: Check for updates**):
 
-1. `git fetch --tags` in `~/.agent-bridge`; if the highest `vX.Y.Z` tag is newer than the installed
-   `package.json` version, clone that tag into `~/.agent-bridge-staging`.
+1. `git fetch --tags` from the origin; if the highest `vX.Y.Z` tag is newer than the installed
+   `package.json` version, clone that tag into the workspace runtime's `staging` folder
+   (`<workspace>/.agent-bridge/runtime/staging`).
 2. Refuse the release if the tag and `package.json` version differ; run `npm run setup` there and
    check the build's expected outputs (the integrity check — no test suite runs on the owner's
    machines, #142). If anything fails, the update is discarded and the installed version keeps running.
-   Old updaters (0.7.2-0.7.6) also ran `npm test` (now the integrity check only) inside the staging
-   folder (a `.agent-bridge/runtime/` folder, or `~/.agent-bridge-staging` on the shared-home layout):
-   the release's `test` script (scripts/test.mjs) is the small integrity check everywhere (build
-   outputs exist, versions match).
-   It never runs the suite, ignores extra arguments such as `-- --log <path>`, writes nothing and
-   exits 0 when intact; the full suite is `npm run test:full`.
-3. Wait until no bridge request is in flight, then swap: the live clone moves to
-   `~/.agent-bridge-previous`, the staged clone becomes `~/.agent-bridge`.
+   The release's `test` script (scripts/test.mjs) is the small integrity check everywhere (build
+   outputs exist, versions match). It never runs the suite, ignores extra arguments such as
+   `-- --log <path>`, writes nothing and exits 0 when intact; the full suite is `npm run test:full`.
+3. Wait until no bridge request is in flight, then swap: the live copy moves to
+   `<workspace>/.agent-bridge/runtime/previous`, the staged copy becomes
+   `<workspace>/.agent-bridge/runtime/<new version>/`.
 4. Re-run `init` for the workspace (idempotent), reinstall the extension VSIX, broadcast
-   `BRIDGE UPDATED vA -> vB` to all agents, and ask before reloading the window.
+   `BRIDGE UPDATED vA -> vB` to all agents, and reload the window (no prompt when idle; see
+   `agentBridge.update.confirmReload`).
 
 CLI and hooks use the new version at once; MCP servers on their next restart; the extension after the
 reload. Only one VS Code window per machine updates at a time (lock file). **Agent Bridge: Roll back to
-previous version** swaps `~/.agent-bridge-previous` back in.
+previous version** swaps the `previous` copy back in.
 
 ### Releasing
 
