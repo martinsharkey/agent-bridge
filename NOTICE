@@ -1,0 +1,21 @@
+agent-bridge
+Copyright 2026 Martin Sharkey and the agent-bridge contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The agent mesh (server/src/mesh, `agent-bridge mesh`) uses these third-party
+packages. All are open source under permissive licences; none needs an account,
+a paid service or a hosted component.
+
+  hyperswarm      Apache-2.0   peer discovery and hole-punched connections over
+                               the public Hyperswarm DHT (WAN transport)
+  multicast-dns   MIT          mDNS service discovery on the local network
+  hyperdht        MIT          dev only: local test network in the test suite
+
+Their transitive dependencies are MIT, Apache-2.0, ISC, BSD-2-Clause or
+BSD-3-Clause. The full tree is in server/package-lock.json.
+
+The cryptography is Node's own `node:crypto` and `node:tls` (OpenSSL): TLS 1.3
+with the hybrid X25519MLKEM768 key exchange and TLS_AES_256_GCM_SHA384, hybrid
+ML-DSA-65 + Ed25519 identity signatures, SHA-384, HMAC and HKDF. No
+cryptographic primitive is implemented in this repository.
