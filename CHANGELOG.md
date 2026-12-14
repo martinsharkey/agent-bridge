@@ -2,6 +2,18 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## Unreleased: the agent mesh
+
+Links paired workspaces that share no folder, on the home LAN (mDNS and an opt-in subnet scan) and over the internet (Hyperswarm hole punching, public bootstrap nodes, nothing hosted by the owner). See `docs/mesh.md`.
+- **Remote seats are proxy seats.** `home-zoo` is the seat `zoo` of peer `home`, so every existing authority check (issuer, lead, `interruptibleBy`, `ownerOnly`, the git guard) decides on the receiving side unchanged.
+- **Full tool parity.** `send`, `ask`, `reply`, `cancel`, `decide`, `interrupt`, `reload`, `queue`, `queue_drop`, `queue_reorder`, `update_check` route to the peer by proxy seat; `status`, `list_agents` and `transcript` take a `peer` argument. The CLI gains `--peer` and `agent-bridge mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs`.
+- **Quantum-safe channel.** TLS 1.3 only, X25519MLKEM768 only, TLS_AES_256_GCM_SHA384 only; hybrid ML-DSA-65 + Ed25519 signatures for identity and every frame, bound to the TLS session. Node 24.7+ required for the gateway, which fails closed below it. No crypto is hand-rolled.
+- **Default-deny capabilities per peer** (new peers get `message`, `list_agents`, `status`); broadcasts are not forwarded unless both owners opt in; a remote `transcript` returns only messages exchanged with the caller.
+- **Messages are durable and ordered**: queued up to 7 days for an offline peer, delivered once, dropped if cancelled locally before they leave.
+- **Doctor and status** gain a mesh row/section only for a workspace that set the mesh up.
+- **Agents are now told how to use the bridge.** The MCP `instructions` were four sentences about identity; they are now the whole workflow (identity, talking, listening, answering with `reply`, control, other workspaces), built per workspace (lead seat, paired peers, GUIDE.md). Tool descriptions for `send`, `ask`, `reply`, `read_inbox` and `wait_for_messages` say when to use them, and the generated `GUIDE.md` carries the same workflow. README: "How agents learn to use it".
+- **Licence: Apache-2.0** (`LICENSE`, `NOTICE`); `extension/package.json` no longer says UNLICENSED. The new dependencies (`hyperswarm`, `multicast-dns`) are optional and permissively licensed.
+
 ## 0.7.12 (2026-11-12): the security group, and quick fixes
 
 Gate: the full suite on a clean clone of the candidate (5a7c5d3) passed 922 of 922 on Node 24.21.0 and on Node 20.12.2, with no temp files left behind. Each fix's new tests were seen failing first; the lead re-ran each before-and-after check:
