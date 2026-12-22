@@ -58,6 +58,7 @@ import {
   allMessages,
   cancelRequest,
   decideApproval,
+  decideSeatApproval,
   approvalHash,
   interruptSeat,
   reloadSeat,
@@ -558,17 +559,25 @@ server.registerTool(
       "Approve or reject a worker's pending approval prompt (the zoo-approval alert carries its approvalHash). " +
       "Only the request's issuer or the policy lead seat may decide; anything else is refused and audited. " +
       "The decision is applied by the doorbell only when the waiting prompt still matches the hash; a changed or gone prompt gives NOT APPLIED. " +
-      "Commands on the policy's approvals.ownerOnly list (empty by default) are never pressed; the owner is notified instead.",
+      "Commands on the policy's approvals.ownerOnly list (empty by default) are never pressed; the owner is notified instead. " +
+      "v0.7.15 A2: with seat instead of requestId, decides the seat's CURRENT prompt by hash — for prompts with no bridged request (a Zoo-started task, an interrupt instruction); only the policy lead or the human seat, never the seat itself.",
     inputSchema: {
-      requestId: z.string().describe("The request message id whose approval is waiting"),
+      requestId: z.string().optional().describe("The request message id whose approval is waiting"),
+      seat: z.string().optional().describe("v0.7.15: decide the seat's current prompt by hash when it has no request id (requestId then omitted)"),
       decision: z.enum(["approve", "reject"]).describe("approve presses the primary (yes) button; reject presses the secondary (no) button"),
       reason: z.string().optional().describe("Why. On a reject of a waiting tool/command/use_mcp_server prompt the text is delivered to the worker as the rejection's feedback; otherwise (approve, browser_action_launch) it is journaled and quoted in the notes only"),
-      approvalHash: z.string().length(64).describe("The sha256 from the zoo-approval alert, of the exact pending prompt"),
+      approvalHash: z.string().length(64).describe("The sha256 from the zoo-approval alert or the unmatched-prompt alert, of the exact pending prompt"),
     },
   },
-  async ({ requestId, decision, reason, approvalHash }) => {
+  async ({ requestId, seat, decision, reason, approvalHash }) => {
     try {
       const identity = requireSeat();
+      if (!requestId && !seat) throw new Error("give either requestId (the request whose approval is waiting) or seat (decide the seat's current prompt by hash)");
+      if (seat && !requestId) {
+        const route = meshRoute(workspace, seat);
+        if (route) return ok(await meshCall(workspace, route.alias, "decide", { as: identity, seat: route.seat, decision, hash: approvalHash, ...(reason ? { reason: reason.slice(0, 4000) } : {}) }));
+        return ok(decideSeatApproval(workspace, identity, seat, decision, approvalHash, reason));
+      }
       // A request that was sent to a paired workspace's seat is decided there.
       const sent = allMessages(workspace).find((m) => m.id === requestId);
       const route = sent ? meshRoute(workspace, sent.to) : null;

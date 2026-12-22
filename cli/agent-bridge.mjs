@@ -1093,6 +1093,24 @@ else if (cmd === "cancel") {
 // is journaled and quoted in the notes only.
 else if (cmd === "decide") {
   const seat = me || mb.HUMAN_SEAT;
+  // v0.7.15 A2: agent-bridge decide seat=<seat> approve|reject <hash>
+  // [reason] decides the seat's CURRENT prompt by hash — for prompts with
+  // no bridged request (a Zoo-started task, an interrupt instruction).
+  // Lead or human seat only; a seat never decides its own prompt.
+  if (a1 && a1.startsWith("seat=")) {
+    const targetSeat = a1.slice("seat=".length);
+    const decision = a2;
+    const hash = a3;
+    const reason = trailing(4).join(" ");
+    if (decision !== "approve" && decision !== "reject") {
+      console.error("agent-bridge: decide takes approve|reject as its second argument");
+      process.exit(64);
+    }
+    const route = await meshRoute(targetSeat);
+    if (route) out(await meshCallOrExit(route.alias, "decide", { as: seat, seat: route.seat, decision, hash, ...(reason ? { reason: reason.slice(0, 4000) } : {}) }));
+    else out(mb.decideSeatApproval(ws, seat, targetSeat, decision, hash, reason));
+    process.exit(0);
+  }
   const decision = a2;
   const hash = a3;
   const reason = trailing(4).join(" ");
@@ -1422,6 +1440,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check [--peer <alias>] | status [--peer <alias>] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs | inbox | watch | wake | agents [--peer <alias>] | transcript [n] [--peer <alias>] | session-start | journal-hook | audit verify | audit tail [n] | doctor [--json] [--fix]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | decide seat=<seat> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check [--peer <alias>] | status [--peer <alias>] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs | inbox | watch | wake | agents [--peer <alias>] | transcript [n] [--peer <alias>] | session-start | journal-hook | audit verify | audit tail [n] | doctor [--json] [--fix]");
   process.exit(64);
 }

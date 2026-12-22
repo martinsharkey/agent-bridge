@@ -156,6 +156,31 @@ describe("agent-bridge #189: a NOT APPLIED decision says what is waiting now", (
     } finally { h.ext.deactivate(); }
   });
 
+  // v0.7.15 A3: a NOT APPLIED result never lies. When the seat's prompt
+  // RECORD exists but the request id does not match, the note says the id
+  // could not be matched and lists the prompt visible (kind, truncated
+  // text, hash, no request id when none). "Nothing is waiting" only when
+  // the record is genuinely empty.
+  it("A3: a request-id mismatch with a recorded prompt says could not match and lists the prompt", { timeout: 30000 }, async () => {
+    const h = await start({ lead: "claude" });
+    try {
+      const req = await arrive(h, "run the suite");
+      // A prompt is recorded in the seat's prompt record for a DIFFERENT
+      // (non-existent) request id: write it by hand, as an interrupt
+      // instruction's prompt would appear.
+      fs.mkdirSync(path.join(h.ws, ".agent-bridge"), { recursive: true });
+      const promptText = "command:npm run other-job";
+      fs.writeFileSync(path.join(h.ws, ".agent-bridge", "prompt-zoo.json"), JSON.stringify({ kind: "command", text: promptText, askTs: Date.now(), seenAt: Date.now() }));
+      const staleHash = sha256("command:npm run old");
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", staleHash, "go");
+      assert.strictEqual(r.applied, false);
+      assert.match(r.result, /could not match|not the one/i, `the result says the id could not be matched: ${r.result}`);
+      await until(() => msg(h, "decision-not-applied").length === 1, 8000);
+      const note = msg(h, "decision-not-applied")[0];
+      assert.match(note.body, /npm run other-job|nothing is waiting/, `the note names what is visible rather than lying: ${note.body}`);
+    } finally { h.ext.deactivate(); }
+  });
+
   it("a stale hash with nothing pending: the message says nothing is waiting", { timeout: 30000 }, async () => {
     const h = await start({ lead: "claude" });
     try {

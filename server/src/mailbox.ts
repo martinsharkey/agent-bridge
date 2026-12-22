@@ -1496,6 +1496,71 @@ export function decideApproval(
   };
 }
 
+/**
+ * v0.7.15 A2: decide the seat's CURRENT prompt by seat, for prompts that
+ * have no bridged request behind them (a Zoo-started task, an interrupt
+ * instruction). Authority: the policy lead or the human seat only — a seat
+ * never decides its own prompt (the issuer path uses decideApproval).
+ * Reads prompt-<seat>.json, matches by hash, and writes decision-<seat>.json
+ * with requestId null, which the doorbell applies to the CURRENT prompt
+ * when the hash matches. NOT APPLIED results name the prompt waiting now.
+ */
+export function decideSeatApproval(
+  ws: string,
+  by: string,
+  seat: string,
+  decision: "approve" | "reject",
+  hash: string,
+  reason = ""
+): ApprovalResult {
+  assertName(by, "decider");
+  assertName(seat, "seat");
+  if (by === seat) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, targetSeat: seat, approvalHash: hash, reason: "a seat cannot decide its own prompt" });
+    throw new Error(`a seat (${seat}) cannot decide its own prompt; the lead or the human seat decides it`);
+  }
+  ensureDirs(ws);
+  const policy = loadPolicy(ws);
+  const pol = policy.error ? undefined : policy.policy;
+  const lead = pol?.lead;
+  if (!(isHumanSeat(by) || (lead !== undefined && by === lead))) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, targetSeat: seat, approvalHash: hash, reason: "not the lead" });
+    throw new Error(`only the policy lead${lead ? ` (${lead})` : ""} or the human seat can decide ${seat}'s prompt`);
+  }
+  if (decision !== "approve" && decision !== "reject") throw new Error(`decision must be "approve" or "reject", not "${decision}"`);
+  if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) throw new Error("approvalHash must be the sha256 from the prompt record");
+  // The seat's prompt record (window truth). No record, or a hash that
+  // differs, is NOT APPLIED — and the result names the prompt waiting now.
+  let rec: { kind?: string; text?: string } | null = null;
+  try {
+    rec = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `prompt-${seat}.json`), "utf8"));
+  } catch { /* not recorded */ }
+  const waiting = rec && typeof rec.text === "string" && typeof rec.kind === "string"
+    ? `the prompt waiting now is a ${rec.kind} approval${rec.text.length > `${rec.kind}:`.length ? `: ${rec.text.slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)}` : ""} (approvalHash ${crypto.createHash("sha256").update(rec.text, "utf8").digest("hex")})`
+    : "nothing is waiting for this seat now";
+  if (!rec || typeof rec.text !== "string" || crypto.createHash("sha256").update(rec.text, "utf8").digest("hex") !== hash) {
+    return { applied: false, result: `NOT APPLIED: could not match this hash to ${seat}'s waiting prompt; nothing was pressed. ${waiting}.`, requestId: null };
+  }
+  if (ownerOnly(rec.text, pol?.approvals?.ownerOnly)) {
+    appendAudit(ws, { event: "approval-decide-refused", seat: by, pid: process.pid, targetSeat: seat, approvalHash: hash, reason: "owner-only command" });
+    return { applied: false, result: `REFUSED: owner-only: ${rec.text}`, requestId: null };
+  }
+  const savedReason = reason.length > DECISION_REASON_CAP
+    ? `${reason.slice(0, DECISION_REASON_CAP)}[reason cut at ${DECISION_REASON_CAP} characters]`
+    : reason;
+  // The doorbell's instruction, consumed on its next tick. requestId null
+  // tells it to apply the decision to the CURRENT prompt by hash.
+  writeAtomic(path.join(bridgeRoot(ws), `decision-${seat}.json`), JSON.stringify({ requestId: null, decision, hash, reason: savedReason, by, at: new Date().toISOString() }));
+  const what = decision === "approve" ? "APPROVED" : "REJECTED";
+  appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, targetSeat: seat, decision, approvalHash: hash, reason: reason.slice(0, 500) });
+  appendJournal(ws, seat, { kind: "decision", task: null, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (by seat, hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by, bySeat: true } });
+  return {
+    applied: true,
+    result: `${what} by ${by}${reason ? `: ${savedReason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when ${seat}'s waiting prompt still matches hash ${hash.slice(0, 12)}`,
+    requestId: null,
+  };
+}
+
 /** #178: does the seat's recorded pending prompt for a request carry a press awaiting confirmation? */
 function pendingRecordHasPress(ws: string, seat: string, requestId: string): boolean {
   try {

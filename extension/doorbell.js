@@ -965,7 +965,7 @@ async function start(ctx) {
       state = "idle";
     }
     function recordPendingApproval() {
-      if (!current || !current.pendingApproval) { try { fs.unlinkSync(approvalFile); } catch {} return; }
+      if (!current || !current.pendingApproval) { try { fs.unlinkSync(approvalFile); } catch {} recordPromptFile(); return; }
       try {
         fs.writeFileSync(approvalFile, JSON.stringify({
           requestId: current.msg.id,
@@ -978,13 +978,27 @@ async function start(ctx) {
           ...(current.pendingApproval.pressedAt ? { pressedAt: current.pendingApproval.pressedAt } : {}),
         }));
       } catch {}
+      recordPromptFile();
     }
     // #189: a NOT APPLIED decision names what is waiting NOW, so the decider
     // can re-decide at once instead of waiting for the next alert or guessing.
     // The prompt text is truncated exactly as the approval alerts truncate it
     // (detail.slice(0, 400), see the alert and watchdog builders above).
     function waitingNow189() {
-      if (!current || !current.pendingApproval) return "nothing is waiting for this seat now";
+      // v0.7.15 A3: never a bare "nothing is waiting". When no in-flight
+      // prompt exists but the seat's prompt RECORD does (a Zoo-started
+      // task, an interrupt instruction), say the request id could not be
+      // matched and list that prompt with its hash and no request id.
+      if (!current || !current.pendingApproval) {
+        try {
+          const rec = JSON.parse(fs.readFileSync(promptFile, "utf8"));
+          if (rec && typeof rec.text === "string") {
+            const rh = mb.approvalHash(rec.kind, rec.text.slice(`${rec.kind}:`.length));
+            return `could not match this request id to a waiting prompt; the prompt visible in this window is a ${rec.kind} approval: ${String(rec.text).slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)} (approvalHash ${rh})${rec.requestId ? ` (recorded for request ${rec.requestId})` : " (no request id)"}`;
+          }
+        } catch { /* no record */ }
+        return "nothing is waiting for this seat now";
+      }
       const h = mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail);
       return `the prompt waiting now is a ${current.pendingApproval.kind} approval${current.pendingApproval.detail ? `: ${current.pendingApproval.detail.slice(0, 400)}` : ""} (approvalHash ${h})`;
     }
@@ -1068,17 +1082,28 @@ async function start(ctx) {
       // confirmation on presses nothing again (the mailbox refuses these
       // through the record's pressedAt marker; this catches a decision file
       // written straight to the folder).
-      if (current && current.pressConfirm && dec && dec.requestId === current.msg.id) {
+      if (current && current.pressConfirm && dec && (dec.requestId === current.msg.id || dec.requestId === null)) {
         log(`decision not applied: a press on request ${dec.requestId} is still awaiting confirmation`);
         try {
           mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: a press on this prompt is still awaiting its confirmation (request ${dec.requestId}); nothing was pressed again.`, { subject: "decision-not-applied" });
         } catch {}
         return;
       }
-      if (!current || !dec || dec.requestId !== current.msg.id || !current.pendingApproval) {
+      // v0.7.15 A2: a by-seat decision (requestId null) applies to the
+      // CURRENT prompt when its hash matches — an interrupt-instruction
+      // prompt or a Zoo-started task has no request id to compare.
+      const bySeat = dec && dec.requestId === null;
+      if (!bySeat && (!current || dec.requestId !== current.msg.id || !current.pendingApproval)) {
         log(`decision not applied: no matching pending approval for request ${dec && dec.requestId}`);
         try {
           mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: the prompt waiting now is not the one you decided (request ${dec.requestId}, hash ${String(dec.hash).slice(0, 12)}); nothing was pressed. ${waitingNow189()}.`, { subject: "decision-not-applied" });
+        } catch {}
+        return;
+      }
+      if (bySeat && (!current || !current.pendingApproval)) {
+        log(`by-seat decision not applied: no prompt is waiting in this window`);
+        try {
+          mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: could not match this hash to ${SEAT}'s waiting prompt; nothing was pressed. ${waitingNow189()}.`, { subject: "decision-not-applied" });
         } catch {}
         return;
       }
@@ -1171,6 +1196,45 @@ async function start(ctx) {
     // ts:Date.now()}, and the message event forwards that stored object).
     // Only a non-ask message with a ts GREATER than this askTs may clear the
     // record — partial or not (see the message handler).
+    // v0.7.15 A1: a prompt with NO request id (a Zoo-started task or an
+    // interrupt instruction) held past AGENT_BRIDGE_APPROVAL_NOTIFY_MS
+    // raises an UNMATCHED PROMPT alert to the policy lead (their own
+    // message, A6) and an owner notification, quoting the kind, the text
+    // truncated as the alerts truncate it (400 chars) and the window
+    // state. Once per prompt (by hash).
+    let unmatchedPromptHash = null;
+    function maybeAlertUnmatchedPrompt() {
+      const pending = current ? current.pendingApproval : null;
+      if (!pending) return;
+      if (current && current.msg) return; // a bridged request has its own alert path
+      const hash = mb.approvalHash(pending.kind, pending.detail);
+      if (unmatchedPromptHash === hash) return; // once per prompt
+      const since = current ? (current.approvalSince ?? current.waitingSince ?? Date.now()) : Date.now();
+      const NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
+      const fire = () => {
+        if (!current || !current.pendingApproval) return;
+        const nowHash = mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail);
+        if (nowHash !== hash) return; // the prompt moved on
+        unmatchedPromptHash = hash;
+        const pol = policyFor(ws) || {};
+        const body =
+          `UNMATCHED PROMPT: ${product} (seat ${SEAT}) is waiting on a ${pending.kind} approval with NO request id (no bridged request): ` +
+          `${pending.detail ? pending.detail.slice(0, 400) : "(no text captured)"} (approvalHash ${hash}). ` +
+          `Decide it by seat: the decide tool with seat "${SEAT}", or \`agent-bridge decide seat=${SEAT} approve|reject ${hash} [reason]\`. ` +
+          `Window state: ${inboxState()}.`;
+        if (pol.lead) {
+          try { mb.sendMessage(ws, SEAT, pol.lead, body, { subject: "unmatched-prompt" }); } catch {}
+        }
+        notifyOwner("unmatched-prompt", `Agent Bridge: ${body}`, "Show seat", "agentBridge.status");
+        log(`unmatched prompt (${pending.kind}, no request id) alerted`);
+      };
+      const waited = Date.now() - since;
+      if (waited >= NOTIFY_MS) fire();
+      else {
+        const t = setTimeout(fire, NOTIFY_MS - waited);
+        A.timers.push(t);
+      }
+    }
     function recordApprovalAsk97(message) {
       const wasPending = Boolean(current.pendingApproval);
       current.pendingApproval = {
@@ -1183,6 +1247,7 @@ async function start(ctx) {
         jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
       recordPendingApproval();
+      maybeAlertUnmatchedPrompt();
     }
     // #97 (seen live, 2026-11-01): the message event can miss an approval ask
     // — after a decide-approve the NEXT ask goes unrecorded, and sometimes the
@@ -1209,6 +1274,40 @@ async function start(ctx) {
       recordApprovalAsk97(last);
       if (!current.waitingSince) current.waitingSince = Date.now();
       log(`recaptured a missed approval ask for task ${current.taskId} from the ui log (${last.ask})`);
+    }
+    // v0.7.15 A1: the seat prompt record — the window's truth, written for
+    // EVERY approval-kind ask in the tracked task, bridged or not. The
+    // old approval-<seat>.json only exists while a bridged request is in
+    // flight, so a prompt on a Zoo-started task or an interrupt
+    // instruction was never visible to decide (the 70-minute stall).
+    // prompt-<seat>.json: { kind, text, askTs, requestId?, pressedAt?,
+    // seenAt, workspaceRoot } — requestId only when the ask belongs to a
+    // tracked bridged request. It is cleared by the same events that
+    // clear the in-wait prompt below, and re-written by every path that
+    // records or clears pendingApproval.
+    const promptFile = path.join(ws, ".agent-bridge", `prompt-${SEAT}.json`);
+    function recordPromptFile() {
+      const pending = current ? current.pendingApproval : null;
+      if (!pending) {
+        try { fs.unlinkSync(promptFile); } catch {}
+        return;
+      }
+      try {
+        fs.writeFileSync(promptFile, JSON.stringify({
+          kind: pending.kind,
+          text: `${pending.kind}:${pending.detail}`,
+          askTs: typeof pending.askTs === "number" ? pending.askTs : current.approvalSince ?? Date.now(),
+          // A1: the request id only when the ask belongs to a tracked
+          // bridged request; a Zoo-started task or an interrupt
+          // instruction has none.
+          ...(current && current.msg ? { requestId: current.msg.id } : {}),
+          ...(pending.pressedAt ? { pressedAt: pending.pressedAt } : {}),
+          seenAt: Date.now(),
+          // A1 review (22 Dec): the window's task workspace root, so the
+          // watchdog can raise WORKSPACE WRONG when it is a main checkout.
+          workspaceRoot: ws,
+        }));
+      } catch {}
     }
     on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message) return;
@@ -1484,7 +1583,11 @@ async function start(ctx) {
         : current.lastSeenText
           ? `last activity: ${String(current.lastSeenText).slice(0, 400)}`
           : `no host message seen (task ${current.taskId ?? "unknown"})`;
-      const line = `${SEAT} no progress for ${mins} min on <${current.msg.id}> (from ${current.msg.from}); ${waiting}`;
+      // v0.7.15 A4: distinct state names — a prompt wait is WAITING FOR A
+      // CLICK (with the decide form); anything else with a live request is
+      // SILENT AND UNEXPLAINED.
+      const state = current.pendingApproval ? "WAITING FOR A CLICK" : "SILENT AND UNEXPLAINED";
+      const line = `${SEAT} ${state} for ${mins} min on <${current.msg.id}> (from ${current.msg.from}); ${waiting}. Decide a prompt with: the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject <hash>\``;
       // The issuer and the lead each get it once per window; the owner
       // channel (#55) gets it when no lead is live.
       try { mb.sendMessage(ws, SEAT, current.msg.from, `${line}. If it should be moving, check on it, cancel it, or answer the prompt.`, { subject: `${SEAT}-watchdog`, ...(hash ? { approvalHash: hash } : {}) }); } catch {}
@@ -1499,6 +1602,87 @@ async function start(ctx) {
       }
       if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
       log(`watchdog: ${line}`);
+    }
+    // v0.7.15 A4: the two states with NO current request — IDLE WITH QUEUE
+    // and FINISHED AWAITING WORK — checked on the same tick, once per
+    // window, routed like every watchdog alert (lead first, owner fallback).
+    function runWatchdogNoCurrent() {
+      if (current) return;
+      const N = WATCHDOG_MS();
+      const key = "no-current";
+      const lastAlert = watchdogLastAlert.get(key) ?? 0;
+      if (Date.now() - lastAlert < N * 3) return;
+      let waiting = [];
+      try { waiting = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal }); } catch {}
+      const line = waiting.length > 0
+        ? `${SEAT} IDLE WITH QUEUE: no request in flight and ${waiting.length} request${waiting.length === 1 ? "" : "s"} waiting; the queue is not moving`
+        : `${SEAT} FINISHED AWAITING WORK: no request in flight and an empty inbox`;
+      watchdogLastAlert.set(key, Date.now());
+      const pol = policyFor(ws) || {};
+      const lead = pol.lead;
+      let leadLive = false;
+      if (lead) {
+        try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
+        if (leadLive) {
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead.`, { subject: `${SEAT}-watchdog` }); } catch {}
+        }
+      }
+      if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
+      log(`watchdog: ${line}`);
+    }
+    // v0.7.15 A5: a fresh doorbell heartbeat with no host message and no
+    // journal note for watchdog.silentMinutes (default 5, policy-settable)
+    // is urgent: a silent-seat alert to the lead and the owner. A
+    // prompt-waiting silence is A4's WAITING FOR A CLICK, never this.
+    function runSilentSeatWatch() {
+      const pol = policyFor(ws) || {};
+      const mins5 = Number((pol.watchdog || {}).silentMinutes ?? 5);
+      const ms = (Number.isFinite(mins5) && mins5 > 0 ? mins5 : 5) * 60_000;
+      if (current && current.pendingApproval) return; // A4 owns prompt waits
+      const lastAt = current ? current.lastAt ?? Date.now() : Date.now();
+      if (Date.now() - lastAt < ms) return;
+      const key = "silent-seat";
+      const lastAlert = watchdogLastAlert.get(key) ?? 0;
+      if (Date.now() - lastAlert < ms * 3) return;
+      watchdogLastAlert.set(key, Date.now());
+      const line = `${SEAT} SILENT SEAT: a fresh doorbell heartbeat but no host message and no journal note for ${Math.max(1, Math.round((Date.now() - lastAt) / 60000))} min${current ? ` (request ${current.msg.id} in flight)` : ""}`;
+      const lead = pol.lead;
+      let leadLive = false;
+      if (lead) {
+        try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
+        if (leadLive) {
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: check the seat or reload its window.`, { subject: "silent-seat" }); } catch {}
+        }
+      }
+      if (!leadLive) notifyOwner("seat-silent", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
+      log(`silent-seat watch: ${line}`);
+    }
+    // v0.7.15 A1 review (22 Dec): the prompt record's workspace root is a
+    // main checkout rather than the seat's own worktree (the 70-minute
+    // lead-zoo stall): raise WORKSPACE WRONG to the lead and the owner.
+    function runWorkspaceWrongWatch() {
+      let rec;
+      try { rec = JSON.parse(fs.readFileSync(promptFile, "utf8")); } catch { return; }
+      if (!rec || typeof rec.workspaceRoot !== "string") return;
+      let layout;
+      try { layout = mb.gitLayout ? mb.gitLayout(ws) : null; } catch { return; }
+      if (!layout || !layout.main) return;
+      let same;
+      try { same = typeof mb.containsPath === "function" ? mb.containsPath(rec.workspaceRoot, layout.main) : rec.workspaceRoot === layout.main; } catch { same = rec.workspaceRoot === layout.main; }
+      if (!same) return;
+      const key = "workspace-wrong";
+      const lastAlert = watchdogLastAlert.get(key) ?? 0;
+      if (Date.now() - lastAlert < WATCHDOG_MS() * 3) return;
+      watchdogLastAlert.set(key, Date.now());
+      const line = `WORKSPACE WRONG: seat ${SEAT}'s prompt is waiting in the MAIN CHECKOUT (${rec.workspaceRoot}), not the seat's own worktree; the owner's uncommitted work lives there. Interrupt the task and re-send it pinned to a worktree.`;
+      const pol = policyFor(ws) || {};
+      const lead = pol.lead;
+      let sent = false;
+      if (lead) {
+        try { mb.sendMessage(ws, SEAT, lead, line, { subject: "workspace-wrong" }); sent = true; } catch {}
+      }
+      if (!sent || !lead) notifyOwner("workspace-wrong", `Agent Bridge: ${line}`, "Show seat", "agentBridge.status");
+      log(`workspace-wrong watch: ${line}`);
     }
     // #45: requests held by a live host task. First tick that sees a held
     // request records when; after HELD_NOTICE_MS the requester is told ONCE
@@ -1582,6 +1766,11 @@ async function start(ctx) {
           // #108: the watchdog checks progress before the approval wait, so
           // both alerts can quote the same prompt.
           runWatchdog();
+          // v0.7.15 A5: the silent-seat and workspace-wrong watches run on
+          // the same tick (inside the `current` branch), and the
+          // no-current states (A4) run in the else path below.
+          runSilentSeatWatch();
+          runWorkspaceWrongWatch();
           const APPROVAL_NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
           const since = current.pendingApproval ? (current.approvalSince ?? current.waitingSince ?? current.lastAt) : current.waitingSince;
           // #180: re-check WHAT is waiting before alerting. The alert is
@@ -1620,6 +1809,12 @@ async function start(ctx) {
             const alertText = `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`;
             const lead = (policyFor(ws) || {}).lead;
             mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}), ...(!lead || lead === current.msg.from ? {} : { cc: [lead] }) });
+            // v0.7.15 A6: the lead gets their OWN message whenever the
+            // issuer is not the lead — a cc is not enough for a seat whose
+            // issuer may never read it.
+            if (lead && lead !== current.msg.from) {
+              try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch {}
+            }
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
           }
@@ -1693,7 +1888,12 @@ async function start(ctx) {
         // ends (finish/abandon releases the seat, then a later tick takes it).
         if (dispatching) return;
         const next = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal })[0];
-        if (!next) return;
+        if (!next) {
+          // v0.7.15 A4: no current request — IDLE WITH QUEUE or FINISHED
+          // AWAITING WORK, once per window.
+          runWatchdogNoCurrent();
+          return;
+        }
         mb.readInbox(ws, SEAT, { ack: true, filter: (m) => m.id === next.id });
         // v0.7.1 #98 (P0, data loss): refuse a worker task whose request
         // names the MAIN checkout of a git repo as its working folder, when
