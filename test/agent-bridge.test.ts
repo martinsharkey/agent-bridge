@@ -311,6 +311,18 @@ describe("agent-bridge seat discovery", () => {
 
 // --- Routing: a message says who it is for, and the reader is told who it is ---
 describe("agent-bridge addressing and identity", () => {
+  it("routes a single copied alert to its primary and cc recipients, while acknowledging it per seat", () => {
+    const ws = tmpWs();
+    const alert = sendMessage(ws, "zoo", "bob", "approval pending", { subject: "zoo-approval", cc: ["claude", "claude", "zoo"] });
+    assert.deepStrictEqual(alert.cc, ["claude"], "cc recipients are deduplicated and cannot include sender or primary recipient");
+    assert.deepStrictEqual(readInbox(ws, "bob").map((m) => m.id), [alert.id]);
+    assert.deepStrictEqual(readInbox(ws, "claude").map((m) => m.id), [alert.id]);
+    assert.deepStrictEqual(readInbox(ws, "zoo"), [], "the sender does not receive its own cc");
+    readInbox(ws, "bob", { ack: true });
+    assert.deepStrictEqual(readInbox(ws, "bob"), [], "acknowledgement is per seat");
+    assert.deepStrictEqual(readInbox(ws, "claude").map((m) => m.id), [alert.id], "one seat cannot acknowledge for another");
+  });
+
   it("marks a direct message for its recipient and a broadcast as information for everyone", () => {
     const ws = tmpWs();
     const direct = sendMessage(ws, "claude", "zoo", "apply CR-0001");

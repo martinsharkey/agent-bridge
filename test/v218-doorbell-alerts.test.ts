@@ -97,7 +97,7 @@ describe("v218 doorbell approval and delegated-subtask alerts", () => {
     return { ...current, ext, mb };
   }
 
-  const alerts = (h: any, to: string) => h.mb.transcript(h.ws, 500).filter((m: any) => m.from === "zoo" && m.to === to && m.subject === "zoo-approval");
+  const alerts = (h: any, to: string) => h.mb.transcript(h.ws, 500).filter((m: any) => m.from === "zoo" && (m.to === to || m.cc?.includes(to)) && m.subject === "zoo-approval");
 
   it("always alerts the lead and re-alerts when a prompt hash changes within the same request", { timeout: 20000 }, async () => {
     const h = await start({ lead: "codex" });
@@ -112,6 +112,10 @@ describe("v218 doorbell approval and delegated-subtask alerts", () => {
       const updated = alerts(h, "codex")[1];
       assert.strictEqual(updated.replyTo, undefined, "approval alert is an alert, not a terminal reply");
       assert.strictEqual(updated.approvalHash, h.mb.approvalHash("command", "npm run changed"));
+      assert.deepStrictEqual(updated.cc, ["codex"], "the lead gets the same alert as a copied recipient without duplicating the mailbox event");
+      assert.strictEqual(alerts(h, "claude").length, 2, "the requester receives the initial and changed-prompt alerts");
+      assert.strictEqual(alerts(h, "codex").length, 2, "the lead receives both prompt alerts");
+      assert.strictEqual(h.mb.readInbox(h.ws, "codex", { filter: (m: any) => m.subject === "zoo-approval" }).length, 2, "the mailbox routes copied alerts to the lead");
       assert.match(updated.body, new RegExp(request.id));
     } finally { h.ext.deactivate(); }
   });

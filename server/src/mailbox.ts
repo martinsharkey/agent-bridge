@@ -37,6 +37,8 @@ export interface Message {
   ts: string;
   from: string;
   to: string; // agent name or "*" for broadcast
+  /** Additional recipients for an alert that must retain one canonical mailbox event. */
+  cc?: string[];
   subject?: string;
   /** v0.6.6: on a zoo-approval alert, the sha256 of the exact pending prompt (kind:detail). */
   approvalHash?: string;
@@ -686,7 +688,7 @@ export function sendMessage(
   from: string,
   to: string,
   body: string,
-  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string; id?: string; via?: string; generatedBy?: string } = {}
+  opts: { subject?: string; replyTo?: string; needs?: string[]; approvalHash?: string; id?: string; via?: string; generatedBy?: string; cc?: string[] } = {}
 ): Message {
   assertName(from, "sender");
   if (to !== "*") assertName(to, "recipient");
@@ -756,6 +758,8 @@ export function sendMessage(
       return refusal;
     }
   }
+  const cc = opts.cc?.filter((seat, index, list) => seat !== from && seat !== to && list.indexOf(seat) === index);
+  for (const seat of cc ?? []) assertName(seat, "recipient");
   const fromHandle = handleFor(policy, from);
   const msg: Message = {
     // Mesh: an inbound message from a paired peer keeps its original id, so
@@ -765,6 +769,7 @@ export function sendMessage(
     from,
     to,
     body,
+    ...(cc?.length ? { cc } : {}),
     ...(opts.subject ? { subject: opts.subject } : {}),
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     ...(fromHandle ? { fromHandle } : {}),
@@ -850,7 +855,7 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
   const acked = loadAcked(ws, agent);
   // F4: a cancelled request is never new work, whatever the filter says.
   const unread = allMessages(ws).filter(
-    (m) => !m.cancelled && (m.to === agent || m.to === "*") && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
+    (m) => !m.cancelled && (m.to === agent || m.to === "*" || m.cc?.includes(agent)) && m.from !== agent && !acked.has(m.id) && (!opts.filter || opts.filter(m))
   );
   // #59: queue priorities (drop/reorder/interrupt instruction) reorder delivery
   // within the direct requests; broadcasts keep their age order around them.
@@ -2009,17 +2014,20 @@ export interface Delivered extends Message {
 
 /** Mark each message with whether it is for this seat to act on, and why. */
 export function addressFor(me: string, m: Message): Delivered {
-  if (m.to === me) {
+  if (m.to === me || m.cc?.includes(me)) {
     return { ...m, addressedTo: "you", forYou: true, note: `Sent to you (${me}) by ${m.from}. Act on it as ${me}.` };
   }
-  return {
-    ...m,
-    addressedTo: "all seats",
-    forYou: false,
-    note:
-      `Broadcast by ${m.from} to every seat: for information only. Do not act on it unless the text asks ` +
-      `${me} by name; if you are unsure, ask ${m.from} directly instead of acting.`,
-  };
+  if (m.to === "*") {
+    return {
+      ...m,
+      addressedTo: "all seats",
+      forYou: false,
+      note:
+        `Broadcast by ${m.from} to every seat: for information only. Do not act on it unless the text asks ` +
+        `${me} by name; if you are unsure, ask ${m.from} directly instead of acting.`,
+    };
+  }
+  return { ...m, addressedTo: "all seats", forYou: false, note: `This message is addressed to ${m.to}, not you (${me}); do not act on it.` };
 }
 
 /** What a seat receives: who it is, then its messages, each marked for it or not. */

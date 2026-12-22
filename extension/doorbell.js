@@ -1130,9 +1130,6 @@ async function start(ctx) {
         // and the approval-decided note is sent only then, by
         // settlePressConfirm above.
         current.pendingApproval.pressedAt = Date.now();
-        current.approvalNotified = true;
-        current.lastApprovalAlertHash = hash;
-        current.pressConfirm = { requestId: current.msg.id, hash, from: current.msg.from, by: dec.by, decision: dec.decision, reason: reason181, askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.pendingApproval.pressedAt, pressedAt: current.pendingApproval.pressedAt, confirmMs: Number(process.env.AGENT_BRIDGE_PRESS_CONFIRM_MS || 10000) };
         recordPendingApproval();
         current.pressConfirm = {
           requestId: current.msg.id,
@@ -1621,11 +1618,8 @@ async function start(ctx) {
                 })`;
             const decideHow = hash ? `\n\nTo decide it through the bridge (issuer or lead only): the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject ${hash} [reason]\`.` : "";
             const alertText = `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`;
-            mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
             const lead = (policyFor(ws) || {}).lead;
-            if (lead && lead !== current.msg.from) {
-              try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch (e) { log(`lead approval alert failed: ${e && e.message ? e.message : e}`); }
-            }
+            mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}), ...(!lead || lead === current.msg.from ? {} : { cc: [lead] }) });
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
           }
