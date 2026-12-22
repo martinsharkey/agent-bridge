@@ -2,7 +2,7 @@
   "name": "agent-bridge",
   "displayName": "Agent Bridge",
   "description": "Per-window doorbell connecting the workspace agent-bridge mailbox to the roo-family agent extensions in this window (any host in hosts/registry.json or workspace policy), so other agents can prompt them synchronously.",
-  "version": "0.7.14",
+  "version": "0.7.15",
   "publisher": "martinsharkey",
   "license": "Apache-2.0",
   "private": true,
