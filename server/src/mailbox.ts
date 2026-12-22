@@ -1434,8 +1434,8 @@ export interface ApprovalResult {
   applied: boolean;
   /** "APPROVED …", "REJECTED …", "NOT APPLIED …" or "REFUSED: owner-only". */
   result: string;
-  /** The requester's message id the decision was made for. */
-  requestId: string;
+  /** The requester's message id the decision was made for; null when a seat's prompt was decided by hash (no request). */
+  requestId: string | null;
 }
 
 /** #194: the decision file's reason cap. The saved reason is the worker's
@@ -1614,7 +1614,7 @@ export function decideSeatApproval(
   writeAtomic(path.join(bridgeRoot(ws), `decision-${seat}.json`), JSON.stringify({ requestId: null, decision, hash, reason: savedReason, by, at: new Date().toISOString() }));
   const what = decision === "approve" ? "APPROVED" : "REJECTED";
   appendAudit(ws, { event: "approval-decided", seat: by, pid: process.pid, targetSeat: seat, decision, approvalHash: hash, reason: reason.slice(0, 500) });
-  appendJournal(ws, seat, { kind: "decision", task: null, text: `${what} by ${by}${reason ? `: ${reason}` : ""} (by seat, hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by, bySeat: true } });
+  appendJournal(ws, seat, { kind: "decision", text: `${what} by ${by}${reason ? `: ${reason}` : ""} (by seat, hash ${hash.slice(0, 12)})`.slice(0, 500), source: "bridge", data: { decision, hash, by, bySeat: true } });
   return {
     applied: true,
     result: `${what} by ${by}${reason ? `: ${savedReason}` : ""}; the doorbell presses ${decision === "approve" ? "approve" : "reject"} when ${seat}'s waiting prompt still matches hash ${hash.slice(0, 12)}`,

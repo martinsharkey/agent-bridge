@@ -11,6 +11,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 // #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
 import { mkdtemp } from "./helpers/temp-dir.js";
+// A workspace counts as set up once a host config names agent-bridge (the same fixture test/v189 uses).
+function initWs(prefix: string): string {
+  const ws = mkdtemp(prefix);
+  fs.mkdirSync(path.join(ws, ".roo"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".roo", "mcp.json"), JSON.stringify({ mcpServers: { "agent-bridge": { command: "node", args: [], alwaysAllow: ["whoami", "send"] } } }));
+  return ws;
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mailboxPath = path.join(root, "extension", "mailbox.mjs");
@@ -23,7 +30,7 @@ describe("agent-bridge v0.7.15 C: unique seat identity with a friendly name", ()
   });
 
   it("the first heartbeat generates a permanent seat id; later heartbeats never change it", () => {
-    const ws = mkdtemp("ab-c1-");
+    const ws = initWs("ab-c1-");
     const a1 = mb.heartbeat(ws, "zoo");
     assert.match(a1.seatId, /^seat_[0-9A-Z]{26}$/, `the seat id is a prefixed ULID: ${a1.seatId}`);
     const a2 = mb.heartbeat(ws, "zoo", { inbox: "busy: request x" });
@@ -34,7 +41,7 @@ describe("agent-bridge v0.7.15 C: unique seat identity with a friendly name", ()
   });
 
   it("a friendly name is renameable without changing the id", () => {
-    const ws = mkdtemp("ab-c2-");
+    const ws = initWs("ab-c2-");
     const a1 = mb.heartbeat(ws, "zoo", { friendlyName: "MBP Zoo 1" });
     assert.strictEqual(a1.friendlyName, "MBP Zoo 1");
     const a2 = mb.heartbeat(ws, "zoo", { friendlyName: "Desk Zoo" });
@@ -43,7 +50,7 @@ describe("agent-bridge v0.7.15 C: unique seat identity with a friendly name", ()
   });
 
   it("list_agents shows both the name and the id", () => {
-    const ws = mkdtemp("ab-c3-");
+    const ws = initWs("ab-c3-");
     const a = mb.heartbeat(ws, "zoo", { friendlyName: "Air Zoo" });
     const list = mb.listAgents(ws);
     const zoo = list.find((x: any) => x.name === "zoo");
@@ -53,7 +60,7 @@ describe("agent-bridge v0.7.15 C: unique seat identity with a friendly name", ()
   });
 
   it("resolveSeat accepts an id or a name; an ambiguous name is refused with the matching ids, never guessed", () => {
-    const ws = mkdtemp("ab-c4-");
+    const ws = initWs("ab-c4-");
     const zoo = mb.heartbeat(ws, "zoo");
     const claude = mb.heartbeat(ws, "claude");
     // By id.

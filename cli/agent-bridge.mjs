@@ -1295,6 +1295,7 @@ else if (cmd === "onboard") {
   // bound, and record whether it exited 2 (wake) in wake-state-<seat>.json
   // (B6: doctor reads this file).
   const pendingFile = path.join(ws, ".agent-bridge", `wake-${seat}.json`);
+  fs.mkdirSync(path.dirname(pendingFile), { recursive: true }); // a workspace not yet initialised has no .agent-bridge/
   fs.writeFileSync(pendingFile, JSON.stringify({ from: "onboard-test", body: "test wake from agent-bridge onboard", at: new Date().toISOString() }));
   let testWake = false;
   try {

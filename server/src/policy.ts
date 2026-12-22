@@ -163,7 +163,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -306,6 +306,27 @@ export function validatePolicy(raw: unknown): Policy {
       map[seat] = list as string[];
     }
     out.interruptibleBy = map;
+  }
+  if (p.grants !== undefined) {
+    // v0.7.15 D: delegation grants. Validated here so a malformed grant is a
+    // policy error (the whole file is then ignored, fail closed), never a
+    // silently accepted capability.
+    if (!Array.isArray(p.grants)) throw new Error("grants must be a list of {id, seat, capability, grantedBy, scope?, expiresAt?}");
+    const grants: Grant[] = [];
+    for (const [i, raw] of (p.grants as unknown[]).entries()) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`grants[${i}] must be an object`);
+      const g = raw as Record<string, unknown>;
+      if (typeof g.id !== "string" || g.id.trim() === "") throw new Error(`grants[${i}].id must be a non-empty string`);
+      if (typeof g.seat !== "string" || !SEAT_RE.test(g.seat)) throw new Error(`grants[${i}].seat must be a seat name (lowercase letters, digits, dashes; max 32)`);
+      if (typeof g.capability !== "string" || g.capability.trim() === "") throw new Error(`grants[${i}].capability must be a non-empty string`);
+      if (typeof g.grantedBy !== "string" || g.grantedBy.trim() === "") throw new Error(`grants[${i}].grantedBy must name who granted it`);
+      if (g.scope !== undefined && (typeof g.scope !== "object" || g.scope === null || Array.isArray(g.scope))) throw new Error(`grants[${i}].scope must be an object`);
+      for (const key of ["expiresAt", "grantedAt"]) {
+        if (g[key] !== undefined && (typeof g[key] !== "string" || !Number.isFinite(Date.parse(g[key] as string)))) throw new Error(`grants[${i}].${key} must be an ISO date`);
+      }
+      grants.push(g as unknown as Grant);
+    }
+    out.grants = grants;
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {

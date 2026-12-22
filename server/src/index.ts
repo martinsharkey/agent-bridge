@@ -578,6 +578,7 @@ server.registerTool(
         if (route) return ok(await meshCall(workspace, route.alias, "decide", { as: identity, seat: route.seat, decision, hash: approvalHash, ...(reason ? { reason: reason.slice(0, 4000) } : {}) }));
         return ok(decideSeatApproval(workspace, identity, seat, decision, approvalHash, reason));
       }
+      if (!requestId) throw new Error("give requestId or seat");
       // A request that was sent to a paired workspace's seat is decided there.
       const sent = allMessages(workspace).find((m) => m.id === requestId);
       const route = sent ? meshRoute(workspace, sent.to) : null;
