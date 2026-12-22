@@ -99,10 +99,24 @@ export function readWake(ws: string, seat: string): WakeStatus | undefined {
   try { return JSON.parse(fs.readFileSync(path.join(wakeDir(ws), `${seat}.json`), "utf8")) as WakeStatus; } catch { return undefined; }
 }
 
+// v0.7.15 C (Addendum 2, 22 Dec 2026): unique permanent seat identity.
+// Evidence: the same seat name claude exists on two workspaces; decisions
+// were logged as "APPROVED by claude" or "APPROVED by air-claude"
+// depending on the path. Every seat gets a permanent id (seat_ + a
+// ULID-style timestamp+random string) generated ONCE at onboarding and
+// never edited, plus a friendly display name that can be renamed without
+// breaking history. Messages, approvals and the audit refer to the name as
+// before (wire compatibility); the id rides in the seat record, the audit
+// rows and list_agents.
+
 export interface AgentInfo {
   name: string;
   lastSeen: string;
   pid: number;
+  /** v0.7.15 C: the permanent seat id (seat_<ulid>), generated once at onboarding, never edited or reused. */
+  seatId?: string;
+  /** v0.7.15 C: the friendly display name (e.g. "Air Lead"), renameable without changing the id. */
+  friendlyName?: string;
   /** F20: the estate-unique handle from policy.json, when set. */
   handle?: string;
   /** #52: how this seat is woken and whether that was last confirmed (wake/<seat>.json). */
@@ -197,7 +211,7 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight" | "serverScript" | "wakeState">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight" | "serverScript" | "wakeState" | "friendlyName">
 >;
 // `inflight` is carried on the seat record for `agents` (#76) but is NOT part
 // of the identity digest: it changes every heartbeat by design.
@@ -482,6 +496,23 @@ export function isPidAlive(pid: number): boolean {
  * plain heartbeat from a later send never erases the host or model recorded at
  * registration.
  */
+/** v0.7.15 C: a ULID-style seat id — 10 chars of ms timestamp (Crockford
+ * base32) + 16 chars of crypto randomness, prefixed seat_. Generated once
+ * per seat at onboarding; never edited, never reused. */
+export function generateSeatId(): string {
+  const enc = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  let ts = Date.now();
+  let time = "";
+  for (let i = 0; i < 10; i++) {
+    time = enc[ts % 32] + time;
+    ts = Math.floor(ts / 32);
+  }
+  let rand = "";
+  const bytes = crypto.randomBytes(16);
+  for (let i = 0; i < 16; i++) rand += enc[bytes[i] % 32];
+  return `seat_${time}${rand}`;
+}
+
 export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): AgentInfo {
   assertName(agent);
   ensureDirs(ws);
@@ -493,6 +524,13 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
     /* first registration */
   }
   const info: AgentInfo = { name: agent, lastSeen: new Date().toISOString(), pid: process.pid };
+  // v0.7.15 C: the permanent id is generated ONCE — the first heartbeat
+  // that finds no id on the record writes one; no later heartbeat ever
+  // changes it (an existing id is kept as-is, and a rename never touches
+  // it). The friendly name is renameable by the seat or the policy.
+  info.seatId = prev.seatId ?? generateSeatId();
+  if (meta.friendlyName ?? prev.friendlyName) info.friendlyName = meta.friendlyName ?? prev.friendlyName;
+  if (!info.friendlyName && prev.name && prev.seatId) info.friendlyName = prev.friendlyName;
   const prevWakeState = prev.wakeState;
   for (const key of IDENTITY_KEYS) {
     const value = meta[key] ?? prev[key];
@@ -598,6 +636,29 @@ export function listAgents(ws: string, opts: { doorbellSeats?: string[] } = {}):
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * v0.7.15 C: resolve a seat by id or by name. A name that matches exactly
+ * one seat resolves; an AMBIGUOUS name (the same seat name on this mesh —
+ * e.g. a peer's <alias>-<seat> whose friendly name collides) is refused
+ * with the list of matching ids, never guessed. A seat id resolves
+ * directly (seat_<ulid>).
+ */
+export function resolveSeat(ws: string, idOrName: string): AgentInfo {
+  ensureDirs(ws);
+  const all = listAgents(ws);
+  // An exact seat id wins outright.
+  const byId = all.find((a) => a.seatId === idOrName);
+  if (byId) return byId;
+  // An exact name match.
+  const byName = all.filter((a) => a.name === idOrName || a.friendlyName === idOrName);
+  if (byName.length === 1) return byName[0];
+  if (byName.length > 1) {
+    const ids = byName.map((a) => `${a.name} (${a.seatId ?? "no id"})`).join(", ");
+    throw new Error(`ambiguous seat name '${idOrName}': it matches ${byName.length} seats — ${ids}. Use the seat id (seat_...) instead; the bridge never guesses.`);
+  }
+  throw new Error(`no seat matches '${idOrName}'`);
 }
 
 // --- #84 part 2: the doorbell's own heartbeat --------------------------------
