@@ -114,6 +114,7 @@ function notifyOwner(kind, text, action, command) {
  *   waitingSince?: number; question?: string;
  *   pendingApproval?: { kind: string; detail: string; askTs: number } | null;
  *   approvalSince?: number | null; lastAt?: number;
+ *   lastApprovalAlertHash?: string | null; childStartedAt?: number; childLastProgressAt?: number; childStallNotified?: boolean;
  * } }>} seats
  */
 
@@ -732,6 +733,9 @@ async function start(ctx) {
           taskId: current.taskId,
           ...(current.childTaskId ? { childTaskId: current.childTaskId } : {}),
           startedAt: current.lastAt ?? Date.now(),
+          ...(current.childStartedAt ? { childStartedAt: current.childStartedAt } : {}),
+          ...(current.childLastProgressAt ? { childLastProgressAt: current.childLastProgressAt } : {}),
+          ...(current.childStallNotified ? { childStallNotified: true } : {}),
         }));
       } catch (e) {
         out.appendLine(`inflight save failed: ${e && e.message ? e.message : e}`);
@@ -782,6 +786,10 @@ async function start(ctx) {
           // its timer); the fresh doorbell re-arms it below with the
           // remaining window.
           pressConfirm: handed.pressConfirm ?? null,
+          lastApprovalAlertHash: handed.lastApprovalAlertHash ?? null,
+          childStartedAt: handed.childStartedAt ?? null,
+          childLastProgressAt: handed.childLastProgressAt ?? null,
+          childStallNotified: handed.childStallNotified ?? false,
         };
         recordPendingApproval();
         if (current.pressConfirm) {
@@ -800,6 +808,8 @@ async function start(ctx) {
         if (current.pendingApproval) {
           current.pendingApproval = null;
           current.approvalSince = null;
+          current.lastApprovalAlertHash = null;
+          current.approvalNotified = false;
           recordPendingApproval();
         }
         // #180: the task resumed, so whatever ask it was waiting on is
@@ -864,6 +874,7 @@ async function start(ctx) {
       return { requestId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}), ...(lastProgressMinutesAgo !== undefined ? { lastProgressMinutesAgo } : {}) };
     }
     const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
+  let bobWakeSnapshot = () => undefined;
     const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
     // v0.7.1 #88 (a): the lead's reload instruction. Authority was checked on
     // the mailbox side (policy lead / human seat, audited); here the doorbell
@@ -923,7 +934,7 @@ async function start(ctx) {
       if (done) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
       clearAbortHold();
       if (done) {
-        jr("abandoned", { task: done.msg.id, text: `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500) });
+        try { mb.closeRequest(ws, SEAT, done.msg.id, "abandoned", `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500)); } catch {}
         try {
           // #98: say plainly that an interrupt instruction runs as a NEW task
           // with no memory of the interrupted one, so the lead never reads the
@@ -932,7 +943,7 @@ async function start(ctx) {
           // pending when the interrupt landed, the reply says so, and only
           // that (no new status plumbing).
           const openPrompt178 = done.pendingApproval ? ` Note: a ${done.pendingApproval.kind} prompt may still be open in the panel.` : "";
-          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}. Any instruction you sent with the interrupt runs as a new task with no memory of the interrupted one; do not read its account as the earlier task's.${openPrompt178}`);
+          mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED by ${it.by}: ${it.reason ?? "interrupted"}. Any instruction you sent with the interrupt runs as a new task with no memory of the interrupted one; do not read its account as the earlier task's.${openPrompt178}`, "abandoned");
         } catch (e) {
           log(`interrupt reply failed: ${e && e.message ? e.message : e}`);
         }
@@ -960,6 +971,7 @@ async function start(ctx) {
           requestId: current.msg.id,
           kind: current.pendingApproval.kind,
           text: `${current.pendingApproval.kind}:${current.pendingApproval.detail}`,
+          askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.approvalSince,
           // #178: set while a press on this exact prompt is awaiting
           // confirmation; the mailbox refuses a second decision on it until
           // the watch settles (NOT CONFIRMED takes the marker off).
@@ -996,6 +1008,10 @@ async function start(ctx) {
       // happened. A stale timer must never settle a NEWER request's watch.
       if (!current || current.pressConfirm !== pc) return;
       current.pressConfirm = null;
+      if (!confirmed && current.pendingApproval && current.pendingApproval.pressedAt) {
+        delete current.pendingApproval.pressedAt;
+        recordPendingApproval();
+      }
       const what = pc.decision === "approve" ? "APPROVED" : "REJECTED";
       // #181: say what happened to the rejection's reason. Either it was
       // delivered to the worker as the denial's feedback (sendMessage on a
@@ -1019,17 +1035,17 @@ async function start(ctx) {
               try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.${reasonNote181}`, { subject: "approval-decided" }); } catch {}
             }
           } else {
-            mb.sendMessage(ws, SEAT, pc.from, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" });
+            for (const to of new Set([pc.by, pc.from])) {
+              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" }); } catch {}
+            }
           }
         } else {
-          if (current.pendingApproval && current.pendingApproval.pressedAt) {
-            delete current.pendingApproval.pressedAt;
-            recordPendingApproval();
-          }
           const note = `${SEAT}: the ${pc.decision} pressed for your request ${pc.requestId} (${what} by ${pc.by}) is PRESS NOT CONFIRMED: the host shows no sign the prompt was answered; it may still be open. The prompt's record is kept, so the same decision (same hash) can be sent again.${reasonNote181}`;
           for (const to of new Set([pc.by, pc.from])) {
             try { mb.sendMessage(ws, SEAT, to, note, { subject: "approval-decided" }); } catch {}
           }
+          current.approvalNotified = true;
+          current.lastApprovalAlertHash = pc.hash;
         }
       } catch {}
       log(`press confirm settled (${confirmed ? "confirmed" : "not confirmed"}) for request ${pc.requestId}`);
@@ -1100,10 +1116,10 @@ async function start(ctx) {
         // waitingSince too stops the approval-notify tick firing a "not
         // captured" alert milliseconds after every press.
         current.waitingSince = null;
-        // The press itself counts as the response for the notify tick; a
-        // genuinely NEW ask re-arms it (the different-ask branch in the
-        // message handler), and a NOT CONFIRMED settle tells everyone anyway.
+        // The press itself suppresses repeat alerts for this same prompt.
+        // A changed hash is detected independently and re-arms its alert.
         current.approvalNotified = true;
+        current.lastApprovalAlertHash = hash;
         // #180: the press does NOT mark the ask answered. A press can report
         // success while the host never runs the command (seen live, #115),
         // and the alert must still fire then. A newer message or taskActive
@@ -1114,9 +1130,13 @@ async function start(ctx) {
         // and the approval-decided note is sent only then, by
         // settlePressConfirm above.
         current.pendingApproval.pressedAt = Date.now();
+        current.approvalNotified = true;
+        current.lastApprovalAlertHash = hash;
+        current.pressConfirm = { requestId: current.msg.id, hash, from: current.msg.from, by: dec.by, decision: dec.decision, reason: reason181, askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.pendingApproval.pressedAt, pressedAt: current.pendingApproval.pressedAt, confirmMs: Number(process.env.AGENT_BRIDGE_PRESS_CONFIRM_MS || 10000) };
         recordPendingApproval();
         current.pressConfirm = {
           requestId: current.msg.id,
+          hash,
           from: current.msg.from,
           by: dec.by,
           decision: dec.decision,
@@ -1196,6 +1216,10 @@ async function start(ctx) {
     on("message", ({ taskId, message }) => {
       if (!current || !isTracked(taskId) || !message) return;
       current.lastAt = Date.now();
+      if (current.childTaskId && taskId === current.childTaskId) {
+        current.childLastProgressAt = current.lastAt;
+        current.childStallNotified = false;
+      }
       // #97: an approval-kind ask is recorded even while its text is still
       // streaming (partial) — the ask itself is the wait, and a partial ask
       // was previously ignored outright (one recorded miss).
@@ -1225,6 +1249,10 @@ async function start(ctx) {
           ts: typeof message.ts === "number" ? message.ts : Date.now(),
           answered: false,
         };
+        if (current.childTaskId && taskId === current.childTaskId) {
+          current.childLastProgressAt = Date.now();
+          current.childStallNotified = false;
+        }
       } else if (current.lastAsk && !current.lastAsk.answered) {
         const msgTs = typeof message.ts === "number" ? message.ts : null;
         if (msgTs !== null && msgTs > current.lastAsk.ts) {
@@ -1256,6 +1284,8 @@ async function start(ctx) {
           // again never re-alerts.
           current.approvalNotified = false;
           current.waitingSince = Date.now();
+          current.approvalSince = Date.now();
+          recordPendingApproval();
           // #178: a genuinely NEW ask replaces the pressed one, so the press
           // on the earlier prompt can no longer settle (the host moved on to
           // a different prompt) and the new wait's alert is re-armed.
@@ -1300,6 +1330,8 @@ async function start(ctx) {
             if (current.pressConfirm) settlePressConfirm(true);
             current.pendingApproval = null;
             current.approvalSince = null;
+            current.lastApprovalAlertHash = null;
+            current.approvalNotified = false;
             current.stallNotified = false; // the wait ended: the lease may note a new one
             recordPendingApproval();
           }
@@ -1329,6 +1361,11 @@ async function start(ctx) {
     A.disposers.push(clearAbortHold);
     on("taskAborted", (taskId) => {
       if (!current) return;
+      if (taskId === current.childTaskId && current.childTaskId) {
+        current.childLastProgressAt = Date.now();
+        current.lastAt = Date.now();
+        current.childStallNotified = false;
+      }
       if (taskId === current.taskId && current.childTaskId) {
         log(`ignoring abort of parent ${taskId}: it delegated to child ${current.childTaskId}`);
         return;
@@ -1350,6 +1387,10 @@ async function start(ctx) {
       if (!current || parent !== current.taskId) return;
       clearAbortHold();
       current.childTaskId = child;
+      current.childStartedAt = Date.now();
+      current.childLastProgressAt = Date.now();
+      current.childStallNotified = false;
+      current.lastAt = current.childStartedAt;
       saveInflight();
       jr("goal", { task: current.msg.id, parent: current.msg.id, refs: [child], text: `delegated subtask ${child} for this request` });
       try {
@@ -1362,11 +1403,23 @@ async function start(ctx) {
     on("taskDelegationCompleted", (parent, child) => {
       if (current && parent === current.taskId) {
         clearAbortHold();
+        current.childTaskId = null;
+        current.childStartedAt = null;
+        current.childLastProgressAt = null;
+        current.lastAt = Date.now();
         log(`subtask ${child} completed for request ${current.msg.id}; parent ${parent} resuming`);
       }
     });
     on("taskDelegationResumed", (parent, child) => {
-      if (current && parent === current.taskId) log(`parent ${parent} resumed after subtask ${child}`);
+      if (current && parent === current.taskId) {
+        current.lastAt = Date.now();
+        current.pendingApproval = null;
+        current.approvalSince = null;
+        current.lastApprovalAlertHash = null;
+        current.approvalNotified = false;
+        recordPendingApproval();
+        log(`parent ${parent} resumed after subtask ${child}`);
+      }
     });
 
     function finish(text) {
@@ -1378,31 +1431,17 @@ async function start(ctx) {
       // events are advisory; current is the authority).
       state = "idle";
       if (done) {
-        // #120: the terminal close goes through mb.closeRequest (the shared
-        // claim), so the doorbell's finish and the server's replyTo-done
-        // cannot both journal a terminal entry for one request. Only a
-        // request with NO envelope falls back to the plain append; an
-        // already-closed request appends nothing.
-        const kind = /^ABORTED:/.test(text) ? "abandoned" : "done";
-        let r;
-        try { r = mb.closeRequest(ws, SEAT, done.msg.id, kind, text.slice(0, 500)); }
-        catch { r = "failed"; }
-        if (r === "no-envelope") {
-          deleteEnvelope(done.msg.id); // #151 fallback: still gone at the terminal outcome
-          jr(kind, { task: done.msg.id, text: text.slice(0, 500) });
-        }
-        // #120 follow-up: a "failed" claim appends nothing here, as the
-        // server side does — the failed close is already audited inside
-        // closeRequest, and a fallback terminal entry would double-journal
-        // the request when the real closer (the server's replyTo) already
-        // claimed it.
+        // Preserve the host's terminal lifecycle outcome alongside the atomic
+        // reply claim (the reply path writes its own correlated terminal row).
+        if (/^ABORTED:/.test(text)) jr("abandoned", { task: done.msg.id, text: text.slice(0, 500) });
+        deleteEnvelope(done.msg.id); // #151: terminal state removes its resume envelope
       }
       try {
         const already = mb.transcript(ws, 500).some((m) => m.from === SEAT && m.replyTo === done.msg.id);
         if (already) { log(`${SEAT} already replied to ${done.msg.id}; not sending a second reply`); return; }
       } catch {}
       try {
-        mb.replyTo(ws, SEAT, done.msg.id, text);
+        mb.replyTo(ws, SEAT, done.msg.id, text, /^ABORTED:/.test(text) ? "abandoned" : "done");
         log(`replied to ${done.msg.from} for ${done.msg.id}`);
       } catch (e) {
         log(`reply failed: ${e.message}`);
@@ -1496,7 +1535,7 @@ async function start(ctx) {
             current = null;
             clearInflight();
             const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
-            try { mb.replyTo(ws, SEAT, done.msg.id, note); } catch {}
+            try { mb.replyTo(ws, SEAT, done.msg.id, note, "abandoned"); } catch {}
             notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
             log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
             return;
@@ -1547,7 +1586,7 @@ async function start(ctx) {
           // both alerts can quote the same prompt.
           runWatchdog();
           const APPROVAL_NOTIFY_MS = Number(process.env.AGENT_BRIDGE_APPROVAL_NOTIFY_MS || 20000);
-          const since = current.waitingSince ?? (current.pendingApproval ? current.lastAt : null);
+          const since = current.pendingApproval ? (current.approvalSince ?? current.waitingSince ?? current.lastAt) : current.waitingSince;
           // #180: re-check WHAT is waiting before alerting. The alert is
           // sent only when the task's latest ask (tracked from the message
           // events above) is an approval kind and is still unanswered. A
@@ -1562,8 +1601,13 @@ async function start(ctx) {
           const askSuppressesAlert = Boolean(
             current.lastAsk && (current.lastAsk.answered || !APPROVAL_ASKS.includes(current.lastAsk.kind))
           );
-          if (since && !current.question && !current.approvalNotified && !askSuppressesAlert && Date.now() - since > APPROVAL_NOTIFY_MS) {
+          const approvalHashNow = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
+          const approvalAlertHashChanged = Boolean(current.pendingApproval && current.lastApprovalAlertHash && current.lastApprovalAlertHash !== approvalHashNow);
+          if (approvalAlertHashChanged) { current.approvalNotified = false; current.lastApprovalAlertHash = null; }
+          const approvalSinceForAlert = since;
+          if (approvalSinceForAlert && !current.question && (!current.approvalNotified || approvalAlertHashChanged) && !askSuppressesAlert && Date.now() - approvalSinceForAlert > APPROVAL_NOTIFY_MS) {
             current.approvalNotified = true;
+            current.lastApprovalAlertHash = approvalHashNow;
             const hash = current.pendingApproval ? mb.approvalHash(current.pendingApproval.kind, current.pendingApproval.detail) : undefined;
             if (current.pendingApproval && mb.ownerOnly && mb.ownerOnly(`${current.pendingApproval.kind}:${current.pendingApproval.detail}`, mb.ownerOnlyList(ws))) {
               notifyOwner("owner-only-approval", `Agent Bridge: seat ${SEAT} is waiting on an owner-only command the bridge will not press: ${current.pendingApproval.detail}`, "Open panel", "agentBridge.status");
@@ -1576,9 +1620,28 @@ async function start(ctx) {
                   current.lastSeenText ? `; last message seen: ${String(current.lastSeenText).slice(0, 600)}` : "; no message seen for this task"
                 })`;
             const decideHow = hash ? `\n\nTo decide it through the bridge (issuer or lead only): the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject ${hash} [reason]\`.` : "";
-            mb.sendMessage(ws, SEAT, current.msg.from, `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
+            const alertText = `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`;
+            mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
+            const lead = (policyFor(ws) || {}).lead;
+            if (lead && lead !== current.msg.from) {
+              try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch (e) { log(`lead approval alert failed: ${e && e.message ? e.message : e}`); }
+            }
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
+          }
+          if (current.childTaskId) {
+            const stallConfig = (policyFor(ws) || {}).subtasks || {};
+            const stallMinutes = Number(stallConfig.stallMinutes);
+            const childProgressAt = current.childLastProgressAt ?? current.childStartedAt ?? Date.now();
+            const childIdleMs = Date.now() - childProgressAt;
+            if (Number.isFinite(stallMinutes) && stallMinutes > 0 && childIdleMs >= stallMinutes * 60_000 && !current.childStallNotified) {
+              current.childStallNotified = true;
+              const lead = (policyFor(ws) || {}).lead;
+              const alert = `${SEAT} delegated subtask ${current.childTaskId} for parent request ${current.msg.id} has made no progress for ${Math.round(childIdleMs / 60_000)} min. It can be interrupted with the interrupt tool; optionally include an instruction to run next.`;
+              if (lead) {
+                try { mb.sendMessage(ws, SEAT, lead, alert, { subject: "subtask-stalled" }); } catch (e) { log(`subtask-stalled alert failed: ${e && e.message ? e.message : e}`); }
+              } else notifyOwner("subtask-stalled", `Agent Bridge: ${alert}`, "Show seat", "agentBridge.status");
+            }
           }
           {
             const defaults = mb.leaseDefaults();
@@ -1882,7 +1945,7 @@ async function start(ctx) {
         current = null;
         clearInflight();
         deleteEnvelope(msg.id); // #151: released-unknown is a terminal outcome
-        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`); } catch {}
+        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`, "abandoned"); } catch {}
         notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
         return;
@@ -1957,7 +2020,7 @@ async function start(ctx) {
           deleteEnvelope(done.msg.id);
           jr("abandoned", { task: done.msg.id, text: `auto-resume failed: startNewTask threw twice (${String(second && second.message ? second.message : second).slice(0, 200)})`.slice(0, 500) });
           try {
-            mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} could not resume your request ${done.msg.id} after the reload (startNewTask failed twice: ${second && second.message ? second.message : second}); no task was started. Re-send the request to run it again.`);
+            mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} could not resume your request ${done.msg.id} after the reload (startNewTask failed twice: ${second && second.message ? second.message : second}); no task was started. Re-send the request to run it again.`, "abandoned");
           } catch {}
           return;
         } finally {
@@ -1982,7 +2045,7 @@ async function start(ctx) {
           deleteEnvelope(done2.msg.id);
           jr("abandoned", { task: done2.msg.id, text: `auto-resume failed: ${String(e && e.message ? e.message : e).slice(0, 300)}`.slice(0, 500) });
           try {
-            mb.replyTo(ws, SEAT, done2.msg.id, `INTERRUPTED: ${product} could not resume your request ${done2.msg.id} after the reload (${e && e.message ? e.message : e}); no task was started. Re-send the request to run it again.`);
+            mb.replyTo(ws, SEAT, done2.msg.id, `INTERRUPTED: ${product} could not resume your request ${done2.msg.id} after the reload (${e && e.message ? e.message : e}); no task was started. Re-send the request to run it again.`, "abandoned");
           } catch {}
         }
       }
@@ -2001,9 +2064,17 @@ async function start(ctx) {
           ...(current.waitingSince != null ? { waitingSince: current.waitingSince } : {}),
           ...(current.question ? { question: current.question } : {}),
           ...(current.pendingApproval ? { pendingApproval: current.pendingApproval } : {}),
+          ...(current.lastApprovalAlertHash ? { lastApprovalAlertHash: current.lastApprovalAlertHash } : {}),
+          ...(current.childStartedAt ? { childStartedAt: current.childStartedAt } : {}),
+          ...(current.childLastProgressAt ? { childLastProgressAt: current.childLastProgressAt } : {}),
+          ...(current.childStallNotified ? { childStallNotified: true } : {}),
           ...(current.approvalSince != null ? { approvalSince: current.approvalSince } : {}),
           ...(current.lastAt != null ? { lastAt: current.lastAt } : {}),
           ...(pressConfirm ? { pressConfirm } : {}),
+          ...(current.lastApprovalAlertHash ? { lastApprovalAlertHash: current.lastApprovalAlertHash } : {}),
+          ...(current.childStartedAt ? { childStartedAt: current.childStartedAt } : {}),
+          ...(current.childLastProgressAt ? { childLastProgressAt: current.childLastProgressAt } : {}),
+          ...(current.childStallNotified ? { childStallNotified: true } : {}),
         },
       };
     }
@@ -2016,7 +2087,7 @@ async function start(ctx) {
       restoreInflight,
       handoverOut,
       beat: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); }
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}), ...(host.api === "bob-api" ? { wakeState: bobDoorbellSnapshot() } : {}) }); }
         catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
         // #84 part 2: the doorbell's OWN heartbeat, separate from the MCP seat
         // record — the extension host's pid, this window (vscode.env.sessionId,
@@ -2028,7 +2099,7 @@ async function start(ctx) {
       },
       inboxState,
       announce: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); } catch {}
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}), ...(host.api === "bob-api" ? { wakeState: bobWakeSnapshot() } : {}) }); } catch {}
         try {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
@@ -2358,6 +2429,7 @@ async function startBobDoorbell(A, host, { ws, mb, policy, out }) {
     },
     notify: (t) => { try { vscode.window.showInformationMessage(t); } catch {} },
   });
+  bobWakeSnapshot = () => bell.snapshot();
   log(`bob doorbell: ${ext.id} ${ext.packageJSON?.version ?? ""} for seat ${seat}, delivery ${wake.delivery} (fallback ${wake.fallback})`);
   let busy = false;
   const t = setInterval(async () => {

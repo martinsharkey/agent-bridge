@@ -90,6 +90,13 @@ export interface HostEntry {
   match: { extensionIds?: string[]; clientNames?: string[] };
   defaultSeat: string;
   api: HostApi;
+  /** Truthful declarative capabilities; evidence and unsupported states remain explicit. */
+  capabilities?: {
+    receive?: { mode: string; state: string; evidence?: string };
+    approval?: { mode: string; state?: string; evidence?: string };
+    interrupt?: { mode: string; state?: string; evidence?: string };
+    queue?: { mode: string; evidence?: string };
+  };
   /** bob-api hosts: how the doorbell delivers a message (see extension/bob-wake.js). */
   wake?: {
     delivery: "current-chat" | "new-task" | "listener";
@@ -99,8 +106,9 @@ export interface HostEntry {
     logsDir: string;
     pollMs: number;
     quietMs: number;
-    userIdleMs: number;
     confirmMs: number;
+    requestBackoffMs: number;
+    maxAttempts: number;
     focusSettleMs: number;
     /** How often the OS permission for the key press is re-checked. */
     permissionCheckMs: number;

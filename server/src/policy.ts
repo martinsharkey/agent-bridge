@@ -72,6 +72,7 @@ export interface Policy {
    * most every noProgressMinutes×3). Default 10.
    */
   watchdog?: { noProgressMinutes?: number };
+  subtasks?: { stallMinutes?: number };
   /**
    * #59: who may interrupt a worker seat (stop its task, control its queue).
    * The key is the seat that may be interrupted; the list holds the seats (and
@@ -130,7 +131,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -246,6 +247,13 @@ export function validatePolicy(raw: unknown): Policy {
       outW.noProgressMinutes = v;
     }
     out.watchdog = outW;
+  }
+  if (p.subtasks !== undefined) {
+    if (typeof p.subtasks !== "object" || p.subtasks === null || Array.isArray(p.subtasks)) throw new Error("subtasks must be an object with stallMinutes");
+    const s = p.subtasks as Record<string, unknown>;
+    for (const key of Object.keys(s)) if (key !== "stallMinutes") throw new Error(`subtasks.${key} is not a known policy key (expected stallMinutes)`);
+    if (typeof s.stallMinutes !== "number" || !Number.isFinite(s.stallMinutes) || s.stallMinutes <= 0) throw new Error("subtasks.stallMinutes must be a positive number of minutes");
+    out.subtasks = { stallMinutes: s.stallMinutes };
   }
   if (p.approvals !== undefined) {
     if (typeof p.approvals !== "object" || p.approvals === null || Array.isArray(p.approvals)) throw new Error("approvals must be an object with ownerOnly");

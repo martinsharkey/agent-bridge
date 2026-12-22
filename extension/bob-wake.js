@@ -51,8 +51,9 @@ function findHostLog(logsRoot, pid) {
 
 /**
  * Agent state from the tail of its log: "busy" if the last agent-loop event is
- * a start without a later completion, "idle" if the last is a completion or
- * there is none, plus the time of the last line (ms) for quiet-period checks.
+ * a start without a later completion, "idle" if the last is a completion,
+ * "unknown" if no recognized state event exists, plus the time of the last
+ * line (ms) for quiet-period checks.
  */
 function agentStateFromLog(text) {
   let last = null;
@@ -67,7 +68,7 @@ function agentStateFromLog(text) {
     if (rec.msg === LOOP_START) last = "busy";
     else if (rec.msg === LOOP_DONE) last = "idle";
   }
-  return { state: last === "busy" ? "busy" : "idle", lastLineAt: lastTs };
+  return { state: last ?? "unknown", lastLineAt: lastTs };
 }
 
 /** Read the last `bytes` of a file as text ("" on any error). */
@@ -106,6 +107,8 @@ function promptFor(msg, youAre, instructions) {
 function makeBobDoorbell(deps) {
   const { api, ws, seat, mb, log, wake } = deps;
   const now = deps.now || Date.now;
+  const requests = new Map(); // request id -> { attempts, nextAttemptAt, status }
+  const state = { lastObserved: "unknown", ringCount: 0, lastRingAt: null, waitingRequestIds: [] };
   let pending = null; // { msg, deliveredAt, mode }
 
   async function deliverNewTask(msg, text) {
@@ -130,36 +133,65 @@ function makeBobDoorbell(deps) {
     if (agent.state !== "idle" || now() - agent.lastLineAt < wake.quietMs) return;
     if (listenerStartedAt && now() - listenerStartedAt < wake.confirmMs) return;
     const waiting = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).length > 0;
+    state.lastObserved = agent.state;
+    state.waitingRequestIds = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).map((m) => m.id);
     if (listenerStartedAt && !waiting) return;
     await api.startTask({ content: wake.listenerPrompt, mode: wake.listenerMode, mask: "Agent Bridge: start listening", workspaceFolder: deps.workspaceFolder });
+    state.ringCount++;
+    state.lastRingAt = now();
     log(`bob: started the listener (mode ${wake.listenerMode})${waiting ? " because requests are waiting" : ""}`);
     listenerStartedAt = now();
   }
 
   async function tick() {
     const agent = deps.readAgentState();
+    state.lastObserved = agent?.state ?? "unknown";
+    if (!agent || agent.state === "unknown" || agent.state === "busy") return;
     if (wake.delivery === "listener") return tickListener(agent);
     if (pending) {
       // Confirm a delivery: the agent must start within confirmMs.
-      if (agent.state === "busy" || agent.lastLineAt > pending.deliveredAt) { pending = null; return; }
+      if (agent.state === "busy" || agent.lastLineAt > pending.deliveredAt) {
+        requests.delete(pending.msg.id);
+        pending = null;
+        return;
+      }
       if (now() - pending.deliveredAt > wake.confirmMs) {
+        const record = requests.get(pending.msg.id);
+        if (record) {
+          record.nextAttemptAt = now() + wake.requestBackoffMs;
+          record.status = "unconfirmed";
+        }
         log(`bob: ${pending.msg.id} not picked up within ${wake.confirmMs} ms`);
         pending = null;
-      }
-      return;
+        return;
+      } else return;
     }
     if (agent.state !== "idle") return;
     if (now() - agent.lastLineAt < wake.quietMs) return;
     const broadcasts = mb.readInbox(ws, seat, { ack: true, filter: (m) => m.to !== seat });
     for (const b of broadcasts) log(`bob: broadcast from ${b.from} noted, not a task`);
-    const next = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal })[0];
+    const waiting = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal });
+    state.waitingRequestIds = waiting.map((m) => m.id);
+    const next = waiting.find((m) => {
+      const rec = requests.get(m.id);
+      return !rec || (rec.attempts < wake.maxAttempts && now() >= rec.nextAttemptAt);
+    });
     if (!next) return;
     mb.readInbox(ws, seat, { ack: true, filter: (m) => m.id === next.id });
+    const rec = requests.get(next.id) ?? { attempts: 0, nextAttemptAt: 0, status: "waiting" };
+    rec.attempts++;
+    rec.status = "ringing";
+    requests.set(next.id, rec);
     const mode = await deliver(next);
+    state.ringCount++;
+    state.lastRingAt = now();
     pending = { msg: next, deliveredAt: now(), mode };
   }
 
-  return { tick };
+  return {
+    tick,
+    snapshot() { return { ...state, waitingRequestIds: [...state.waitingRequestIds], requests: Object.fromEntries(requests) }; },
+  };
 }
 
 /**

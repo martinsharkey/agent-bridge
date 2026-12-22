@@ -19,7 +19,7 @@
         "homeVar": "${HOME}",
         "alwaysAllowKey": null
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/claude-code/mcp.md — project-scope servers live in .mcp.json at the project root under mcpServers; workspace from $CLAUDE_PROJECT_DIR"
+      "source": "agenticsquadtemplate repo corpora/vendor/claude-code/mcp.md \u2014 project-scope servers live in .mcp.json at the project root under mcpServers; workspace from $CLAUDE_PROJECT_DIR"
     },
     {
       "id": "zoo",
@@ -31,7 +31,10 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
-      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
+      "extensionsDirs": [
+        "~/.vscode/extensions",
+        "~/.vscode-insiders/extensions"
+      ],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -39,7 +42,7 @@
         "homeVar": "${env:HOME}",
         "alwaysAllowKey": "alwaysAllow"
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md — project MCP at <workspace>/.roo/mcp.json (getProjectMcpPath), alwaysAllow, per-server timeout 1-3600 s, ${workspaceFolder}/${env:VAR} substitution; task API startNewTask/sendMessage/events"
+      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md \u2014 project MCP at <workspace>/.roo/mcp.json (getProjectMcpPath), alwaysAllow, per-server timeout 1-3600 s, ${workspaceFolder}/${env:VAR} substitution; task API startNewTask/sendMessage/events"
     },
     {
       "id": "roo",
@@ -51,7 +54,10 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
-      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
+      "extensionsDirs": [
+        "~/.vscode/extensions",
+        "~/.vscode-insiders/extensions"
+      ],
       "mcpConfig": {
         "path": ".roo/mcp.json",
         "format": "roo",
@@ -59,7 +65,7 @@
         "homeVar": "${env:HOME}",
         "alwaysAllowKey": "alwaysAllow"
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md — same family: Zoo Code 3.91 declares MCP client name \"Roo Code\"; .roo/mcp.json layout shared"
+      "source": "agenticsquadtemplate repo corpora/vendor/zoo-code/observed/extension-api-3.91.md \u2014 same family: Zoo Code 3.91 declares MCP client name \"Roo Code\"; .roo/mcp.json layout shared"
     },
     {
       "id": "ibm-bob",
@@ -71,7 +77,10 @@
       },
       "defaultSeat": "bob",
       "api": "bob-api",
-      "extensionsDirs": ["~/.bobide/extensions", "~/.bobide-insiders/extensions"],
+      "extensionsDirs": [
+        "~/.bobide/extensions",
+        "~/.bobide-insiders/extensions"
+      ],
       "hooksPath": ".bob/settings.json",
       "wakeCliNote": "Tested 2026-10-29: `bobide-insiders chat --reuse-window` reaches the editor's generic chat, not Bob's agent (no Bob log activity). Not a wake path. See integrations/ibm-bob/2.3/README.md.",
       "mcpConfig": {
@@ -81,7 +90,26 @@
         "homeVar": "${HOME}",
         "alwaysAllowKey": "alwaysAllow"
       },
-      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md — project config .bob/mcp.json at project root; changelog.md — alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json",
+      "source": "agenticsquadtemplate repo corpora/vendor/ibm-bob/site/docs/ide/tutorials/mcp-server-integration.md \u2014 project config .bob/mcp.json at project root; changelog.md \u2014 alwaysAllow honoured there; ${workspaceFolder} observed in agenticsquadtemplate/.bob/mcp.json",
+      "capabilities": {
+        "receive": {
+          "mode": "listener",
+          "state": "confirmed-after-observed-task-event",
+          "evidence": "bob-code 2.3.0-insider.3; unknown log state blocks dispatch"
+        },
+        "approval": {
+          "mode": "human-only",
+          "evidence": "no remote approval API"
+        },
+        "interrupt": {
+          "mode": "queue-instruction-only",
+          "evidence": "no supported stop-current-task API"
+        },
+        "queue": {
+          "mode": "durable-mailbox",
+          "evidence": "agent-bridge mailbox"
+        }
+      },
       "wake": {
         "delivery": "listener",
         "fallback": "new-task",
@@ -90,8 +118,9 @@
         "logsDir": ".bob/logs",
         "pollMs": 5000,
         "quietMs": 5000,
-        "userIdleMs": 20000,
         "confirmMs": 15000,
+        "requestBackoffMs": 15000,
+        "maxAttempts": 3,
         "focusSettleMs": 800,
         "permissionCheckMs": 300000,
         "permissionPane": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
@@ -111,7 +140,25 @@
       },
       "defaultSeat": "codex",
       "api": "mcp-only",
-      "hooksNote": "Codex 0.153.x supports asyncRewake: true on Stop hooks — same pattern as claude-code-hooks. Hook config path not yet confirmed on this install, so no hooksPath is declared (a declared hooksPath must be workspace-relative; the candidate ~/.codex/settings.json is outside the workspace and is never joined onto it — v0.6.6, one copy per workspace). Integration: integrations/codex/0.153/README.md",
+      "capabilities": {
+        "receive": {
+          "mode": "next-turn",
+          "state": "manual-unverified",
+          "evidence": "MCP inbox only; no verified unattended wake"
+        },
+        "approval": {
+          "mode": "host-ui",
+          "state": "unsupported-by-bridge"
+        },
+        "interrupt": {
+          "mode": "unsupported"
+        },
+        "queue": {
+          "mode": "durable-mailbox",
+          "evidence": "agent-bridge mailbox"
+        }
+      },
+      "hooksNote": "Codex 0.153.x supports asyncRewake: true on Stop hooks \u2014 same pattern as claude-code-hooks. Hook config path not yet confirmed on this install, so no hooksPath is declared (a declared hooksPath must be workspace-relative; the candidate ~/.codex/settings.json is outside the workspace and is never joined onto it \u2014 v0.6.6, one copy per workspace). Integration: integrations/codex/0.153/README.md",
       "cliPath": "~/.local/bin/codex",
       "wakeCli": "~/.local/bin/codex --resume latest --approval-policy auto-edit -q '<prompt>'",
       "mcpConfig": {
@@ -134,7 +181,10 @@
       },
       "defaultSeat": "vscode",
       "api": "mcp-only",
-      "extensionsDirs": ["~/.vscode/extensions", "~/.vscode-insiders/extensions"],
+      "extensionsDirs": [
+        "~/.vscode/extensions",
+        "~/.vscode-insiders/extensions"
+      ],
       "mcpConfig": {
         "path": ".vscode/mcp.json",
         "format": "vscode",

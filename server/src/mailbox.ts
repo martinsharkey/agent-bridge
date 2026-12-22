@@ -105,6 +105,8 @@ export interface AgentInfo {
   handle?: string;
   /** #52: how this seat is woken and whether that was last confirmed (wake/<seat>.json). */
   wake?: WakeStatus;
+  /** Bob adapter's current host-state and bounded wake-ring evidence. */
+  wakeState?: { lastObserved: string; ringCount: number; lastRingAt: number | null; waitingRequestIds: string[]; requests?: Record<string, { attempts: number; nextAttemptAt: number; status: string }> };
   /** F20: the declared workspace name from policy.json, when set. */
   workspace?: string;
   /** The extension/host this agent runs in, as reported over MCP initialize. */
@@ -193,12 +195,12 @@ const LLM_RANK: Record<LlmSource, number> = { declared: 0, configured: 1, detect
 
 /** Seat metadata a heartbeat may carry. */
 export type SeatMeta = Partial<
-  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight" | "serverScript">
+  Pick<AgentInfo, "host" | "hostVersion" | "product" | "productId" | "productVia" | "ide" | "ideVersion" | "evidence" | "llm" | "llmSource" | "beatEveryMs" | "inbox" | "inflight" | "serverScript" | "wakeState">
 >;
 // `inflight` is carried on the seat record for `agents` (#76) but is NOT part
 // of the identity digest: it changes every heartbeat by design.
 const IDENTITY_KEYS = ["host", "hostVersion", "product", "productId", "productVia", "ide", "ideVersion", "evidence", "beatEveryMs", "inbox", "serverScript"] as const;
-const SEAT_EXTRA_KEYS = ["inflight"] as const;
+const SEAT_EXTRA_KEYS = ["inflight", "wakeState"] as const;
 
 /** A seat that has missed this many of its own declared beats is shown as stale (#45). */
 export const STALE_AFTER_MISSED_BEATS = 3;
@@ -489,6 +491,7 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
     /* first registration */
   }
   const info: AgentInfo = { name: agent, lastSeen: new Date().toISOString(), pid: process.pid };
+  const prevWakeState = prev.wakeState;
   for (const key of IDENTITY_KEYS) {
     const value = meta[key] ?? prev[key];
     if (value) (info as unknown as Record<string, unknown>)[key] = value;
@@ -497,7 +500,7 @@ export function heartbeat(ws: string, agent: string, meta: SeatMeta = {}): Agent
   // flight, dropped the moment the seat stops reporting one. Never inherited
   // from the previous record.
   for (const key of SEAT_EXTRA_KEYS) {
-    if (meta[key]) (info as unknown as Record<string, unknown>)[key] = meta[key];
+    if (meta[key] ?? prev[key]) (info as unknown as Record<string, unknown>)[key] = meta[key] ?? prev[key];
   }
   // A weaker source never replaces a stronger one: an agent's guess about its
   // own model must not overwrite what the bridge read from its host.
@@ -589,6 +592,7 @@ export function listAgents(ws: string, opts: { doorbellSeats?: string[] } = {}):
         : {}),
       ...(policy?.handles?.[a.name] ? { handle: policy.handles[a.name] } : {}),
       ...(readWake(ws, a.name) ? { wake: readWake(ws, a.name) } : {}),
+      ...(a.wakeState ? { wakeState: a.wakeState } : {}),
       ...(policy?.workspace && policy.handles?.[a.name] ? { workspace: policy.workspace } : {}),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -927,19 +931,27 @@ export async function ask(
   return { sent, reply: replies[0] ?? null };
 }
 
-export function replyTo(ws: string, from: string, messageId: string, body: string): Message {
+export function replyTo(ws: string, from: string, messageId: string, body: string, outcome: "done" | "abandoned" = "done"): Message {
   const original = allMessages(ws).find((m) => m.id === messageId);
   if (!original) throw new Error(`no message with id ${messageId}`);
-  const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject });
-  // v0.7.0 Task 2 (#31): a reply to a request finishes that request's goal
-  // for the replying seat. #120 (v0.7.12 Part B): the terminal close is
-  // claimed by atomic rename through closeRequest, so the doorbell's finish
-  // and this replyTo-done cannot both journal a terminal entry for one
-  // request; the loser is a logged no-op. Only a request with NO envelope
-  // (pre-v0.7.12, or never dispatched to this seat) falls back to the plain
-  // append; an already-closed request appends nothing.
-  const r = closeRequest(ws, from, messageId, "done", body.slice(0, 500), [sent.id]);
-  if (r === "no-envelope") {
+  const replyId = crypto.randomUUID();
+  // Claim before publish when a current envelope exists. Legacy requests with
+  // no envelope preserve their historical reply/journal behavior.
+  const claim = claimRequest(ws, from, messageId, outcome);
+  if (claim === "already-closed" || claim === "failed") {
+    throw new Error(claim === "already-closed" ? `request ${messageId} is already closed` : `could not close request ${messageId}; reply was not sent`);
+  }
+  const sent = sendMessage(ws, from, original.from, body, { replyTo: messageId, subject: original.subject, id: replyId });
+  if (sent.refusal) {
+    if (claim === "claimed") {
+      const requestsDir = path.join(bridgeRoot(ws), "requests");
+      try { fs.renameSync(path.join(requestsDir, `closed-${messageId}.json`), path.join(requestsDir, `${messageId}.json`)); } catch {}
+    }
+    throw new Error(`reply to request ${messageId} was refused: ${sent.body}`);
+  }
+  if (claim === "claimed") {
+    appendJournal(ws, from, { kind: outcome, task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
+  } else if (claim === "no-envelope" && outcome === "done") {
     appendJournal(ws, from, { kind: "done", task: messageId, text: body.slice(0, 500), source: "bridge", refs: [sent.id] });
   }
   return sent;
@@ -973,12 +985,13 @@ export type CloseOutcome = "claimed" | "already-closed" | "no-envelope" | "faile
  * - "failed": the rename failed for another reason (logged); nothing
  *   appended — the caller treats it as not claimed, conservatively.
  */
-export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string, refs?: string[]): CloseOutcome {
+function claimRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned"): CloseOutcome {
   const requestsDir = path.join(bridgeRoot(ws), "requests");
   const envelopeFile = path.join(requestsDir, `${messageId}.json`);
   const claimedFile = path.join(requestsDir, `closed-${messageId}.json`);
   try {
     fs.renameSync(envelopeFile, claimedFile); // the atomic claim
+    return "claimed";
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOTDIR") return "no-envelope"; // no requests dir at all
@@ -996,9 +1009,19 @@ export function closeRequest(ws: string, seat: string, messageId: string, outcom
     appendAudit(ws, { event: "request-close-failed", seat, pid: process.pid, messageId, outcome, error: String((e as Error)?.message ?? e) });
     return "failed";
   }
-  // This process claimed the request: exactly one terminal journal entry.
-  appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge", ...(refs !== undefined ? { refs } : {}) });
-  return "claimed";
+}
+
+export function requestClosed(ws: string, messageId: string): boolean {
+  return fs.existsSync(path.join(bridgeRoot(ws), "requests", `closed-${messageId}.json`));
+}
+
+export function closeRequest(ws: string, seat: string, messageId: string, outcome: "done" | "abandoned", text: string, refs?: string[]): CloseOutcome {
+  const claim = claimRequest(ws, seat, messageId, outcome);
+  if (claim === "claimed" || (claim === "no-envelope" && outcome === "done")) {
+    // This process claimed the request: exactly one terminal journal entry.
+    appendJournal(ws, seat, { kind: outcome, task: messageId, text: text.slice(0, 500), source: "bridge", ...(refs !== undefined ? { refs } : {}) });
+  }
+  return claim;
 }
 
 // --- F4: cancel an in-flight or queued request (issue #25) ------------------
@@ -1626,7 +1649,8 @@ export interface BridgeStatus {
   runtime?: { version: string };
   lastUpdateCheck?: { at: string; result?: string; status?: string; version?: string };
   updateCheckWaiting?: boolean;
-  seats: Array<{ name: string; alive: boolean; doorbell?: string; product?: string }>;
+  seats: Array<{ name: string; alive: boolean; doorbell?: string; product?: string; inflight?: AgentInfo["inflight"]; pendingApproval?: { requestId: string; hash: string; ageMinutes: number }; orphanApprovals?: Array<{ requestId?: string; hash: string; ageMinutes: number }> }>;
+  orphanApprovals?: Array<{ seat: string; requestId?: string; hash: string; ageMinutes: number }>;
   policy: { lead?: string; commandsHash?: string };
 }
 export function bridgeStatus(ws: string): BridgeStatus {
@@ -1647,7 +1671,29 @@ export function bridgeStatus(ws: string): BridgeStatus {
   } catch { /* no state yet */ }
   const updateCheckWaiting = fs.existsSync(updateCheckFile(ws));
   // The seats with their doorbell state, from the mailbox's own records.
-  const seats = listAgents(ws).map((a) => ({ name: a.name, alive: !!a.alive, ...(a.doorbell ? { doorbell: a.doorbell } : {}), ...(a.product ? { product: a.product } : {}), ...(a.inflight ? { inflight: a.inflight } : {}) }));
+  const now = Date.now();
+  const seats = listAgents(ws).map((a) => {
+    const file = path.join(bridgeRoot(ws), `approval-${a.name}.json`);
+    let rec: Record<string, unknown> | undefined;
+    try { rec = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>; } catch {}
+    const promptText = typeof rec?.text === "string" ? rec.text : "";
+    const createdAt = typeof rec?.askTs === "number" ? rec.askTs : typeof rec?.createdAt === "number" ? rec.createdAt : undefined;
+    const ageMinutes = createdAt === undefined ? 0 : Math.max(0, Math.floor((now - createdAt) / 60_000));
+    const approval = rec && typeof rec.requestId === "string" && promptText
+      ? { requestId: rec.requestId, hash: crypto.createHash("sha256").update(promptText, "utf8").digest("hex"), ageMinutes }
+      : undefined;
+    return {
+      name: a.name,
+      alive: !!a.alive,
+      ...(a.doorbell ? { doorbell: a.doorbell } : {}),
+      ...(a.product ? { product: a.product } : {}),
+      ...(a.inflight ? { inflight: a.inflight } : {}),
+      ...(a.wakeState ? { wakeState: a.wakeState } : {}),
+      ...(approval ? { pendingApproval: approval } : {}),
+      ...(approval && !a.inflight ? { orphanApprovals: [approval] } : {}),
+    };
+  });
+  const orphanApprovals = seats.flatMap((seat) => (seat.orphanApprovals ?? []).map((approval) => ({ seat: seat.name, ...approval })));
   const pr = loadPolicy(ws);
   const cHash = pr.error ? undefined : commandsHash(pr.policy);
   // The server's version, from server/package.json (the same source
@@ -1663,6 +1709,7 @@ export function bridgeStatus(ws: string): BridgeStatus {
     ...(lastUpdateCheck ? { lastUpdateCheck } : {}),
     ...(updateCheckWaiting ? { updateCheckWaiting } : {}),
     seats,
+    ...(orphanApprovals.length ? { orphanApprovals } : {}),
     policy: { ...(pr.policy?.lead ? { lead: pr.policy.lead } : {}), ...(cHash ? { commandsHash: cHash } : {}) },
   };
 }

@@ -27,7 +27,7 @@ after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true 
 
 const line = (ts: string, msg: string, module = "ChatManager") => JSON.stringify({ ts, level: "debug", module, msg });
 
-const WAKE = { delivery: "new-task", fallback: "new-task", mode: "agent", focusCommand: "x.focus", logsDir: ".x/logs", pollMs: 10, quietMs: 1000, userIdleMs: 5000, confirmMs: 3000, focusSettleMs: 0 };
+const WAKE = { delivery: "new-task", fallback: "new-task", mode: "agent", focusCommand: "x.focus", logsDir: ".x/logs", pollMs: 10, quietMs: 1000, userIdleMs: 5000, confirmMs: 3000, requestBackoffMs: 1000, maxAttempts: 2, focusSettleMs: 0 };
 
 function fakeMailbox(messages: any[]) {
   const acked = new Set<string>();
@@ -60,19 +60,20 @@ function harness(over: any = {}) {
     userIdleMs: async () => over.userIdle ?? 60_000,
     notify: (s: string) => calls.push(`notify:${s}`),
   });
-  return { bell, calls, mb, state, advance: (ms: number) => (t += ms) };
+  return { bell, calls, mb, state, advance: (ms: number) => (t += ms), snapshot: () => bell.snapshot() };
 }
 
 describe("bob-wake: host log", () => {
-  it("busy after a loop start, idle after its completion, idle with no loop", () => {
+  it("busy after a loop start, idle after its completion, unknown without a recognized loop event", () => {
     assert.strictEqual(bw.agentStateFromLog(line("2026-10-29T10:00:00Z", bw.LOOP_START)).state, "busy");
     assert.strictEqual(bw.agentStateFromLog([line("2026-10-29T10:00:00Z", bw.LOOP_START), line("2026-10-29T10:00:05Z", bw.LOOP_DONE)].join("\n")).state, "idle");
-    assert.strictEqual(bw.agentStateFromLog(line("2026-10-29T10:00:00Z", "Session connected", "MCP")).state, "idle");
+    assert.strictEqual(bw.agentStateFromLog(line("2026-10-29T10:00:00Z", "Session connected", "MCP")).state, "unknown");
+    assert.strictEqual(bw.agentStateFromLog("not json\n").state, "unknown");
   });
 
   it("ignores loop messages from other modules and keeps the last line time", () => {
     const s = bw.agentStateFromLog([line("2026-10-29T10:00:00Z", bw.LOOP_START, "Other"), line("2026-10-29T10:00:09Z", "x", "MCP")].join("\n"));
-    assert.strictEqual(s.state, "idle");
+    assert.strictEqual(s.state, "unknown");
     assert.strictEqual(s.lastLineAt, Date.parse("2026-10-29T10:00:09Z"));
   });
 
@@ -107,15 +108,30 @@ describe("bob-wake: delivery", () => {
     assert.deepStrictEqual(h.calls, []);
   });
 
-  it("a delivery not picked up within confirmMs is logged once", async () => {
+  it("unknown state never starts a new task or listener", async () => {
+    const h = harness({ agent: { state: "unknown", lastLineAt: 0 } });
+    await h.bell.tick();
+    assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 0);
+  });
+
+  it("a delivery retry is independently backed off and capped by message id", async () => {
     const h = harness();
     await h.bell.tick();
     h.advance(4000);
     await h.bell.tick();
     assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 1);
+    h.advance(999);
+    await h.bell.tick();
+    assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 1, "no retry before configured backoff");
+    h.advance(1);
+    await h.bell.tick();
+    assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 1, "retry does not ring before a fresh idle completion event");
     h.advance(4000);
     await h.bell.tick();
-    assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 1);
+    h.advance(1000);
+    await h.bell.tick();
+    assert.strictEqual(h.calls.filter((c) => c.startsWith("task:")).length, 1, "an unconfirmed retry leaves the seat blocked until host state is observed");
+    assert.deepStrictEqual(h.snapshot().waitingRequestIds, []);
   });
 
   it("a broadcast is noted, never delivered", async () => {
