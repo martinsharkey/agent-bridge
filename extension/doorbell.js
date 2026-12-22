@@ -819,7 +819,7 @@ async function start(ctx) {
         if (current.lastAsk) current.lastAsk.answered = true;
         current.waitingSince = null;
         current.approvalNotified = false;
-        jr("step", ...(current.msg ? [{ task: current.msg.id }] : []), { text: `${product} task ${taskId} started` });
+        jr("step", { ...(current.msg ? { task: current.msg.id } : {}), text: `${product} task ${taskId} started` });
         return;
       }
       // v0.7.15 A1/A2: ADOPTION. A task the seat's own window started with
@@ -844,6 +844,22 @@ async function start(ctx) {
         };
         jr("step", { text: `${product} task ${taskId} adopted (started in this window with no bridged request)` });
         log(`adopted ${product} task ${taskId} (started in this window, no bridged request)`);
+        // #45 guard: a task RESTORED into the panel (its history ts predates
+        // this window) that the owner goes back to working in is NOT ours to
+        // adopt — the seat keeps reporting "waiting: host task open" and
+        // delivery stays queued behind it. The check is async (the host
+        // history); the adoption is dropped the moment it says restored.
+        (async () => {
+          try {
+            if (typeof api.getTaskHistoryItem !== "function") return;
+            const item = await api.getTaskHistoryItem(taskId);
+            const ts = item && typeof item.ts === "number" ? item.ts : undefined;
+            if (ts !== undefined && ts < activatedAt && current && current.msg === null && current.taskId === taskId) {
+              current = null;
+              log(`did not adopt ${product} task ${taskId}: it predates this window (restored into the panel, not window-started)`);
+            }
+          } catch { /* unknowable: keep the adoption */ }
+        })();
       }
     });
     for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
@@ -1283,7 +1299,7 @@ async function start(ctx) {
       };
       if (!wasPending) {
         current.approvalSince = Date.now();
-        jr("blocked", ...(current.msg ? [{ task: current.msg.id }] : []), { text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+        jr("blocked", { ...(current.msg ? { task: current.msg.id } : {}), text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
       recordPendingApproval();
       maybeAlertUnmatchedPrompt();
