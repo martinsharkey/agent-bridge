@@ -2,6 +2,15 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.14 (2026-12-22): replies, wake state and approval alerts that no longer stall
+
+- **Reply lifecycle.** A reply claims the request envelope first; a late or duplicate reply to a closed or failed request is refused, so nothing leaks after a terminal close.
+- **Bob wake state.** The wake now tells unknown, busy and idle apart from Bob's observed loop events; unknown or busy never dispatches. Delivery keeps per-message attempts, backoff, a cap and observed confirmation.
+- **Changed approval prompts always alert.** The doorbell remembers the last notified prompt hash and alerts again when it changes, to the requester and to a different configured lead.
+- **Pending and orphan approvals in `status`.** Seat status lists each waiting approval (request id, hash, age) and approval records that have no request in flight.
+- **Subtask-stalled alert.** With `subtasks.stallMinutes` set, one `subtask-stalled` alert goes to the lead or owner when a child task makes no progress for that long.
+- Gate (short-path clean clone of 1399b2e, macOS, Node 24.21.0): 1068 of 1070. The 2 failures are the machine-specific VSIX folder test (also fails on 0.7.13) and the client-terms scan, which needs the release tag. The Windows run is not done for this release.
+
 ## 0.7.13 (2026-12-14): the agent mesh, and agents that know how to use the bridge
 
 Gate (clean clone of the candidate, 6395f93; the CHANGELOG-only commit after it changes no code), run on macOS by one seat:
