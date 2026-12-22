@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+const Module = require("node:module") as any;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const extPath = path.join(root, "extension", "extension.js");
 const mailboxPath = path.join(root, "extension", "mailbox.mjs");

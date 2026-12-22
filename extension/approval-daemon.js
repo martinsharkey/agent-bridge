@@ -113,6 +113,13 @@ export function judgeCommand(ctx, command) {
   if (/\bgit\s+(push|merge|rebase|reset|clean|stash|restore)\b/.test(lower)) {
     return { action: "reject", rule: "forbidden-action:git-write" };
   }
+  // Shell constructs the judge does not classify: multi-statement lines,
+  // loops, pipes into redirects — queue for the owner's triage, never guess.
+  // This comes BEFORE confinement: a command the judge cannot classify must
+  // reach the triage queue, not a guessed reject from its path scan.
+  if (/;|&&|\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
+    return { action: "queue", rule: "odd-shape" };
+  }
   // Confinement — READS INCLUDED: every path of the command sits inside the
   // worktree or an allowed root, or the command is rejected. The old
   // helper's strict stage approved `cat /etc/passwd` and
@@ -123,11 +130,6 @@ export function judgeCommand(ctx, command) {
     if (!insideRoots(p, roots)) {
       return { action: "reject", rule: `path-outside-confinement:${p}` };
     }
-  }
-  // Shell constructs the judge does not classify: multi-statement lines,
-  // loops, pipes into redirects — queue for the owner's triage, never guess.
-  if (/;|&&|\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
-    return { action: "queue", rule: "odd-shape" };
   }
   return { action: "approve", rule: "confinement" };
 }
@@ -147,7 +149,10 @@ export function enqueueTriage(ws, entry) {
     rule: entry.rule,
     command: String(entry.command ?? "").slice(0, 300),
   });
-  try { fs.appendFileSync(file, line + "\n"); } catch { /* best-effort; the caller escalates */ }
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, line + "\n");
+  } catch { /* best-effort; the caller escalates */ }
   return file;
 }
 
