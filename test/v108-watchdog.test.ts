@@ -138,7 +138,9 @@ describe("#108: the watchdog — no progress alerts the lead and the issuer", ()
       const hash = sha256("command:npm test");
       const alert = msg(h, "zoo-watchdog").find((m: any) => m.to === "claude" && m.from === "zoo");
       assert.ok(alert, "the issuer got the watchdog alert");
-      assert.match(alert.body, /no progress for \d+ min/, `the alert says how long: ${alert.body.slice(0, 160)}`);
+      // v0.7.15 A4 renamed the state: WAITING FOR A CLICK (prompt wait) or
+      // SILENT AND UNEXPLAINED; both still say how long.
+      assert.match(alert.body, /(no progress|WAITING FOR A CLICK|SILENT AND UNEXPLAINED) for \d+ min/, `the alert says how long: ${alert.body.slice(0, 160)}`);
       assert.match(alert.body, /npm test/, "the alert quotes the waiting prompt");
       assert.strictEqual(alert.approvalHash, hash, "the alert carries the approvalHash so decide can answer it");
       // No repeat inside the window: one alert per N×3 minutes.
@@ -171,8 +173,8 @@ describe("#108: the watchdog — no progress alerts the lead and the issuer", ()
     const h = await start({ watchdog: { noProgressMinutes: WATCHDOG_MIN() } });
     try {
       await arrive(h, "ownerless task");
-      await until(() => shown.some((s) => /no progress for \d+ min/.test(s.text)), 15000);
-      const note = shown.find((s) => /no progress for \d+ min/.test(s.text))!;
+      await until(() => shown.some((s) => /(no progress|WAITING FOR A CLICK|SILENT AND UNEXPLAINED) for \d+ min/.test(s.text)), 15000);
+      const note = shown.find((s) => /(no progress|WAITING FOR A CLICK|SILENT AND UNEXPLAINED) for \d+ min/.test(s.text))!;
       assert.match(note.text, /zoo/, "the owner notification names the seat");
     } finally { h.ext.deactivate(); }
   });
