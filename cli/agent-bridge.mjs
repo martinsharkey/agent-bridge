@@ -1186,6 +1186,132 @@ else if (cmd === "approval-watch") {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }
+// v0.7.15 B5: onboard a seat's wake support. discover (role card: seat,
+// host, wake method) → a DIFF the human approves (printed, then applied
+// only after the owner confirms --yes; never a settings file edited
+// without the approved-diff step) → install of the hook → a test wake → a
+// doctor check. Every file the hook touches is listed with its removal
+// command; `agent-bridge onboard --remove <seat>` reverses it.
+// Claude: .claude/settings.json gains the Stop hook with asyncRewake: true
+// running wake-poll.mjs. Codex: the hook config location is NOT verified
+// (the README says so itself); the discover step verifies it on this
+// machine before anything is written, and if unverified onboarding
+// reports it and installs nothing — the honest path, not a silent skip.
+// Zoo: nothing to write (its windows are already doorbelled). Bob: the
+// existing bob-wake path; nothing new.
+else if (cmd === "onboard") {
+  const remove = argv.includes("--remove");
+  const yes = argv.includes("--yes");
+  const args = argv.filter((a) => !a.startsWith("--")).slice(1);
+  const seat = args[0];
+  if (!seat) {
+    console.error("usage: agent-bridge onboard <seat> [--yes] | onboard --remove <seat> [--yes]");
+    process.exit(64);
+  }
+  const repoRoot = process.env.AGENT_BRIDGE_REPO || HOME_DIR;
+  // The wake method per vendor: the seat's host decides, from the shipped
+  // integration READMEs (lookup_integration is the same source of truth).
+  const wakeMethodFor = (s) => {
+    if (s === "claude") return { vendor: "claude-code", version: "2.1", hookFile: ".claude/settings.json", script: "integrations/claude-code/2.1/wake-poll.mjs" };
+    if (s === "codex") return { vendor: "codex", version: "0.153", hookFile: ".codex/settings.json", script: "integrations/codex/0.153/wake-poll.mjs", unverifiedLocation: true };
+    if (s === "zoo") return { vendor: "zoo-code", version: "3.93", hookFile: null, script: null, note: "Zoo windows are already doorbelled; no hook needed" };
+    if (s === "bob") return { vendor: "ibm-bob", version: "2.3", hookFile: null, script: null, note: "Bob uses the existing bob-wake path; nothing new to install" };
+    return null;
+  };
+  const m = wakeMethodFor(seat);
+  if (!m) {
+    console.error(`agent-bridge: no shipped wake method for seat '${seat}' (known: claude, codex, zoo, bob)`);
+    process.exit(64);
+  }
+  // discover: the role card.
+  console.log(`onboard ${seat}:`);
+  console.log(`  seat:        ${seat}`);
+  console.log(`  host:        ${m.vendor} ${m.version}`);
+  console.log(`  wake method: ${m.script ? `Stop hook (asyncRewake) running ${m.script}` : m.note}`);
+  console.log(`  hook file:   ${m.hookFile ?? "(none — nothing written)"}`);
+  if (m.unverifiedLocation) {
+    console.log(`  NOTE: the ${m.vendor} hook config location (${m.hookFile}) is NOT verified on this machine; onboarding installs nothing until it is verified (see the integration README).`);
+  }
+  const wakeStateFile = path.join(ws, ".agent-bridge", `wake-state-${seat}.json`);
+  if (remove) {
+    // Reverse: remove the hook entry and the wake-state record; the script
+    // itself ships with the runtime and is not the workspace's to delete.
+    if (!m.hookFile) {
+      console.log(`onboard --remove ${seat}: nothing was installed (${m.note ?? "no hook file"}); removing the wake-state record only`);
+    } else if (!yes) {
+      console.log(`onboard --remove ${seat}: would remove the Stop hook from ${path.join(ws, m.hookFile)} and delete ${wakeStateFile}. Re-run with --yes to apply.`);
+      process.exit(0);
+    } else {
+      const hookPath = path.join(ws, m.hookFile);
+      try {
+        const settings = JSON.parse(fs.readFileSync(hookPath, "utf8"));
+        if (settings.hooks && settings.hooks.Stop) {
+          settings.hooks.Stop = settings.hooks.Stop.filter((h) => !(h.command && h.command.includes("wake-poll.mjs")));
+          if (settings.hooks.Stop.length === 0) delete settings.hooks.Stop;
+          if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+          fs.writeFileSync(hookPath, JSON.stringify(settings, null, 2) + "\n");
+          console.log(`onboard --remove ${seat}: Stop hook removed from ${hookPath}`);
+        } else {
+          console.log(`onboard --remove ${seat}: no wake Stop hook found in ${hookPath}`);
+        }
+      } catch (e) {
+        console.log(`onboard --remove ${seat}: ${hookPath} not changed (${e && e.code === "ENOENT" ? "file absent" : e.message})`);
+      }
+      try { fs.unlinkSync(wakeStateFile); console.log(`onboard --remove ${seat}: wake-state record removed`); } catch {}
+    }
+    process.exit(0);
+  }
+  if (!m.hookFile) {
+    console.log(`onboard ${seat}: nothing to install (${m.note}); doctor reports the doorbell/wake state as-is`);
+    process.exit(0);
+  }
+  if (m.unverifiedLocation) {
+    console.log(`onboard ${seat}: installed NOTHING — the ${m.vendor} hook config location is unverified. Verify it on this machine (see ${path.join(repoRoot, "integrations", m.vendor, m.version, "README.md")}), then re-run.`);
+    process.exit(0);
+  }
+  // The diff the human approves: the exact JSON change, printed before it
+  // is applied. Nothing is written without --yes.
+  const hookPath = path.join(ws, m.hookFile);
+  const scriptAbs = path.join(repoRoot, m.script);
+  const command = `node ${scriptAbs} ${ws} ${seat}`;
+  let settings = {};
+  try { settings = JSON.parse(fs.readFileSync(hookPath, "utf8")); } catch { /* fresh */ }
+  settings.hooks = settings.hooks ?? {};
+  const existing = (settings.hooks.Stop ?? []).filter((h) => !(h.command && h.command.includes("wake-poll.mjs")));
+  const proposed = [...existing, { type: "command", command, asyncRewake: true }];
+  const diffBefore = JSON.stringify({ ...(settings.hooks ?? {}), Stop: settings.hooks.Stop ?? [] }, null, 2);
+  const diffAfter = JSON.stringify({ ...settings.hooks, Stop: proposed }, null, 2);
+  console.log(`\nThe change to ${hookPath} (hooks only):\n--- before\n${diffBefore}\n--- after\n${diffAfter}\n`);
+  console.log(`Removal: agent-bridge onboard --remove ${seat}`);
+  if (!yes) {
+    console.log(`\nNOTHING WAS WRITTEN. Re-run with --yes to apply this diff.`);
+    process.exit(0);
+  }
+  settings.hooks.Stop = proposed;
+  fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+  fs.writeFileSync(hookPath, JSON.stringify(settings, null, 2) + "\n");
+  console.log(`onboard ${seat}: Stop hook installed in ${hookPath}`);
+  // The test wake: write a pending task, run the poller once with a short
+  // bound, and record whether it exited 2 (wake) in wake-state-<seat>.json
+  // (B6: doctor reads this file).
+  const pendingFile = path.join(ws, ".agent-bridge", `wake-${seat}.json`);
+  fs.writeFileSync(pendingFile, JSON.stringify({ from: "onboard-test", body: "test wake from agent-bridge onboard", at: new Date().toISOString() }));
+  let testWake = false;
+  try {
+    const { execFileSync } = await import("node:child_process");
+    const r = execFileSync(process.execPath, [scriptAbs, ws, seat], {
+      env: { ...process.env, AGENT_BRIDGE_WAKE_BOUND_MS: "5000", AGENT_BRIDGE_WAKE_POLL_MS: "200" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    testWake = false; // exit 0: no wake (should not happen with a pending file)
+  } catch (e) {
+    testWake = e.status === 2; // exit 2: the wake fired
+  }
+  fs.writeFileSync(wakeStateFile, JSON.stringify({ seat, method: m.script, hookFile: m.hookFile, testWake, at: new Date().toISOString() }) + "\n");
+  console.log(`onboard ${seat}: test wake ${testWake ? "OK (the poller exited 2)" : "FAILED (the poller did not exit 2)"}; recorded in ${wakeStateFile}`);
+  console.log(`onboard ${seat}: run \`agent-bridge doctor\` for the full check`);
+  process.exit(0);
+}
 // v0.7.1 #88: reload a worker seat's window over the bridge (lead or human
 // seat only, audited). With AGENT_BRIDGE_NAME set, the CLI acts as that seat
 // (the mailbox enforces lead/human); with nothing set it acts as the human

@@ -821,7 +821,15 @@ server.registerTool(
     try {
       // v0.6.6 (one copy per workspace): the bundles that ship with the
       // extension, never anything read from the home folder.
-      const shippedRoot = path.join(bridgeRoot(workspace), "integrations");
+      // v0.7.15 B6 fix: the workspace copy (.agent-bridge/integrations) may
+      // hold only one stray file, which made lookup_integration wrongly say
+      // "none shipped" for vendors the runtime DOES bundle. Read the
+      // runtime's own integrations/ (the folder this package's built output
+      // lives in — the same resolution the extension uses) FIRST, and fall
+      // back to the workspace copy only when the runtime folder is absent.
+      const runtimeRoot = path.resolve(__dirname, "..", "integrations");
+      const workspaceRoot = path.join(bridgeRoot(workspace), "integrations");
+      const shippedRoot = fs.existsSync(runtimeRoot) ? runtimeRoot : workspaceRoot;
       return ok(lookupIntegration(shippedRoot, vendor, version));
     } catch (e) {
       return fail(e);
