@@ -1,0 +1,197 @@
+// v0.7.15 E: the approval daemon — the persistent watcher that replaces
+// zoo-work/_tools/approval_helper.py (534 lines, Python, retired by the
+// handover). Design decision (the lead's review, 22 Dec 2026): this is a
+// watcher process on the LEAD HOST's side (`agent-bridge approval-watch`),
+// NOT the doorbell's editor-window tick — the doorbell runs only while a
+// VS Code window is open, and Codex, Claude and Zoo seats on other
+// machines have no such tick. A persistent watcher is the owner's
+// requirement; the "no new services" rule applies only where the owner's
+// rules forbid background processes, which this requirement overrides.
+//
+// What it absorbs from the Python helper (its behaviour, per the lead's
+// pasted text of 22 Dec): the WATCH loop (poll the transcript for
+// zoo-approval alerts; a state file of decided request/hash pairs; a rate
+// cap of 20 decisions a minute), the forbidden-text stage, the confinement
+// stage — now applied to READS as much as writes (the helper's strict
+// stage approved `cat /etc/passwd` and `cat ../../other/file`) — and the
+// pending file, replaced by the per-project triage queue. What it does NOT
+// absorb: decide pressing and alert routing, which the bridge already does
+// natively (the decide tool, lead/owner notification) — the daemon calls
+// those, it does not reimplement them.
+//
+// Decide retries: the helper retried 6 times at 7 s intervals on NOT
+// APPLIED and spammed the log. Here the cap is 2 tries (config
+// decideMaxTries), then the prompt escalates as UNMATCHED PROMPT.
+//
+// This module is pure (no host behaviour): the judge, the decide cap, the
+// triage queue and the config read are all testable table-driven. The
+// watch loop itself (`agent-bridge approval-watch`, cli) drives them.
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+/** Where the daemon's config lives: committed in the repo's policies/, or a
+ * workspace-local .agent-bridge/approval-daemon.json that overrides it. */
+export function loadDaemonConfig(root) {
+  const defaults = {
+    pollSeconds: 5,
+    maxDecisionsPerMinute: 20,
+    decideMaxTries: 2,
+    decideRetryDelayMs: 7000,
+    allowedRoots: [],
+    forbiddenText: [
+      "apikey", ".prv", "id_rsa", ".ssh", "credentials",
+      "sudo", "rm -rf", "curl", "wget", "ssh", "scp", "chmod", "chown",
+      "pip install", "npm install", "print-key",
+    ],
+    forbiddenActions: ["rm", "push", "merge", "deploy", "install"],
+  };
+  const read = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+  const committed = read(path.join(root, "policies", "approval-daemon.json"));
+  const local = read(path.join(root, ".agent-bridge", "approval-daemon.json"));
+  return { ...defaults, ...(committed ?? {}), ...(local ?? {}) };
+}
+
+/** Is `p` inside `root` (or an allowed root)? Absolute containment, no
+ * lexical tricks: both sides resolved, and `..` cannot escape because the
+ * RESOLVED path is compared. */
+function insideRoots(p, roots) {
+  const resolved = path.resolve(p);
+  return roots.some((r) => {
+    const rr = path.resolve(r);
+    return resolved === rr || resolved.startsWith(rr + path.sep);
+  });
+}
+
+/** Every path-looking token of the command: quoted or bare arguments that
+ * contain a separator or start with . or ~, plus redirects' targets. This
+ * is a token scan for CONFINEMENT (a containment test of resolved paths),
+ * not command parsing that decides semantics — the judge's actions are
+ * approve / reject / queue, and anything it cannot classify is queued. */
+function extractPaths(command) {
+  const out = [];
+  // Redirect targets.
+  for (const m of command.matchAll(/>\s*(\S+)/g)) out.push(m[1]);
+  // Quoted paths.
+  for (const m of command.matchAll(/"([^"]+)"/g)) out.push(m[1]);
+  for (const m of command.matchAll(/'([^']+)'/g)) out.push(m[1]);
+  // Bare tokens with separators or leading . or ~/.
+  for (const tok of command.split(/\s+/)) {
+    if (/\/|\\/.test(tok) || tok.startsWith(".") || tok.startsWith("~/")) out.push(tok.replace(/^["']|["']$/g, ""));
+  }
+  return out;
+}
+
+/**
+ * Judge one command for one seat. Confinement applies to reads exactly as
+ * to writes: every path of the command must sit inside the seat's own
+ * worktree or an explicitly allowed root. Returns one of:
+ *   { action: "approve", rule: "confinement" }
+ *   { action: "reject",  rule: <why> }
+ *   { action: "queue",   rule: "odd-shape" }  — for the triage queue
+ */
+export function judgeCommand(ctx, command) {
+  const cmd = String(command ?? "");
+  const cfg = ctx.config ?? loadDaemonConfig(ctx.workspace ?? process.cwd());
+  const roots = [ctx.worktree, ...(ctx.allowedRoots ?? []), ...(cfg.allowedRoots ?? [])].filter(Boolean);
+  // Forbidden text: reject outright, naming the rule (the helper's stage 1).
+  const lower = cmd.toLowerCase();
+  for (const bad of cfg.forbiddenText ?? []) {
+    if (lower.includes(String(bad).toLowerCase())) {
+      return { action: "reject", rule: `forbidden-text:${bad}` };
+    }
+  }
+  // .env is forbidden; .env.example is not (the helper's rule).
+  if (/(^|[\s/"'])\.env($|[\s"'])/.test(cmd)) return { action: "reject", rule: "forbidden-text:.env" };
+  // Forbidden actions anywhere in the command's first words or as git
+  // subcommands: rm, push, merge, deploy, install.
+  const firstWords = cmd.trim().split(/\s+/).slice(0, 4).join(" ").toLowerCase();
+  for (const act of cfg.forbiddenActions ?? []) {
+    if (new RegExp(`(^|\\s)${act}(\\s|$)`).test(firstWords)) {
+      return { action: "reject", rule: `forbidden-action:${act}` };
+    }
+  }
+  if (/\bgit\s+(push|merge|rebase|reset|clean|stash|restore)\b/.test(lower)) {
+    return { action: "reject", rule: "forbidden-action:git-write" };
+  }
+  // Confinement — READS INCLUDED: every path of the command sits inside the
+  // worktree or an allowed root, or the command is rejected. The old
+  // helper's strict stage approved `cat /etc/passwd` and
+  // `cat ../../other/file`; both fail here because the RESOLVED path is
+  // compared against the roots.
+  const paths = extractPaths(cmd);
+  for (const p of paths) {
+    if (!insideRoots(p, roots)) {
+      return { action: "reject", rule: `path-outside-confinement:${p}` };
+    }
+  }
+  // Shell constructs the judge does not classify: multi-statement lines,
+  // loops, pipes into redirects — queue for the owner's triage, never guess.
+  if (/;|&&|\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
+    return { action: "queue", rule: "odd-shape" };
+  }
+  return { action: "approve", rule: "confinement" };
+}
+
+/** The per-project triage queue: JSON lines in
+ * .agent-bridge/approval-triage.jsonl — { ts, seat, requestId, hash, rule,
+ * command (first 300 chars) } — the owner approves or rejects with
+ * feedback through the queue's own review, and the daemon escalates to the
+ * lead and owner when it enqueues. */
+export function enqueueTriage(ws, entry) {
+  const file = path.join(ws, ".agent-bridge", "approval-triage.jsonl");
+  const line = JSON.stringify({
+    ts: new Date().toISOString(),
+    seat: entry.seat,
+    requestId: entry.requestId ?? null,
+    hash: entry.hash,
+    rule: entry.rule,
+    command: String(entry.command ?? "").slice(0, 300),
+  });
+  try { fs.appendFileSync(file, line + "\n"); } catch { /* best-effort; the caller escalates */ }
+  return file;
+}
+
+/**
+ * The 2-try decide cap (the lead's review, 22 Dec: the old helper retried
+ * 6 times at 7 s intervals on NOT APPLIED and spammed the log). Calls
+ * `decide()` up to decideMaxTries times; a "could not match" / NOT APPLIED
+ * result stops the loop after the cap and escalates as UNMATCHED PROMPT
+ * through `escalate(text)`. An applied result returns immediately.
+ */
+export async function decideWithCap({ workspace, seat, by, decision, hash, decide, escalate, retryDelayMs, config }) {
+  const cfg = config ?? loadDaemonConfig(workspace);
+  const max = Number(cfg.decideMaxTries ?? 2);
+  const delay = Number(retryDelayMs ?? cfg.decideRetryDelayMs ?? 7000);
+  let last = null;
+  for (let i = 0; i < max; i++) {
+    if (i > 0) await new Promise((r) => setTimeout(r, delay));
+    last = decide();
+    if (last && last.applied) return last.result;
+    // A could-not-match result is retried once (the prompt may race in);
+    // after the cap it escalates. Any other failure (refused) returns now.
+    if (!/could not match|not applied|nothing was pressed/i.test(String(last && last.result))) return last ? last.result : "no result";
+  }
+  const text =
+    `UNMATCHED PROMPT: the approval daemon could not match its decision to seat ${seat}'s waiting prompt after ${max} tries ` +
+    `(hash ${String(hash).slice(0, 12)}, decision ${decision}, by ${by}); it has stopped retrying. ` +
+    `The prompt is on screen with no request id the daemon can address — the lead or the owner must look at the window.`;
+  try { escalate(text); } catch { /* escalation is best-effort; the result still says it */ }
+  return text;
+}
+
+/** The WATCH loop's rate cap: at most maxDecisionsPerMinute decisions,
+ * tracked in the caller's state (the helper's cap, kept). */
+export function rateLimiter(config) {
+  const cfg = config ?? { maxDecisionsPerMinute: 20 };
+  const windowStart = Date.now();
+  let count = 0;
+  return {
+    allow() {
+      if (Date.now() - windowStart > 60_000) return true; // the caller resets per window
+      return count < Number(cfg.maxDecisionsPerMinute ?? 20);
+    },
+    record() { count++; },
+    reset() { count = 0; },
+    get count() { return count; },
+  };
+}

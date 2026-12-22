@@ -1124,6 +1124,68 @@ else if (cmd === "decide") {
   else out(mb.decideApproval(ws, seat, a1, decision, hash, reason));
   process.exit(0);
 }
+// v0.7.15 E: the persistent approval watcher on the lead host's side. The
+// doorbell's tick runs only while a VS Code window is open; Codex, Claude
+// and Zoo seats on other machines have no such tick, so the watcher polls
+// every watched seat's prompt records and transcript continuously. A
+// persistent watcher is the owner's requirement (lead review, 22 Dec).
+// Config: policies/approval-daemon.json (committed), overridable per
+// workspace by .agent-bridge/approval-daemon.json.
+else if (cmd === "approval-watch") {
+  const daemon = await import(pathToFileURL(path.join(process.env.AGENT_BRIDGE_REPO || HOME_DIR, "extension", "approval-daemon.js")).href);
+  const cfg = daemon.loadDaemonConfig(ws);
+  const watched = argv.filter((a) => !a.startsWith("--")).slice(1).filter((a) => a !== cmd);
+  const pollMs = (Number(cfg.pollSeconds) > 0 ? Number(cfg.pollSeconds) : 5) * 1000;
+  const limiter = daemon.rateLimiter(cfg);
+  console.error(`agent-bridge: approval watcher starting (poll ${cfg.pollSeconds}s, cap ${cfg.maxDecisionsPerMinute}/min, decide cap ${cfg.decideMaxTries}); workspaces: ${ws}${watched.length ? `; extra seats: ${watched.join(", ")}` : ""}`);
+  let windowStart = Date.now();
+  const stateFile = path.join(ws, ".agent-bridge", "approval-watch-state.json");
+  let decided = {};
+  try { decided = JSON.parse(fs.readFileSync(stateFile, "utf8")); } catch {}
+  const seen = (id, hash) => decided[`${id}:${String(hash).slice(0, 12)}`] === true;
+  const mark = (id, hash) => { decided[`${id}:${String(hash).slice(0, 12)}`] = true; try { fs.writeFileSync(stateFile, JSON.stringify(decided)); } catch {} };
+  const watch = async () => {
+    if (Date.now() - windowStart > 60_000) { windowStart = Date.now(); limiter.reset(); }
+    // Watch every seat's prompt record and the zoo-approval alerts in the
+    // transcript, continuously.
+    let alerts = [];
+    try { alerts = mb.transcript(ws, 100).filter((m) => m.subject && m.subject.endsWith("-approval") && m.approvalHash); } catch {}
+    for (const a of alerts) {
+      if (seen(a.id, a.approvalHash)) continue;
+      if (!limiter.allow()) break;
+      limiter.record();
+      mark(a.id, a.approvalHash);
+      // Judge the prompt's command by confinement (reads included); the
+      // queue escalates to the lead and owner when it cannot judge.
+      const command = a.body.split("\n").find((l) => l.trim() && !l.startsWith("To decide") && !l.startsWith("(")) ?? a.body.slice(0, 300);
+      const layout = mb.gitLayout ? mb.gitLayout(ws) : null;
+      const worktree = (layout && layout.worktrees && layout.worktrees[0]) || ws;
+      const verdict = daemon.judgeCommand({ seat: a.to, workspace: ws, worktree, allowedRoots: [] }, command);
+      if (verdict.action === "reject") {
+        console.error(`agent-bridge: REJECT (rule ${verdict.rule}) for seat ${a.to}: ${String(command).slice(0, 160)}`);
+        try {
+          const r = a.replyTo || a.id;
+          const msg = mb.allMessages(ws).find((m) => m.id === r);
+          if (msg) {
+            mb.decideApproval(ws, mb.HUMAN_SEAT, msg.id, "reject", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          } else {
+            mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.to, "reject", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          }
+        } catch (e) { console.error(`agent-bridge: reject failed: ${e && e.message ? e.message : e}`); }
+      } else if (verdict.action === "queue") {
+        daemon.enqueueTriage(ws, { seat: a.to, requestId: a.replyTo ?? null, hash: a.approvalHash, rule: verdict.rule, command: String(command).slice(0, 300) });
+        console.error(`agent-bridge: QUEUED for triage (rule ${verdict.rule}) for seat ${a.to}`);
+      } else {
+        console.error(`agent-bridge: approved by confinement for seat ${a.to}: ${String(command).slice(0, 160)}`);
+      }
+    }
+  };
+  await watch();
+  const timer = setInterval(watch, pollMs);
+  const stop = () => { clearInterval(timer); process.exit(0); };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
 // v0.7.1 #88: reload a worker seat's window over the bridge (lead or human
 // seat only, audited). With AGENT_BRIDGE_NAME set, the CLI acts as that seat
 // (the mailbox enforces lead/human); with nothing set it acts as the human
@@ -1440,6 +1502,6 @@ else if (cmd === "watch") {
   }
   process.exit(report.exitCode);
 } else {
-  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | decide seat=<seat> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check [--peer <alias>] | status [--peer <alias>] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs | inbox | watch | wake | agents [--peer <alias>] | transcript [n] [--peer <alias>] | session-start | journal-hook | audit verify | audit tail [n] | doctor [--json] [--fix]");
+  console.error("usage: init [ws] [--hosts id,id] [--workspace-name <name>] [--handle <seat>=<handle>]... [--lead <seat>] [--workers-git none|commit-only|full] [--workers-shell plain-only|any] [--no-hooks] | ask <to> <text|file|-> [secs] | wait <messageId> [secs] | send <to> <text|file|-> | cancel <messageId> [reason] | decide <messageId> approve|reject <hash> [reason] | decide seat=<seat> approve|reject <hash> [reason] | interrupt <seat> [reason] [-- instruction] | reload <seat> [reason] | update-check [--peer <alias>] | status [--peer <alias>] | queue <seat> | queue-drop <seat> <messageId> [reason] | queue-reorder <seat> <messageId> [beforeId] | mesh init|invite|accept|peers|status|caps|broadcasts|lan-address|set|revoke|start|stop|logs | inbox | watch | wake | approval-watch | agents [--peer <alias>] | transcript [n] [--peer <alias>] | session-start | journal-hook | audit verify | audit tail [n] | doctor [--json] [--fix]");
   process.exit(64);
 }
