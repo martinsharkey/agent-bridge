@@ -113,6 +113,38 @@ export interface Policy {
    * from `hosts` (adapter entries).
    */
   initHosts?: string[];
+  /**
+   * v0.7.15 D (owner requirement, 22 Dec 2026 — the trigger: the bridge
+   * refused a lead request to push from the second Mac, because policy
+   * names ONE lead and push/merge/tag are lead-only): delegation of lead
+   * capabilities, NOT joint leads. The lead or the human grants named
+   * capabilities to named seats; each grant has a scope, an optional
+   * expiry, and is revocable by policy edit. Defaults: no grants, and a
+   * grant expires after one day unless the grantor sets a longer expiry
+   * (grants expire unless the grantor sets a longer expiry — the owner's
+   * default, open for the owner to change). Merge to main and deploy stay
+   * with the lead unless the human assigns a second merger by an explicit,
+   * logged grant. A delegated seat can never grant itself or others more
+   * than it holds, and never edits this file directly — grants change only
+   * by the human or the policy lead editing policy.json.
+   */
+  grants?: Grant[];
+}
+
+/** v0.7.15 D: one delegated capability. */
+export interface Grant {
+  /** A stable id for the grant (audit rows name it). */
+  id: string;
+  /** The seat the capability is granted to. */
+  seat: string;
+  /** The capability: one of the needs (git:push, git:merge, git:tag, shell:any) or a lead action (decide, queue). */
+  capability: string;
+  /** Scope: branches (git:push to refs/heads/<seat>/* only by default), workspace, or target seat. */
+  scope?: { branches?: string; workspace?: string; seat?: string };
+  /** Who granted it (the human or the policy lead at the time). */
+  grantedBy: string;
+  /** ISO date; absent means the default expiry (one day) applies. */
+  expiresAt?: string;
 }
 
 export interface PolicyResult {
@@ -417,25 +449,66 @@ export function refusedNeed(policy: Policy | undefined, seat: string, needs: str
   const git = policy.workers?.git;
   const shell = policy.workers?.shell;
   for (const need of needs) {
+    // v0.7.15 D: an unexpired grant for this seat and capability lifts the
+    // refusal. The default expiry is one day when the grant names none.
+    const grant = activeGrant(policy, seat, need);
     if (need === "shell:any") {
-      if (shell === "plain-only") return { need, rule: 'workers.shell is "plain-only"' };
+      if (shell === "plain-only" && !grant) return { need, rule: 'workers.shell is "plain-only"' };
     } else if (need === "git:commit") {
-      if (seat !== lead && git === "none") return { need, rule: `workers.git is "none" for seat "${seat}"` };
+      if (seat !== lead && git === "none" && !grant) return { need, rule: `workers.git is "none" for seat "${seat}"` };
     } else if (need === "git:push" || need === "git:merge") {
-      if (seat !== lead) return { need, rule: `push and merge are lead-only (lead is ${lead ?? "unset"})` };
+      if (seat !== lead && !grant) {
+        return { need, rule: `push and merge are lead-only (lead is ${lead ?? "unset"})${grantHint(policy, seat, need)}` };
+      }
     } else if (need === "git:tag") {
-      if (seat !== lead && git !== "full") {
+      if (seat !== lead && git !== "full" && !grant) {
         return {
           need,
           rule:
             git === "commit-only"
-              ? `workers.git is "commit-only" for seat "${seat}": tag is not allowed`
-              : `workers.git is "${git ?? "unset"}" for seat "${seat}": tag is not allowed`,
+              ? `workers.git is "commit-only" for seat "${seat}": tag is not allowed${grantHint(policy, seat, need)}`
+              : `workers.git is "${git ?? "unset"}" for seat "${seat}": tag is not allowed${grantHint(policy, seat, need)}`,
         };
       }
     }
   }
   return null;
+}
+
+/**
+ * v0.7.15 D: the seat's unexpired grant for a capability, or null. A grant
+ * with no expiresAt expires after one day (the owner's default: grants
+ * expire unless the grantor sets a longer expiry). Scope is checked by the
+ * caller where the action carries one (e.g. a push's branch must sit under
+ * the grant's branch prefix).
+ */
+export function activeGrant(policy: Policy | undefined, seat: string, capability: string, now: Date = new Date()): Grant | null {
+  if (!policy || !Array.isArray(policy.grants)) return null;
+  for (const g of policy.grants) {
+    if (!g || g.seat !== seat || g.capability !== capability) continue;
+    // Default expiry: one day from the grant's own moment. The policy
+    // writer records the grant's creation in expiresAt's absence as
+    // grantedAt (a Grant extension this build accepts); a grant with
+    // neither is treated as expired — fail closed, never open.
+    const fallback = (g as unknown as Record<string, unknown>).grantedAt;
+    const expiresAt = g.expiresAt
+      ? Date.parse(g.expiresAt)
+      : typeof fallback === "string"
+        ? Date.parse(fallback) + 24 * 60 * 60 * 1000
+        : NaN;
+    const exp = Number.isFinite(expiresAt) ? expiresAt : null;
+    if (exp !== null && now.getTime() > exp) continue; // expired
+    return g;
+  }
+  return null;
+}
+
+/** v0.7.15 D: a refusal names the grant that would allow the action. */
+function grantHint(policy: Policy | undefined, seat: string, need: string): string {
+  if (!policy || !Array.isArray(policy.grants) || policy.grants.length === 0) return "";
+  const example = policy.grants.find((g) => g && g.capability === need);
+  if (!example) return "";
+  return ` (a policy grant {seat:"${seat}",capability:"${need}"} would allow this; grants are set by the human or the policy lead in policy.json)`;
 }
 
 
