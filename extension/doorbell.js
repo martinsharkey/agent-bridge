@@ -725,7 +725,8 @@ async function start(ctx) {
       }
     }
     function saveInflight() {
-      if (!current || !current.taskId) return;
+      // v0.7.15: an adopted task has no bridged request to persist.
+      if (!current || !current.taskId || !current.msg) return;
       try {
         fs.writeFileSync(inflightFile, JSON.stringify({
           msgId: current.msg.id,
@@ -803,6 +804,7 @@ async function start(ctx) {
     on("taskActive", (taskId) => {
       state = "busy";
       if (current && taskId === current.taskId) {
+        current.lastAt = Date.now();
         // #178: the task resumed — the strongest settle there is.
         if (current.pressConfirm) settlePressConfirm(true);
         if (current.pendingApproval) {
@@ -817,11 +819,46 @@ async function start(ctx) {
         if (current.lastAsk) current.lastAsk.answered = true;
         current.waitingSince = null;
         current.approvalNotified = false;
-        jr("step", { task: current.msg.id, text: `${product} task ${taskId} started` });
+        jr("step", ...(current.msg ? [{ task: current.msg.id }] : []), { text: `${product} task ${taskId} started` });
+        return;
+      }
+      // v0.7.15 A1/A2: ADOPTION. A task the seat's own window started with
+      // no bridged request behind it — the owner starting a task by hand in
+      // the panel, or an interrupt instruction running as a NEW task with no
+      // tracked request — had no doorbell state at all, so its approval
+      // asks were never recorded (the 70-minute lead-zoo stall). Adopt it:
+      // a `current` with msg null (there is no request to reply to, finish,
+      // or release — only the seat's prompt record and the by-seat decide).
+      if (!current && taskId) {
+        current = {
+          msg: null,
+          taskId,
+          childTaskId: null,
+          question: null,
+          lastAt: Date.now(),
+          pendingApproval: null,
+          approvalNotified: false,
+          approvalSince: null,
+          waitingSince: null,
+          stallNotified: false,
+        };
+        jr("step", { text: `${product} task ${taskId} adopted (started in this window with no bridged request)` });
+        log(`adopted ${product} task ${taskId} (started in this window, no bridged request)`);
       }
     });
     for (const ev of ["taskIdle", "taskInteractive", "taskCompleted", "taskAborted", "taskResumable"]) {
-      on(ev, () => (state = "idle"));
+      on(ev, (taskId) => {
+        state = "idle";
+        // v0.7.15: a terminal event on the seat's ADOPTED task ends the
+        // adoption — the seat returns to the queue. A bridged request is
+        // finished by its own paths (finish()/applyInterrupt()); an adopted
+        // task is dropped when it completes or aborts.
+        if (current && current.msg === null && taskId && taskId === current.taskId && (ev === "taskCompleted" || ev === "taskAborted")) {
+          current = null;
+          try { fs.unlinkSync(promptFile); } catch {}
+          log(`adopted ${product} task ${taskId} ended (${ev}); seat back to the queue`);
+        }
+      });
     }
 
     // --- #45: a task restored into the panel by a window reload ------------
@@ -854,7 +891,8 @@ async function start(ctx) {
       try { const st = api.getCurrentTaskStack() ?? []; return st.length ? st[st.length - 1] : undefined; } catch { return undefined; }
     };
     function inboxState() {
-      if (current) return `busy: request ${current.msg.id}${current.taskId ? ` (task ${current.taskId})` : ""}`;
+      // v0.7.15: an adopted task (no bridged request) is busy on a window task.
+      if (current) return current.msg ? `busy: request ${current.msg.id}${current.taskId ? ` (task ${current.taskId})` : ""}` : `busy: window task ${current.taskId ?? "?"} (no bridged request)`;
       if (stackEmpty() || state === "idle") return "attached";
       const top = topTask();
       return restoredIdle(top) ? "attached" : `waiting: host task ${top ?? "?"} open`;
@@ -931,9 +969,9 @@ async function start(ctx) {
       const done = current;
       current = null;
       clearInflight();
-      if (done) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
+      if (done && done.msg) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
       clearAbortHold();
-      if (done) {
+      if (done && done.msg) {
         try { mb.closeRequest(ws, SEAT, done.msg.id, "abandoned", `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500)); } catch {}
         try {
           // #98: say plainly that an interrupt instruction runs as a NEW task
@@ -968,7 +1006,8 @@ async function start(ctx) {
       if (!current || !current.pendingApproval) { try { fs.unlinkSync(approvalFile); } catch {} recordPromptFile(); return; }
       try {
         fs.writeFileSync(approvalFile, JSON.stringify({
-          requestId: current.msg.id,
+          // v0.7.15: an adopted task (msg null) has no request id.
+          requestId: current.msg ? current.msg.id : null,
           kind: current.pendingApproval.kind,
           text: `${current.pendingApproval.kind}:${current.pendingApproval.detail}`,
           askTs: typeof current.pendingApproval.askTs === "number" ? current.pendingApproval.askTs : current.approvalSince,
@@ -1082,7 +1121,7 @@ async function start(ctx) {
       // confirmation on presses nothing again (the mailbox refuses these
       // through the record's pressedAt marker; this catches a decision file
       // written straight to the folder).
-      if (current && current.pressConfirm && dec && (dec.requestId === current.msg.id || dec.requestId === null)) {
+      if (current && current.pressConfirm && dec && (dec.requestId === null || (current.msg && dec.requestId === current.msg.id))) {
         log(`decision not applied: a press on request ${dec.requestId} is still awaiting confirmation`);
         try {
           mb.sendMessage(ws, SEAT, dec.by, `DECISION NOT APPLIED: a press on this prompt is still awaiting its confirmation (request ${dec.requestId}); nothing was pressed again.`, { subject: "decision-not-applied" });
@@ -1136,7 +1175,7 @@ async function start(ctx) {
         if (dec.decision === "approve") await api.pressPrimaryButton();
         else if (reasonDelivered181) await api.sendMessage(reason181);
         else await api.pressSecondaryButton();
-        log(`${reasonDelivered181 ? `sent the rejection's reason by sendMessage for` : `pressed ${dec.decision} for`} request ${current.requestId ?? current.msg.id} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
+        log(`${reasonDelivered181 ? `sent the rejection's reason by sendMessage for` : `pressed ${dec.decision} for`} request ${current.msg ? (current.requestId ?? current.msg.id) : "(by seat, no request id)"} (by ${dec.by}, hash ${hash.slice(0, 12)})`);
         // #97 (seen live, 2026-11-01 20:52): the press ends the wait. Clearing
         // waitingSince too stops the approval-notify tick firing a "not
         // captured" alert milliseconds after every press.
@@ -1157,9 +1196,9 @@ async function start(ctx) {
         current.pendingApproval.pressedAt = Date.now();
         recordPendingApproval();
         current.pressConfirm = {
-          requestId: current.msg.id,
+          requestId: current.msg ? current.msg.id : null,
           hash,
-          from: current.msg.from,
+          from: current.msg ? current.msg.from : SEAT,
           by: dec.by,
           decision: dec.decision,
           reason: reason181,
@@ -1244,7 +1283,7 @@ async function start(ctx) {
       };
       if (!wasPending) {
         current.approvalSince = Date.now();
-        jr("blocked", { task: current.msg.id, text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
+        jr("blocked", ...(current.msg ? [{ task: current.msg.id }] : []), { text: `waiting for a human approval (${message.ask})`, data: { kind: message.ask } });
       }
       recordPendingApproval();
       maybeAlertUnmatchedPrompt();
@@ -1439,7 +1478,9 @@ async function start(ctx) {
       }
       if (message.type === "say" && message.say === "completion_result") lastText.set(taskId, message.text ?? "");
       if (message.type === "ask" && message.ask === "completion_result" && taskId === current.taskId) finish(lastText.get(taskId) ?? (typeof message.text === "string" && message.text.trim() ? message.text : "(no result text)"));
-      if (message.type === "ask" && message.ask === "followup" && !current.question) {
+      // v0.7.15: a followup question is forwarded only for a bridged
+      // request — an adopted task (msg null) has no requester to answer it.
+      if (message.type === "ask" && message.ask === "followup" && current.msg && !current.question) {
         const q = mb.sendMessage(ws, SEAT, current.msg.from, `${SEAT} (${product}) has a question about your request ${current.msg.id}:\n\n${message.text ?? ""}\n\nReply to THIS message to answer.`, {
           subject: `${SEAT}-question`,
         });
@@ -1487,6 +1528,9 @@ async function start(ctx) {
       current.childLastProgressAt = Date.now();
       current.childStallNotified = false;
       current.lastAt = current.childStartedAt;
+      // v0.7.15: an adopted task's delegation is tracked (progress, stalls)
+      // but never reported — there is no requester.
+      if (!current.msg) { log(`adopted task ${parent} delegated to subtask ${child}`); return; }
       saveInflight();
       jr("goal", { task: current.msg.id, parent: current.msg.id, refs: [child], text: `delegated subtask ${child} for this request` });
       try {
@@ -1526,6 +1570,11 @@ async function start(ctx) {
       // even when the host has not yet emitted its idle events (the state
       // events are advisory; current is the authority).
       state = "idle";
+      // v0.7.15: an adopted task (msg null) has no request to reply to.
+      if (done && !done.msg) {
+        log(`adopted task ${done.taskId ?? "?"} finished: ${String(text).slice(0, 200)}`);
+        return;
+      }
       if (done) {
         // Preserve the host's terminal lifecycle outcome alongside the atomic
         // reply claim (the reply path writes its own correlated terminal row).
@@ -1564,7 +1613,10 @@ async function start(ctx) {
     };
     const watchdogLastAlert = new Map(); // msg id -> ms of the last alert
     function runWatchdog() {
-      if (!current || !current.msg) return;
+      if (!current) return;
+      // v0.7.15: an adopted task has no requester to alert; the prompt wait
+      // is covered by the unmatched-prompt alert (A1) and by-seat decide.
+      if (!current.msg) return;
       // The same progress definition the lease uses: lastAt is every host
       // event; an answered prompt (question) is progress; a pending approval
       // waits on a human, so its stall is the lease's business, not the
@@ -1607,13 +1659,17 @@ async function start(ctx) {
     // and FINISHED AWAITING WORK — checked on the same tick, once per
     // window, routed like every watchdog alert (lead first, owner fallback).
     function runWatchdogNoCurrent() {
-      if (current) return;
+      // v0.7.15: "no current" means no current REQUEST. An adopted window
+      // task (msg null) with requests waiting IS the IDLE WITH QUEUE state;
+      // with nothing waiting the seat is working in its panel, not idle.
+      if (current && current.msg) return;
       const N = WATCHDOG_MS();
       const key = "no-current";
       const lastAlert = watchdogLastAlert.get(key) ?? 0;
       if (Date.now() - lastAlert < N * 3) return;
       let waiting = [];
       try { waiting = mb.readInbox(ws, SEAT, { filter: (m) => m.to === SEAT && !m.replyTo && !m.refusal }); } catch {}
+      if (current && !current.msg && waiting.length === 0) return;
       const line = waiting.length > 0
         ? `${SEAT} IDLE WITH QUEUE: no request in flight and ${waiting.length} request${waiting.length === 1 ? "" : "s"} waiting; the queue is not moving`
         : `${SEAT} FINISHED AWAITING WORK: no request in flight and an empty inbox`;
@@ -1626,6 +1682,17 @@ async function start(ctx) {
         if (leadLive) {
           try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead.`, { subject: `${SEAT}-watchdog` }); } catch {}
         }
+      }
+      // v0.7.15 A4: with no live lead, each WAITING requester gets their own
+      // copy (their request is the thing not moving), the owner gets a
+      // mailbox message they can read from any seat (to "owner"), and the
+      // editor notification fires — the same routing the in-flight
+      // watchdog uses.
+      if (!leadLive) {
+        for (const m of waiting) {
+          try { mb.sendMessage(ws, SEAT, m.from, `${line}. Your request ${m.id} is waiting.`, { subject: `${SEAT}-watchdog` }); } catch {}
+        }
+        try { mb.sendMessage(ws, SEAT, "owner", `${line}.`, { subject: `${SEAT}-watchdog` }); } catch {}
       }
       if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
       log(`watchdog: ${line}`);
@@ -1645,7 +1712,7 @@ async function start(ctx) {
       const lastAlert = watchdogLastAlert.get(key) ?? 0;
       if (Date.now() - lastAlert < ms * 3) return;
       watchdogLastAlert.set(key, Date.now());
-      const line = `${SEAT} SILENT SEAT: a fresh doorbell heartbeat but no host message and no journal note for ${Math.max(1, Math.round((Date.now() - lastAt) / 60000))} min${current ? ` (request ${current.msg.id} in flight)` : ""}`;
+      const line = `${SEAT} SILENT SEAT: a fresh doorbell heartbeat but no host message and no journal note for ${Math.max(1, Math.round((Date.now() - lastAt) / 60000))} min${current ? ` (${current.msg ? `request ${current.msg.id}` : `window task ${current.taskId ?? "?"}`} in flight)` : ""}`;
       const lead = pol.lead;
       let leadLive = false;
       if (lead) {
@@ -1654,7 +1721,9 @@ async function start(ctx) {
           try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: check the seat or reload its window.`, { subject: "silent-seat" }); } catch {}
         }
       }
-      if (!leadLive) notifyOwner("seat-silent", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
+      // A5: urgent — the owner hears it alongside the lead, never only
+      // through a lead that may itself be the reason the seat is silent.
+      notifyOwner("seat-silent", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
       log(`silent-seat watch: ${line}`);
     }
     // v0.7.15 A1 review (22 Dec): the prompt record's workspace root is a
@@ -1725,6 +1794,20 @@ async function start(ctx) {
         applyInterrupt();
         applyReload();
         if (current) {
+          // v0.7.15: an adopted task (msg null) has no message to cancel and
+          // no requester to alert; its waits are covered by the prompt
+          // record, the unmatched-prompt alert and the by-seat decide.
+          if (!current.msg) {
+            await applyDecision();
+            recaptureAsk97();
+            runWatchdog();
+            runSilentSeatWatch();
+            runWorkspaceWrongWatch();
+            // v0.7.15 A4: a window task holds no request, so the queue is
+            // not moving — the IDLE WITH QUEUE state.
+            runWatchdogNoCurrent();
+            return;
+          }
           try {
             const msgNow = mb.allMessages(ws).find((m) => m.id === current.msg.id);
             if (msgNow && msgNow.cancelled) {
@@ -2247,7 +2330,9 @@ async function start(ctx) {
 
     /** Task 13: the seat's handover for a swap (its in-flight request and waits). */
     function handoverOut() {
-      if (!current) return {};
+      // v0.7.15: an adopted task has no bridged request to hand over — the
+      // next doorbell re-adopts it from its own taskActive.
+      if (!current || !current.msg) return {};
       // #178: the watch's timer does not survive stop(); the state does.
       const pressConfirm = current.pressConfirm ? { ...current.pressConfirm, timer: undefined } : undefined;
       return {

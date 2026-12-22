@@ -71,7 +71,7 @@ export interface Policy {
    * `noProgressMinutes` alerts the lead and the issuer once (repeating at
    * most every noProgressMinutes×3). Default 10.
    */
-  watchdog?: { noProgressMinutes?: number };
+  watchdog?: { noProgressMinutes?: number; silentMinutes?: number };
   subtasks?: { stallMinutes?: number };
   /**
    * #59: who may interrupt a worker seat (stop its task, control its queue).
@@ -271,12 +271,19 @@ export function validatePolicy(raw: unknown): Policy {
   if (p.watchdog !== undefined) {
     if (typeof p.watchdog !== "object" || p.watchdog === null || Array.isArray(p.watchdog)) throw new Error("watchdog must be an object with noProgressMinutes");
     const w = p.watchdog as Record<string, unknown>;
-    for (const key of Object.keys(w)) if (key !== "noProgressMinutes") throw new Error(`watchdog.${key} is not a known policy key (expected noProgressMinutes)`);
+    // v0.7.15 A5: silentMinutes — a fresh heartbeat with no host message and
+    // no journal note for this long raises the urgent silent-seat alert.
+    for (const key of Object.keys(w)) if (key !== "noProgressMinutes" && key !== "silentMinutes") throw new Error(`watchdog.${key} is not a known policy key (expected noProgressMinutes or silentMinutes)`);
     const outW: NonNullable<Policy["watchdog"]> = {};
     if (w.noProgressMinutes !== undefined) {
       const v = w.noProgressMinutes;
       if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error("watchdog.noProgressMinutes must be a positive number of minutes");
       outW.noProgressMinutes = v;
+    }
+    if (w.silentMinutes !== undefined) {
+      const v = w.silentMinutes;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error("watchdog.silentMinutes must be a positive number of minutes");
+      outW.silentMinutes = v;
     }
     out.watchdog = outW;
   }
