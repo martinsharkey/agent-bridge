@@ -1,6 +1,6 @@
 # Mesh project work queue and approval chain: design
 
-Status: draft for the owner's approval. Written against v0.7.16 (f49397e).
+Status: approved by the owner, 2026-12-23. Written against v0.7.16 (f49397e).
 
 ## Intent
 
