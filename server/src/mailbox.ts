@@ -59,6 +59,8 @@ export interface Message {
   refusal?: boolean;
   /** Needs the sender declared for this message (F7a: policy beats brief). */
   needs?: string[];
+  /** #219: which workspace guardrail the bridge checked on this brief, and that it passed. */
+  guardrailNote?: string;
   /**
    * Mesh: set when the message arrived over the agent mesh from a paired
    * workspace, as "mesh:<peer alias>". `from` is then the peer's proxy seat
@@ -766,8 +768,10 @@ export function sendMessage(
   // back to the sender, the same way a refused need does — the owner never
   // sees one-approval-at-a-time prompts for outside reads. The sender is told
   // to raise the outside work with the lead instead.
+  let guardrailNote: string | undefined;
   if (to !== "*" && policy?.workers?.files === "workspace-only" && to !== policy.lead) {
-    const outside = outsideWorkspacePath(ws, body);
+    const approved = policy.workers?.allowedRoots ?? [];
+    const outside = outsideWorkspacePath(ws, body, approved);
     if (outside) {
       const refusal = publish(ws, {
         id: crypto.randomUUID(),
@@ -777,9 +781,10 @@ export function sendMessage(
         subject: "refused",
         refusal: true,
         body:
-          `REFUSED by workspace policy: your request to ${to} names a path outside the workspace ("${outside}"), ` +
-          `but workers.files is "workspace-only". The request was not delivered. Raise the outside read or run with the ` +
-          `lead${policy.lead ? ` (${policy.lead})` : ""} as a bridge question, not as an approval prompt to the owner.`,
+          `REFUSED by workspace policy (rule: workers.files = "workspace-only"): your request to ${to} names a path outside the workspace ("${outside}"). ` +
+          `The request was not delivered. Fix: create the worktree and briefs inside the workspace and name those paths. ` +
+          `If the work must happen elsewhere, ask the owner to approve the folder by adding it to workers.allowedRoots in policy.json` +
+          `${policy.lead ? `, or raise it with the lead (${policy.lead}) as a bridge question` : ""}; do not send the worker there unapproved.`,
       });
       appendAudit(ws, {
         event: "message-refused",
@@ -791,6 +796,9 @@ export function sendMessage(
       });
       return refusal;
     }
+    guardrailNote =
+      `Checked rule workers.files = "workspace-only": every path in this brief is inside the workspace` +
+      `${approved.length ? ` or an owner-approved folder (${approved.join(", ")})` : ""}. Pass.`;
   }
   if (opts.needs && opts.needs.length > 0 && to !== "*") {
     const refused = refusedNeed(policy, to, opts.needs);
@@ -835,6 +843,7 @@ export function sendMessage(
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     ...(fromHandle ? { fromHandle } : {}),
     ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
+    ...(guardrailNote ? { guardrailNote } : {}),
     ...(opts.approvalHash ? { approvalHash: opts.approvalHash } : {}),
     ...(opts.via ? { via: opts.via } : {}),
     ...(opts.generatedBy ? { generatedBy: opts.generatedBy } : {}),
