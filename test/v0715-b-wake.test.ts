@@ -92,8 +92,12 @@ describe("agent-bridge v0.7.15 B: wake support", () => {
     assert.ok(fs.existsSync(hook), "the hook file is written with --yes");
     const settings = JSON.parse(fs.readFileSync(hook, "utf8"));
     assert.ok(Array.isArray(settings.hooks.Stop), "the Stop hook array exists");
-    const hookEntry = settings.hooks.Stop.find((h: any) => h.command && h.command.includes("wake-poll.mjs"));
-    assert.ok(hookEntry, "the wake Stop hook is installed");
+    // A Stop entry is a matcher group: { hooks: [ { type, command } ] }; a flat
+    // { type, command } entry is not a valid group.
+    const group = settings.hooks.Stop.find((g: any) => Array.isArray(g.hooks) && g.hooks.some((h: any) => h.command && h.command.includes("wake-poll.mjs")));
+    assert.ok(group, "the wake Stop hook is installed inside a hook group");
+    assert.ok(!settings.hooks.Stop.some((g: any) => g.command), "no flat command entry sits in the Stop array");
+    const hookEntry = group.hooks.find((h: any) => h.command.includes("wake-poll.mjs"));
     assert.strictEqual(hookEntry.asyncRewake, true, "asyncRewake is set per the README design");
     assert.match(String(hookEntry.command), new RegExp(ws.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "the command names this workspace");
     // The test wake ran and was recorded (B6's wake-state file).
@@ -104,17 +108,23 @@ describe("agent-bridge v0.7.15 B: wake support", () => {
     // Removal restores the file to its pre-install shape.
     const r3 = await run(["--workspace", ws, "onboard", "--remove", "claude", "--yes"], env);
     const after = JSON.parse(fs.readFileSync(hook, "utf8"));
-    assert.ok(!(after.hooks && after.hooks.Stop && after.hooks.Stop.some((h: any) => h.command && h.command.includes("wake-poll.mjs"))), "the wake hook is gone after --remove");
+    assert.ok(!JSON.stringify(after).includes("wake-poll.mjs"), "the wake hook is gone after --remove");
     assert.ok(!fs.existsSync(wakeState), "the wake-state record is removed");
   });
 
-  it("B2: onboard installs NOTHING for codex while the hook location is unverified", { timeout: 15000 }, async () => {
-    const ws = mkdtemp("ab-b2-");
+  it("B2: onboard installs a valid hook group for codex in .codex/hooks.json, quoting a workspace path with spaces", { timeout: 15000 }, async () => {
+    const ws = path.join(mkdtemp("ab-b2-"), "work space");
+    fs.mkdirSync(ws, { recursive: true });
     const env = { AGENT_BRIDGE_REPO: root };
-    const r = await run(["--workspace", ws, "onboard", "codex", "--yes"], env);
-    assert.match(r.stdout, /installed NOTHING/i, "the honest path: nothing written while unverified");
-    assert.match(r.stdout, /NOT verified/i, "the report names what is unverified");
-    assert.ok(!fs.existsSync(path.join(ws, ".codex", "settings.json")), "no codex settings file was written");
+    await run(["--workspace", ws, "onboard", "codex", "--yes"], env);
+    const hook = path.join(ws, ".codex", "hooks.json");
+    assert.ok(fs.existsSync(hook), "the codex hook file is .codex/hooks.json");
+    assert.ok(!fs.existsSync(path.join(ws, ".codex", "settings.json")), "no .codex/settings.json is written");
+    const j = JSON.parse(fs.readFileSync(hook, "utf8"));
+    const group = j.hooks.Stop[0];
+    assert.ok(Array.isArray(group.hooks), "the Stop entry is a hook group");
+    const cmd = String(group.hooks[0].command);
+    assert.ok(cmd.includes(`"${ws}"`), "the workspace path is quoted so a space does not split it");
   });
 
   it("B3/B4: zoo and bob onboard as no-hook seats with the reason named", { timeout: 15000 }, async () => {

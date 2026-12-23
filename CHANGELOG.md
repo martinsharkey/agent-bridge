@@ -2,6 +2,14 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## 0.7.16 (2026-12-23): Codex hook repair, workspace paths with spaces
+
+- **onboard writes a valid hook.** The Stop hook is now a matcher group (`{ hooks: [ ... ] }`), not a flat `{ type, command }` entry; `--remove` handles both shapes. The command quotes the script and workspace paths, so a workspace path with spaces works. Codex's hook file is `.codex/hooks.json` (not `.codex/settings.json`). Not yet checked against Codex's own documentation on a real install.
+- **The approval daemon treats a path with spaces as one path.** A confinement root that contains spaces, and a quoted path, are matched whole instead of being split into tokens, so a command inside a workspace under a folder such as "My Projects" is no longer rejected as outside confinement.
+- Tests: B2 and B5 now assert the group shape and the spaced path.
+
+Known failures, unchanged from 0.7.15: a malformed manifest field reported once (profile registry), the press-confirm timeout (#178), and the re-alert on a changed prompt hash (v218).
+
 ## 0.7.15 (2026-12-22): prompt visibility, wake, identity, grants, approval daemon
 
 One release, one batch (B1): the v0.7.15/v0.7.16 split is withdrawn; nothing is deferred. Slices in risk order A, E, B, C, D per the lead's approved plan.
