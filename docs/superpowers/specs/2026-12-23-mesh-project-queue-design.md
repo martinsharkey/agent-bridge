@@ -43,8 +43,9 @@ The central approver is an agent session (owner, 2026-12-23: "a central agent is
 ## Terms
 
 - **Hub**: the workspace of the central agent. Paired with every project workspace.
-- **Project workspace**: one folder, one mesh peer, one repository. Separate mailboxes keep projects apart. This is
-  not a file sandbox; `workers.files: workspace-only` and worktrees remain the limits.
+- **Project workspace**: one folder, one mesh peer, one repository. Separate mailboxes keep projects apart. A
+  project worked on from several machines has one such workspace on each, all paired with the hub, which chooses
+  where to send each item. This is not a file sandbox; `workers.files: workspace-only` and worktrees remain the limits.
 
 ## 1. Project setting
 
@@ -115,6 +116,22 @@ The bridge's run counts as the re-run that the rules require of the lead (my cal
 local lead as `policy.lead`, and the hub stays in the approval chain. The dispatcher still hands out items; the local
 lead reviews them and may set `assignee` or reorder.
 
+### 3b. Workers: no cap (owner, 2026-12-23: "i dont want any hard caps")
+
+No setting limits the number of workers, projects or items in flight.
+
+- Today a window's seat is its host's `defaultSeat`, and its inbox, in-flight, decision and prompt files are all
+  named after that seat.
+- `agent-bridge worker add <seat>` creates a worker folder inside the project workspace, with the host's MCP config
+  (`--agent <seat>`) and a binding file naming the project mailbox and the seat. A VS Code window opened on it
+  attaches to the project mailbox as that seat, with its own `seat_` id.
+- Only one window at a time runs the dispatcher, chosen with the lock the bridge already has (`withLock`,
+  `chain.ts`). Another takes over if it closes.
+- Gate runs may overlap. A project whose test commands share something, such as one database, has to make them
+  safe to run side by side. The bridge does not serialise them.
+- **To prove before building:** that a window on a folder inside the workspace attaches to the parent's mailbox, and
+  that two Zoo windows run tasks side by side on one machine.
+
 ## 4. Approval chain
 
 Order of handling:
@@ -143,7 +160,7 @@ worktrees are pinned in the brief. This ships with step 1.
   caller's own mailbox (`server/src/index.ts`), and dispatched requests never are. `decide` gains a `peer` argument:
   `peer + requestId + hash` is sent to that workspace, which applies its own authority rules. The existing by-seat
   form does not work over the mesh (the peer's schema requires `id`), and is fixed in the same change. This is part
-  of step 3, because a chain naming the hub is unusable without it.
+  of step 4, because a chain naming the hub is unusable without it.
 - `list_agents` over the mesh returns each seat's `seat_` id (it is omitted today), so the hub can name an assignee.
 - The mirrored message carries `approvalHash` (today the field is dropped and the hash survives only in the text).
 - New `work` capability for the three queue tools. Work items themselves use the existing `message` capability.
@@ -176,21 +193,17 @@ Each step is usable and released on its own.
 0. Prove the mesh: the checklist in `docs/mesh.md`, between a Mac and a Windows machine (Node 24.7 or newer on both).
    Several workspaces on one machine need different `lan.port` values.
 1. `project` setting and repository check.
-2. Work items, dispatcher, `work_*` tools.
-3. Approval chain, with the hub's remote `decide`.
-4. Seat ids and `approvalHash` over the mesh.
-
-## Open: the owner's decisions
-
-1. **Several workers.** A seat is named after its host (`host.defaultSeat`), so two Zoo windows on one folder would
-   both be `zoo` and share an inbox. Several workers needs per-window seats, or the first release has one worker per
-   project.
+2. Work items, dispatcher, `work_*` tools, commit gate, with one worker per workspace.
+3. Per-window worker seats, after the two proofs in 3b.
+4. Approval chain, with the hub's remote `decide`.
+5. Seat ids and `approvalHash` over the mesh.
 
 ## Tests (each seen failing first)
 
 - An item for another repository is refused; the right one is dispatched.
 - Two items with `after` run in order; two free workers take two items; a repeated id is ignored.
 - A reload mid-item does not dispatch it again.
+- Three workers on one workspace have three seats, three inboxes and one dispatcher.
 - The dispatcher never pushes `base`.
 - The gate refuses: a failing command, tests that pass without the change, a change with no test, a commit whose
   tree differs from the approved one.
