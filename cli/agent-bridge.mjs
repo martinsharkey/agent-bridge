@@ -1222,7 +1222,10 @@ else if (cmd === "onboard") {
     return {
       vendor: host.id,
       version: o.version ?? null,
-      hookFile: o.hookFile ?? host.hooksPath ?? null,
+      // Part R: the onboard block alone decides what onboarding writes; the
+      // host-level hooksPath is where a host's hooks live, not what `onboard`
+      // installs (bob: hooks exist but onboarding installs nothing).
+      hookFile: o.hookFile ?? null,
       script: o.script ?? null,
       unverifiedLocation: o.unverifiedLocation === true,
       note: o.note,
@@ -1282,7 +1285,13 @@ else if (cmd === "onboard") {
   // The diff the human approves: the exact JSON change, printed before it
   // is applied. Nothing is written without --yes.
   const hookPath = path.join(ws, m.hookFile);
-  const scriptAbs = path.join(repoRoot, m.script);
+  // A no-script seat never reaches here (the !m.hookFile guard above), but
+  // never call path functions on a missing script either.
+  const scriptAbs = m.script ? path.join(repoRoot, m.script) : null;
+  if (!scriptAbs) {
+    console.error(`agent-bridge: onboard ${seat}: no wake script for ${m.vendor}; nothing to install (${m.note})`);
+    process.exit(0);
+  }
   const command = `node ${scriptAbs} ${ws} ${seat}`;
   let settings = {};
   try { settings = JSON.parse(fs.readFileSync(hookPath, "utf8")); } catch { /* fresh */ }

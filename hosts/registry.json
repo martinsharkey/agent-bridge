@@ -14,6 +14,7 @@
       "hooksPath": ".claude/settings.json",
       "onboard": {
         "version": "2.1",
+        "hookFile": ".claude/settings.json",
         "script": "integrations/claude-code/2.1/wake-poll.mjs"
       },
       "mcpConfig": {
