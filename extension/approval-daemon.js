@@ -233,8 +233,10 @@ export function rateLimiter(config) {
  */
 export function judgeCommand(ctx, command) {
   const cmd = String(command ?? "");
-  if (cmd.includes("&&") && !/;|\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
-    const parts = cmd.split("&&").map((p) => p.trim()).filter(Boolean);
+  // `;` joins parts the same way `&&` does (each part is judged on its own and
+  // all must be approved); `||`, loops and conditionals still queue.
+  if (/&&|;/.test(cmd) && !/\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
+    const parts = cmd.split(/&&|;/).map((p) => p.trim()).filter(Boolean);
     let verdict = { action: "approve", rule: "confinement" };
     let here = ctx;
     for (const part of parts) {

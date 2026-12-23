@@ -28,9 +28,14 @@ describe("approval daemon: lines joined by &&", () => {
     assert.equal(d.judgeCommand(ctx, `cd "${wt}" && sudo ls`).action, "reject");
     assert.equal(d.judgeCommand(ctx, `cd "${wt}" && git push origin main`).action, "reject");
   });
-  it("still queues semicolons, || and loops", async () => {
+  it("judges semicolon parts one by one: all confined approves, a forbidden part rejects", async () => {
     const d = await load();
-    assert.equal(d.judgeCommand(ctx, `cd "${wt}" && ls; ls`).action, "queue");
+    assert.equal(d.judgeCommand(ctx, `cd "${wt}" && ls; ls src`).action, "approve");
+    assert.equal(d.judgeCommand(ctx, `cd "${wt}" && ls; sudo ls`).action, "reject");
+    assert.equal(d.judgeCommand(ctx, `cd "${wt}" && ls; cat /etc/passwd`).action, "reject");
+  });
+  it("still queues || and loops", async () => {
+    const d = await load();
     assert.equal(d.judgeCommand(ctx, `cd "${wt}" && ls || ls`).action, "queue");
     assert.equal(d.judgeCommand(ctx, `cd "${wt}" && for f in a b; do ls; done`).action, "queue");
   });
