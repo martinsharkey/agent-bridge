@@ -107,6 +107,10 @@ function promptFor(msg, youAre, instructions) {
 function makeBobDoorbell(deps) {
   const { api, ws, seat, mb, log, wake } = deps;
   const now = deps.now || Date.now;
+  // #201: per-seat doorbell setting from the workspace policy ("off" means
+  // the seat reads its inbox on its own schedule; the doorbell never rings,
+  // never acks, never starts a listener for it).
+  const enabled = deps.doorbell !== "off";
   const requests = new Map(); // request id -> { attempts, nextAttemptAt, status }
   const state = { lastObserved: "unknown", ringCount: 0, lastRingAt: null, waitingRequestIds: [] };
   let pending = null; // { msg, deliveredAt, mode }
@@ -128,22 +132,49 @@ function makeBobDoorbell(deps) {
   // never delivers a message. It only starts the listener: once when the agent
   // is first seen idle, and again whenever the agent is idle while requests
   // wait for it (the listener has stopped).
+  // #201: never while the agent is busy in Agent mode — a listener task
+  // cannot act then, it only folds or interrupts the work in progress. And
+  // never in a loop: an unconfirmed listener start is retried only after the
+  // request backoff, not every confirm window.
   let listenerStartedAt = 0;
+  let listenerRetryAt = 0;
   async function tickListener(agent) {
     if (agent.state !== "idle" || now() - agent.lastLineAt < wake.quietMs) return;
-    if (listenerStartedAt && now() - listenerStartedAt < wake.confirmMs) return;
+    // A start is confirmed when the agent produced a log line after it (the
+    // listener ran, or the agent worked). Once confirmed and quiet again, a
+    // fresh start is allowed — the listener may legitimately have ended.
+    if (listenerStartedAt && agent.lastLineAt > listenerStartedAt) {
+      listenerStartedAt = 0;
+      listenerRetryAt = 0;
+    }
     const waiting = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).length > 0;
     state.lastObserved = agent.state;
     state.waitingRequestIds = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).map((m) => m.id);
     if (listenerStartedAt && !waiting) return;
+    // #201 backoff: the previous start was never confirmed (no log line
+    // within confirmMs), so wait out the request backoff before re-ringing —
+    // re-ringing every tick was the interruption loop of the backoff issue.
+    if (listenerStartedAt) {
+      if (now() - listenerStartedAt < wake.confirmMs) return;
+      // The start was never confirmed. Anchor the backoff at the moment the
+      // confirm window expired, so a re-ring comes one backoff after the
+      // failure — not every tick.
+      listenerRetryAt = listenerStartedAt + wake.confirmMs;
+      listenerStartedAt = 0;
+    }
+    if (listenerRetryAt && now() - listenerRetryAt < (wake.requestBackoffMs ?? wake.confirmMs)) return;
     await api.startTask({ content: wake.listenerPrompt, mode: wake.listenerMode, mask: "Agent Bridge: start listening", workspaceFolder: deps.workspaceFolder });
     state.ringCount++;
     state.lastRingAt = now();
     log(`bob: started the listener (mode ${wake.listenerMode})${waiting ? " because requests are waiting" : ""}`);
     listenerStartedAt = now();
+    listenerRetryAt = 0;
   }
 
   async function tick() {
+    // #201: "off" — the seat reads its inbox on its own schedule. Nothing is
+    // rung, acked or delivered on its behalf.
+    if (!enabled) return;
     const agent = deps.readAgentState();
     state.lastObserved = agent?.state ?? "unknown";
     if (!agent || agent.state === "unknown" || agent.state === "busy") return;
