@@ -140,9 +140,19 @@ describe("v0.7.10: profile registry servers in host MCP configs", () => {
     assert.ok(entry, "source-library entry in .mcp.json");
     // Spawn EXACTLY the registered command, with the host variable expanded
     // to the real workspace (what the host does before starting the server).
+    // stderr is captured (not ignored) so a child that dies at startup names
+    // the cause in the failure message instead of a bare "Connection closed".
     const args = entry.args.map((a: string) => String(a).replace(/^\$\{CLAUDE_PROJECT_DIR[^}]*\}/, ws));
     const client = new Client({ name: "registry-spawn-test", version: "0.0.0" });
-    await client.connect(new StdioClientTransport({ command: "node", args, stderr: "ignore" }));
+    const stderrChunks: string[] = [];
+    const transport = new StdioClientTransport({ command: "node", args, stderr: "pipe" });
+    transport.onerror = () => {}; // the close below reports it with stderr
+    transport.stderr?.on("data", (c: Buffer) => stderrChunks.push(c.toString()));
+    try {
+      await client.connect(transport);
+    } catch (e) {
+      assert.fail(`spawn of the registered command failed: ${e}\nchild stderr:\n${stderrChunks.join("")}`);
+    }
     const tools = await client.listTools();
     const names = tools.tools.map((t) => t.name);
     for (const name of ["query_corpus", "search_text", "catalogue", "validate_handback", "record_handback", "verify_ledger"]) {
