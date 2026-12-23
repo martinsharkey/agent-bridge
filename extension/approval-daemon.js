@@ -54,8 +54,10 @@ export function loadDaemonConfig(root) {
 /** Is `p` inside `root` (or an allowed root)? Absolute containment, no
  * lexical tricks: both sides resolved, and `..` cannot escape because the
  * RESOLVED path is compared. */
-function insideRoots(p, roots) {
-  const resolved = path.resolve(p);
+function insideRoots(p, roots, base) {
+  // A relative path is relative to the command's own working folder (the
+  // worktree, or the last `cd` target), never to the daemon's folder.
+  const resolved = base ? path.resolve(base, p) : path.resolve(p);
   return roots.some((r) => {
     const rr = path.resolve(r);
     return resolved === rr || resolved.startsWith(rr + path.sep);
@@ -80,12 +82,13 @@ function extractPaths(command, roots = []) {
     while ((at = rest.indexOf(root)) !== -1) {
       let end = at + root.length;
       while (end < rest.length && !/\s/.test(rest[end])) end++;
-      out.push(rest.slice(at, end));
+      out.push(rest.slice(at, end).replace(/["']+$/, ""));
       rest = rest.slice(0, at) + " " + rest.slice(end);
     }
   }
   // Redirect targets.
-  for (const m of rest.matchAll(/>\s*(\S+)/g)) out.push(m[1]);
+  // `2>&1` duplicates a descriptor; its `&1` is not a file.
+  for (const m of rest.matchAll(/>\s*(\S+)/g)) if (!m[1].startsWith("&")) out.push(m[1]);
   // Quoted paths (checked whole, so a quoted path with spaces stays one path).
   for (const m of rest.matchAll(/"([^"]+)"/g)) out.push(m[1]);
   for (const m of rest.matchAll(/'([^']+)'/g)) out.push(m[1]);
@@ -105,7 +108,7 @@ function extractPaths(command, roots = []) {
  *   { action: "reject",  rule: <why> }
  *   { action: "queue",   rule: "odd-shape" }  — for the triage queue
  */
-export function judgeCommand(ctx, command) {
+function judgeSingle(ctx, command) {
   const cmd = String(command ?? "");
   const cfg = ctx.config ?? loadDaemonConfig(ctx.workspace ?? process.cwd());
   const roots = [ctx.worktree, ...(ctx.allowedRoots ?? []), ...(cfg.allowedRoots ?? [])].filter(Boolean);
@@ -143,7 +146,7 @@ export function judgeCommand(ctx, command) {
   // compared against the roots.
   const paths = extractPaths(cmd, roots);
   for (const p of paths) {
-    if (!insideRoots(p, roots)) {
+    if (!insideRoots(p, roots, ctx.cwd ?? ctx.worktree)) {
       return { action: "reject", rule: `path-outside-confinement:${p}` };
     }
   }
@@ -215,4 +218,34 @@ export function rateLimiter(config) {
     reset() { count = 0; },
     get count() { return count; },
   };
+}
+
+/**
+ * Judge a command. A line joined only by `&&` (the form every worker is told
+ * to use: `cd <absolute worktree> && <one command>`) is judged part by part
+ * and approved only when every part is approved; a reject in any part wins,
+ * then a queue. This splits on the literal two characters `&&` and nothing
+ * else: `;`, `||`, loops and conditionals still queue as odd shapes. It is a
+ * confinement check, not command parsing: no semantics are decided here.
+ * Justification (owner rule 3): the shipped judge queued every `cd X && cmd`,
+ * which is the shape the bridge's own brief requires, so the helper approved
+ * nothing a worker actually ran.
+ */
+export function judgeCommand(ctx, command) {
+  const cmd = String(command ?? "");
+  if (cmd.includes("&&") && !/;|\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
+    const parts = cmd.split("&&").map((p) => p.trim()).filter(Boolean);
+    let verdict = { action: "approve", rule: "confinement" };
+    let here = ctx;
+    for (const part of parts) {
+      const v = judgeSingle(here, part);
+      if (v.action === "reject") return v;
+      if (v.action === "queue") verdict = v;
+      // After a confined `cd <dir>`, later relative paths are relative to it.
+      const cd = /^cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(part);
+      if (cd) here = { ...here, cwd: path.resolve(here.cwd ?? here.worktree ?? ".", cd[2] ?? cd[3] ?? cd[4]) };
+    }
+    return verdict;
+  }
+  return judgeSingle(ctx, cmd);
 }

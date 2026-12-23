@@ -1176,7 +1176,19 @@ else if (cmd === "approval-watch") {
         daemon.enqueueTriage(ws, { seat: a.to, requestId: a.replyTo ?? null, hash: a.approvalHash, rule: verdict.rule, command: String(command).slice(0, 300) });
         console.error(`agent-bridge: QUEUED for triage (rule ${verdict.rule}) for seat ${a.to}`);
       } else {
-        console.error(`agent-bridge: approved by confinement for seat ${a.to}: ${String(command).slice(0, 160)}`);
+        // The verdict is "approve": decide it, the same way a reject is decided
+        // (by request when the alert names one, else by seat). Before this the
+        // daemon only logged the verdict and never answered the prompt.
+        try {
+          const r = a.replyTo || a.id;
+          const msg = mb.allMessages(ws).find((m) => m.id === r);
+          if (msg) {
+            mb.decideApproval(ws, mb.HUMAN_SEAT, msg.id, "approve", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          } else {
+            mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.to, "approve", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          }
+          console.error(`agent-bridge: APPROVED by confinement for seat ${a.to}: ${String(command).slice(0, 160)}`);
+        } catch (e) { console.error(`agent-bridge: approve failed: ${e && e.message ? e.message : e}`); }
       }
     }
   };
