@@ -249,3 +249,47 @@ export function judgeCommand(ctx, command) {
   }
   return judgeSingle(ctx, cmd);
 }
+
+/** The tools a Zoo prompt can name whose only effect is on the paths they
+ * carry: reads, listings, searches and edits. Anything else queues. */
+const PATH_TOOLS = new Set([
+  "readFile", "listFilesTopLevel", "listFilesRecursive", "searchFiles", "listCodeDefinitionNames",
+  "editedExistingFile", "newFileCreated", "appliedDiff", "insertContent", "searchAndReplace",
+]);
+
+/**
+ * Judge an approval alert's body. The body is: a sentence naming the kind,
+ * `(command)` or `(tool)`, then a blank line, then the command text or the
+ * tool's JSON, then the "To decide ..." help. The kind line must not be
+ * judged (its words are not the command). A command goes to judgeCommand; a
+ * tool prompt is approved only when the tool is a path tool and every path it
+ * carries sits inside the worktree or an allowed root. Forbidden text
+ * rejects either kind. Unknown shapes queue.
+ */
+export function judgePrompt(ctx, body) {
+  const text = String(body ?? "");
+  const kind = /\((command|tool)\):/.exec(text)?.[1];
+  const after = text.split(/\n\s*\n/).slice(1);
+  const content = (after[0] ?? "").trim();
+  if (!kind || !content) return { action: "queue", rule: "odd-shape" };
+  if (kind === "command") return judgeCommand(ctx, content);
+  const cfg = ctx.config ?? loadDaemonConfig(ctx.workspace ?? process.cwd());
+  const roots = [ctx.worktree, ...(ctx.allowedRoots ?? []), ...(cfg.allowedRoots ?? [])].filter(Boolean);
+  const lower = content.toLowerCase();
+  for (const bad of cfg.forbiddenText ?? []) {
+    if (lower.includes(String(bad).toLowerCase())) return { action: "reject", rule: `forbidden-text:${bad}` };
+  }
+  if (/(^|[\s/"'])\.env($|[\s"'])/.test(content)) return { action: "reject", rule: "forbidden-text:.env" };
+  let tool;
+  try { tool = JSON.parse(content); } catch { return { action: "queue", rule: "odd-shape" }; }
+  if (!tool || typeof tool.tool !== "string" || !PATH_TOOLS.has(tool.tool)) return { action: "queue", rule: "odd-shape" };
+  const paths = [tool.path, tool.content].filter((v) => typeof v === "string" && v !== "" && (v.startsWith("/") || v.startsWith(".") || v.includes("/")));
+  if (typeof tool.path !== "string") return { action: "queue", rule: "odd-shape" };
+  for (const p of paths) {
+    if (!p.startsWith("/") && tool.tool !== "searchFiles" && p === tool.content) continue; // content may be file text, not a path
+    if (p.startsWith("/") || p === tool.path) {
+      if (!insideRoots(p, roots, ctx.cwd ?? ctx.worktree)) return { action: "reject", rule: `path-outside-confinement:${p}` };
+    }
+  }
+  return { action: "approve", rule: "confinement" };
+}

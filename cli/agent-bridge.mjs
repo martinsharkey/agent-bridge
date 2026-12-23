@@ -1157,10 +1157,12 @@ else if (cmd === "approval-watch") {
       mark(a.id, a.approvalHash);
       // Judge the prompt's command by confinement (reads included); the
       // queue escalates to the lead and owner when it cannot judge.
-      const command = a.body.split("\n").find((l) => l.trim() && !l.startsWith("To decide") && !l.startsWith("(")) ?? a.body.slice(0, 300);
+      // The body is a kind sentence, a blank line, then the command or the tool
+      // JSON; judgePrompt reads that content, not the sentence.
+      const command = a.body.split(/\n\s*\n/)[1]?.trim() ?? a.body.slice(0, 300);
       const layout = mb.gitLayout ? mb.gitLayout(ws) : null;
       const worktree = (layout && layout.worktrees && layout.worktrees[0]) || ws;
-      const verdict = daemon.judgeCommand({ seat: a.to, workspace: ws, worktree, allowedRoots: [] }, command);
+      const verdict = daemon.judgePrompt({ seat: a.to, workspace: ws, worktree, allowedRoots: [] }, a.body);
       if (verdict.action === "reject") {
         console.error(`agent-bridge: REJECT (rule ${verdict.rule}) for seat ${a.to}: ${String(command).slice(0, 160)}`);
         try {
