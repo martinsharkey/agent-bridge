@@ -1166,14 +1166,9 @@ else if (cmd === "approval-watch") {
       if (verdict.action === "reject") {
         console.error(`agent-bridge: REJECT (rule ${verdict.rule}) for seat ${a.to}: ${String(command).slice(0, 160)}`);
         try {
-          const r = a.replyTo || a.id;
-          const msg = mb.allMessages(ws).find((m) => m.id === r);
-          if (msg) {
-            mb.decideApproval(ws, mb.HUMAN_SEAT, msg.id, "reject", a.approvalHash, `approval daemon: ${verdict.rule}`);
-          } else {
-            mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.to, "reject", a.approvalHash, `approval daemon: ${verdict.rule}`);
-          }
-        } catch (e) { console.error(`agent-bridge: reject failed: ${e && e.message ? e.message : e}`); }
+          const res = await mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.from, "reject", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          console.error(`agent-bridge: reject result for seat ${a.from}: ${JSON.stringify(res).slice(0, 200)}`);
+        } catch (e) { console.error(`agent-bridge: reject failed for seat ${a.from}: ${e && e.message ? e.message : e}`); }
       } else if (verdict.action === "queue") {
         daemon.enqueueTriage(ws, { seat: a.to, requestId: a.replyTo ?? null, hash: a.approvalHash, rule: verdict.rule, command: String(command).slice(0, 300) });
         console.error(`agent-bridge: QUEUED for triage (rule ${verdict.rule}) for seat ${a.to}`);
@@ -1181,16 +1176,13 @@ else if (cmd === "approval-watch") {
         // The verdict is "approve": decide it, the same way a reject is decided
         // (by request when the alert names one, else by seat). Before this the
         // daemon only logged the verdict and never answered the prompt.
+        // The prompt belongs to the seat that raised the alert (a.from), not the
+        // alert's addressee (the lead). Decide that seat's current prompt by
+        // hash, and log the result as the bridge reports it, applied or not.
         try {
-          const r = a.replyTo || a.id;
-          const msg = mb.allMessages(ws).find((m) => m.id === r);
-          if (msg) {
-            mb.decideApproval(ws, mb.HUMAN_SEAT, msg.id, "approve", a.approvalHash, `approval daemon: ${verdict.rule}`);
-          } else {
-            mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.to, "approve", a.approvalHash, `approval daemon: ${verdict.rule}`);
-          }
-          console.error(`agent-bridge: APPROVED by confinement for seat ${a.to}: ${String(command).slice(0, 160)}`);
-        } catch (e) { console.error(`agent-bridge: approve failed: ${e && e.message ? e.message : e}`); }
+          const res = await mb.decideSeatApproval(ws, mb.HUMAN_SEAT, a.from, "approve", a.approvalHash, `approval daemon: ${verdict.rule}`);
+          console.error(`agent-bridge: APPROVE (${verdict.rule}) seat ${a.from}: ${String(command).slice(0, 120)} -> ${JSON.stringify(res).slice(0, 200)}`);
+        } catch (e) { console.error(`agent-bridge: approve failed for seat ${a.from}: ${e && e.message ? e.message : e}`); }
       }
     }
   };
