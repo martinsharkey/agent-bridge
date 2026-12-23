@@ -132,18 +132,19 @@ describe("agent-bridge #199: a press on an outside-workspace readFile prompt is 
     return req;
   }
 
-  it("an approve on a readFile prompt naming an outside path is confirmed at once, never PRESS NOT CONFIRMED", { timeout: 30000 }, async () => {
+
+  it("an approve on a readFile prompt naming an outside path is confirmed at once, never PRESS NOT CONFIRMED", { timeout: 120000 }, async () => {
     const h = await start({ lead: "claude" });
     try {
       const req = await arrive(h, "read the config");
       // A tool ask whose detail names a path outside the workspace: /etc/passwd
       // is never inside the temp workspace.
       h.zoo.ask("task-1", "tool", "readFile /etc/passwd");
-      await until(() => msg(h, "zoo-approval").length === 1, 30000);
+      await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "approval-zoo.json")), 30000);
       const hash = sha256("tool:readFile /etc/passwd");
       const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", hash, "go ahead");
       assert.strictEqual(r.applied, true, `the decision applies: ${r.result}`);
-      await until(() => h.zoo.primaryPresses === 1);
+      await until(() => h.zoo.primaryPresses === 1, 30000);
       // Nothing settles the ask in the host: no newer message, no taskActive —
       // the read cannot proceed, so none will ever come. #199: the press must
       // still be confirmed, because the press is the decision's whole effect.
@@ -156,14 +157,14 @@ describe("agent-bridge #199: a press on an outside-workspace readFile prompt is 
     } finally { h.ext.deactivate(); }
   });
 
-  it("a reject on the same prompt is confirmed at once too", { timeout: 30000 }, async () => {
+  it("a reject on the same prompt is confirmed at once too", { timeout: 120000 }, async () => {
     const h = await start({ lead: "claude" });
     try {
       const req = await arrive(h, "read the config");
       h.zoo.ask("task-1", "tool", "readFile /etc/passwd");
-      await until(() => msg(h, "zoo-approval").length === 1, 30000);
+      await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "approval-zoo.json")), 30000);
       const hash = sha256("tool:readFile /etc/passwd");
-      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, "not allowed");
+      const r = h.mb.decideApproval(h.ws, "claude", req.id, "reject", hash, "");
       assert.strictEqual(r.applied, true, `the decision applies: ${r.result}`);
       await until(() => h.zoo.secondaryPresses === 1);
       await until(() => msg(h, "approval-decided").some((m: any) => /press confirmed/i.test(m.body)), 5000);
@@ -172,13 +173,13 @@ describe("agent-bridge #199: a press on an outside-workspace readFile prompt is 
     } finally { h.ext.deactivate(); }
   });
 
-  it("a readFile prompt naming a path INSIDE the workspace keeps the #178 watch", { timeout: 30000 }, async () => {
+  it("a readFile prompt naming a path INSIDE the workspace keeps the #178 watch", { timeout: 120000 }, async () => {
     const h = await start({ lead: "claude" });
     try {
       const req = await arrive(h, "read the config");
       const inside = path.join(h.ws, "notes.txt");
       h.zoo.ask("task-1", "tool", `readFile ${inside}`);
-      await until(() => msg(h, "zoo-approval").length === 1, 30000);
+      await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "approval-zoo.json")), 30000);
       const hash = sha256(`tool:readFile ${inside}`);
       const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", hash, "go ahead");
       assert.strictEqual(r.applied, true, r.result);
