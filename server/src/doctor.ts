@@ -951,6 +951,12 @@ export function findInstalledVsix(
  * the shim-fingerprint comparison in checkVersions reads. The same search as
  * findInstalledVsix (which now reads its version from the folder this
  * returns, so the two can never disagree).
+ *
+ * An explicit extensionsDir is authoritative: when the caller names the dir,
+ * only it is searched (a caller that points at one install must not have the
+ * machine's other installs — $VSCODE_EXTENSIONS_DIR, registry hosts — win the
+ * highest-version contest). The env/registry fallbacks run only for callers
+ * that pass no dir and let doctor discover the install itself.
  */
 export function findInstalledVsixDir(
   extensionsDir?: string,
@@ -963,17 +969,20 @@ export function findInstalledVsixDir(
   const { compareVersions } = require("../../extension/updater.js") as { compareVersions: (a: string, b: string) => number };
   const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
   const expand = (d: string) => (d.startsWith("~/") ? path.join(home, d.slice(2)) : d);
-  // Candidate dirs: an explicit one, then $VSCODE_EXTENSIONS_DIR, then every
-  // registry host's extensionsDirs.
+  // Candidate dirs: an explicit one (exclusive — see above), or
+  // $VSCODE_EXTENSIONS_DIR then every registry host's extensionsDirs.
   const dirs: string[] = [];
-  if (extensionsDir) dirs.push(extensionsDir);
-  if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
-  try {
-    for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
-      for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+  if (extensionsDir) {
+    dirs.push(extensionsDir);
+  } else {
+    if (env.VSCODE_EXTENSIONS_DIR) dirs.push(env.VSCODE_EXTENSIONS_DIR);
+    try {
+      for (const host of loadRegistry(repo ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")).hosts) {
+        for (const d of host.extensionsDirs ?? []) dirs.push(expand(d));
+      }
+    } catch {
+      /* no registry: only the env dirs */
     }
-  } catch {
-    /* no registry: only the explicit/env dirs */
   }
   let best: { version: string; dir: string } | undefined;
   for (const dir of [...new Set(dirs)]) {
