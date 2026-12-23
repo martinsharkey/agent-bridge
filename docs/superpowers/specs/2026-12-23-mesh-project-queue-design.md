@@ -69,7 +69,7 @@ name, optional)`
 `queue` is a reserved name that no agent can claim. Senders not in `project.issuers` (and not the local lead) are
 refused. A repeated `id` is ignored. `branch` must not equal `base`.
 
-State is one file per item, `.agent-bridge/work/<id>.json`: `queued → assigned → review → done`, or `blocked`.
+State is one file per item, `.agent-bridge/work/<id>.json`: `queued → assigned → review → approved → done-pending-merge → done` (`done` once merged), or `blocked`.
 These files are the record. A board task is created per item through the Backlog CLI so people can see it.
 
 ## 3. Dispatcher
@@ -82,13 +82,34 @@ Runs on the doorbell tick, so the project's VS Code window must be open (workers
    in flight.
 2. Fetch, and create the item's worktree and branch from `origin/<base>`.
 3. Send the worker a brief built from a fixed template (plan path, test command, worktree), from `queue`.
-4. On the worker's reply: if the branch has new commits, push **that branch only**, set `review`, and send the lead
-   the SHA and the worker's result. Otherwise set `blocked` with the reason.
+4. The worker finishes **without committing**. The dispatcher runs the commit gate (section 3a) and sets `review`,
+   or `blocked` with the output.
+5. On `work_approve`, the worker is told to stage the approved paths and commit. Those commands raise prompts that
+   the lead decides, as today. The dispatcher checks that the commit's tree is the approved tree
+   (`git rev-parse HEAD^{tree}`), pushes **that branch only**, and sets `done-pending-merge`.
 
-The lead checks the work and calls `work_done <id>` or `work_reject <id> <reason>` (lead only; a reject puts the item
+The lead reads the diff and the gate output and calls `work_approve <id>` or `work_reject <id> <reason>` (lead only; a reject puts the item
 back to `queued` with the reason added to the next brief). `work_retry <id>` returns a `blocked` item to `queued`.
 A retry keeps the item's worktree and branch and adds commits; nothing is force-pushed. `work_list` shows the queue.
 These four work over the mesh, under a new `work` capability.
+
+### 3a. Commit gate (owner, 2026-12-23: strict test rules, then the lead's approval, then the commit)
+
+```json
+"project": { "gate": { "commands": ["<test command>"], "testPaths": ["tests/"] } }
+```
+
+- The commands are set by the owner in `policy.json`. A work item cannot change or remove them.
+- The dispatcher runs them itself in the item's worktree; the worker's report is not evidence. Every one must exit 0.
+- **Seen failing:** the dispatcher also runs them on `origin/<base>` plus only the candidate's `testPaths` files.
+  At least one must fail. A change with no test change is refused. This needs no reading of test output by code.
+- The worker's own subagent review is attached (`rules/worker-commands.md` section 4).
+- The lead receives the diff, the file list, the review and the output of both runs, and reads the result lines.
+- Approval is tied to the candidate's tree hash, built with `git write-tree` on a temporary index. Any later change
+  voids it. Nothing is approved by time.
+- A project with no `gate.commands` cannot reach `approved`.
+
+The bridge's run counts as the re-run that the rules require of the lead (my call), so a remote lead can approve.
 
 **Assignment.** With one worker, `policy.lead` is the hub's proxy seat (`hub-claude`). With several, the project has a
 local lead as `policy.lead`, and the hub stays in the approval chain. The dispatcher still hands out items; the local
@@ -145,6 +166,7 @@ Both sides must run the same release.
 - A paired hub that is a project's lead can approve anything there except `ownerOnly` commands and git writes in the
   main checkout. Put destructive commands in `ownerOnly` and in the deny list.
 - A work item carries a test command that a worker will run under the same guard rails as any other command.
+- The gate commands run worker-written code without an approval prompt. Only the owner sets them.
 - The mesh has not been run on two machines or on Windows (CHANGELOG 0.7.13).
 
 ## Build order
@@ -160,9 +182,7 @@ Each step is usable and released on its own.
 
 ## Open: the owner's decisions
 
-1. **Commits.** `git add` and `git commit` are not on the allow list, and `rules/worker-commands.md` section 4 lets
-   the lead approve them only after review and a re-run gate. Section 3 above needs commits before the lead checks.
-2. **Several workers.** A seat is named after its host (`host.defaultSeat`), so two Zoo windows on one folder would
+1. **Several workers.** A seat is named after its host (`host.defaultSeat`), so two Zoo windows on one folder would
    both be `zoo` and share an inbox. Several workers needs per-window seats, or the first release has one worker per
    project.
 
@@ -172,6 +192,8 @@ Each step is usable and released on its own.
 - Two items with `after` run in order; two free workers take two items; a repeated id is ignored.
 - A reload mid-item does not dispatch it again.
 - The dispatcher never pushes `base`.
+- The gate refuses: a failing command, tests that pass without the change, a change with no test, a commit whose
+  tree differs from the approved one.
 - An unanswered prompt moves to the next chain seat after its time; a seat not yet reached is refused; nothing is
   ever approved by time.
 - A real two-machine run: item from the hub to a pushed branch, with one prompt decided by the hub.
