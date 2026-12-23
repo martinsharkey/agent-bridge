@@ -1259,7 +1259,7 @@ else if (cmd === "onboard") {
       try {
         const settings = JSON.parse(fs.readFileSync(hookPath, "utf8"));
         if (settings.hooks && settings.hooks.Stop) {
-          settings.hooks.Stop = settings.hooks.Stop.filter((h) => !(h.command && h.command.includes("wake-poll.mjs")));
+          settings.hooks.Stop = settings.hooks.Stop.map((g) => (g && Array.isArray(g.hooks) ? { ...g, hooks: g.hooks.filter((h) => !(h.command && h.command.includes("wake-poll.mjs"))) } : g)).filter((g) => !(g && g.command && g.command.includes("wake-poll.mjs")) && !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
           if (settings.hooks.Stop.length === 0) delete settings.hooks.Stop;
           if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
           fs.writeFileSync(hookPath, JSON.stringify(settings, null, 2) + "\n");
@@ -1292,12 +1292,14 @@ else if (cmd === "onboard") {
     console.error(`agent-bridge: onboard ${seat}: no wake script for ${m.vendor}; nothing to install (${m.note})`);
     process.exit(0);
   }
-  const command = `node ${scriptAbs} ${ws} ${seat}`;
+  const command = `node "${scriptAbs}" "${ws}" ${seat}`;
   let settings = {};
   try { settings = JSON.parse(fs.readFileSync(hookPath, "utf8")); } catch { /* fresh */ }
   settings.hooks = settings.hooks ?? {};
-  const existing = (settings.hooks.Stop ?? []).filter((h) => !(h.command && h.command.includes("wake-poll.mjs")));
-  const proposed = [...existing, { type: "command", command, asyncRewake: true }];
+  // Claude Code and Codex both need a matcher group: { hooks: [ {command} ] }.
+  // A flat { type, command } entry in the Stop array is not a valid group.
+  const existing = (settings.hooks.Stop ?? []).map((g) => (g && Array.isArray(g.hooks) ? { ...g, hooks: g.hooks.filter((h) => !(h.command && h.command.includes("wake-poll.mjs"))) } : g)).filter((g) => !(g && g.command && g.command.includes("wake-poll.mjs")) && !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
+  const proposed = [...existing, { hooks: [{ type: "command", command, async: true, asyncRewake: true, timeout: 86400 }] }];
   const diffBefore = JSON.stringify({ ...(settings.hooks ?? {}), Stop: settings.hooks.Stop ?? [] }, null, 2);
   const diffAfter = JSON.stringify({ ...settings.hooks, Stop: proposed }, null, 2);
   console.log(`\nThe change to ${hookPath} (hooks only):\n--- before\n${diffBefore}\n--- after\n${diffAfter}\n`);

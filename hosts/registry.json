@@ -155,9 +155,8 @@
       "api": "mcp-only",
       "onboard": {
         "version": "0.153",
-        "hookFile": ".codex/settings.json",
-        "script": "integrations/codex/0.153/wake-poll.mjs",
-        "unverifiedLocation": true
+        "hookFile": ".codex/hooks.json",
+        "script": "integrations/codex/0.153/wake-poll.mjs"
       },
       "capabilities": {
         "receive": {
