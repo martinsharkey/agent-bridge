@@ -127,19 +127,50 @@ function makeBobDoorbell(deps) {
   // Agent Bridge mode runs wait_for_messages in its own chat), so the doorbell
   // never delivers a message. It only starts the listener: once when the agent
   // is first seen idle, and again whenever the agent is idle while requests
-  // wait for it (the listener has stopped).
+  // wait for it (the listener has stopped). #200: each waiting request backs
+  // the restarts off exponentially (requestBackoffMs, 2x, 4x ...) and caps
+  // them at maxAttempts, so an unanswered request cannot loop the listener
+  // forever; the cap is logged when it is reached.
   let listenerStartedAt = 0;
   async function tickListener(agent) {
     if (agent.state !== "idle" || now() - agent.lastLineAt < wake.quietMs) return;
     if (listenerStartedAt && now() - listenerStartedAt < wake.confirmMs) return;
-    const waiting = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).length > 0;
+    const waiting = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal });
     state.lastObserved = agent.state;
-    state.waitingRequestIds = mb.readInbox(ws, seat, { filter: (m) => m.to === seat && !m.replyTo && !m.refusal }).map((m) => m.id);
-    if (listenerStartedAt && !waiting) return;
+    state.waitingRequestIds = waiting.map((m) => m.id);
+    // A request that no longer waits (answered, cancelled, refused) drops its
+    // record, so a later request with the same shape starts fresh.
+    for (const id of [...requests.keys()]) {
+      if (!waiting.some((m) => m.id === id)) requests.delete(id);
+    }
+    if (listenerStartedAt && !waiting.length) return;
+    const capped = waiting.filter((m) => {
+      const rec = requests.get(m.id);
+      return rec && rec.attempts >= wake.maxAttempts;
+    });
+    for (const m of capped) {
+      const rec = requests.get(m.id);
+      if (rec.status !== "capped") {
+        rec.status = "capped";
+        log(`bob: ${m.id} reached the listener cap (${wake.maxAttempts} attempts, wake.maxAttempts); not starting the listener for it again until it is answered`);
+      }
+    }
+    const ringable = waiting.filter((m) => {
+      const rec = requests.get(m.id);
+      return !rec || (rec.attempts < wake.maxAttempts && now() >= rec.nextAttemptAt);
+    });
+    if (!ringable.length) return;
     await api.startTask({ content: wake.listenerPrompt, mode: wake.listenerMode, mask: "Agent Bridge: start listening", workspaceFolder: deps.workspaceFolder });
+    for (const m of ringable) {
+      const rec = requests.get(m.id) ?? { attempts: 0, nextAttemptAt: 0, status: "waiting" };
+      rec.attempts++;
+      rec.status = "ringing";
+      rec.nextAttemptAt = now() + wake.requestBackoffMs * Math.pow(2, rec.attempts - 1);
+      requests.set(m.id, rec);
+    }
     state.ringCount++;
     state.lastRingAt = now();
-    log(`bob: started the listener (mode ${wake.listenerMode})${waiting ? " because requests are waiting" : ""}`);
+    log(`bob: started the listener (mode ${wake.listenerMode})${waiting.length ? " because requests are waiting" : ""}`);
     listenerStartedAt = now();
   }
 
