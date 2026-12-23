@@ -159,7 +159,7 @@ Both sides must run the same release.
 | Project window closed | Items stay `queued`. |
 | Worker abandons or is interrupted | `blocked`, lead told. |
 | Window reload | State is read from the item files; nothing is dispatched twice. |
-| Test fails | The worker reports it; no commit means `blocked`. |
+| Gate fails | `blocked`, with the output; nothing is committed. |
 
 ## 7. Risks the owner accepts
 
