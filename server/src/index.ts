@@ -656,6 +656,7 @@ server.registerTool(
     description:
       "One plain per-machine agent-bridge status report: the installed server version and this workspace's runtime version, the last update check and its result, " +
       "whether an update check is waiting, each seat's doorbell state, and the policy lead with the approved rulebook's hash. " +
+      "#203: a `ringing` array reports which seat's doorbell is ringing, how often and for which requests. " +
       "A lead relays this to the owner; nothing here changes anything.",
     inputSchema: { peer: PEER_PARAM },
   },

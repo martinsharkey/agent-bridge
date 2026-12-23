@@ -1782,6 +1782,19 @@ export interface BridgeStatus {
   updateCheckWaiting?: boolean;
   seats: Array<{ name: string; alive: boolean; doorbell?: string; product?: string; inflight?: AgentInfo["inflight"]; pendingApproval?: { requestId: string; hash: string; ageMinutes: number }; orphanApprovals?: Array<{ requestId?: string; hash: string; ageMinutes: number }> }>;
   orphanApprovals?: Array<{ seat: string; requestId?: string; hash: string; ageMinutes: number }>;
+  /**
+   * #203: which seat's doorbell is ringing, how often and for which requests.
+   * One row per seat whose wake-ring state has waiting requests, from the
+   * same heartbeat evidence `seats[].wakeState` carries (the bob adapter's
+   * bounded wake-ring record). Absent when no doorbell has anything waiting.
+   */
+  ringing?: Array<{
+    seat: string;
+    ringCount: number;
+    lastRingMinutesAgo?: number;
+    waitingRequestIds: string[];
+    requests: Record<string, { attempts: number; nextAttemptAt: number; status: string }>;
+  }>;
   policy: { lead?: string; commandsHash?: string };
 }
 export function bridgeStatus(ws: string): BridgeStatus {
@@ -1825,6 +1838,32 @@ export function bridgeStatus(ws: string): BridgeStatus {
     };
   });
   const orphanApprovals = seats.flatMap((seat) => (seat.orphanApprovals ?? []).map((approval) => ({ seat: seat.name, ...approval })));
+  // #203: the ringing read model. A seat's doorbell "is ringing" when its
+  // wake-ring state names requests still waiting; the raw wakeState echoes on
+  // the seat row (epoch timestamps, no summary), so this plain row answers the
+  // owner's question directly: which seat, how many rings, how long ago the
+  // last one, and which request ids with their attempts and status. A
+  // malformed record (the heartbeat merged anything) is skipped, never thrown.
+  const ringing = seats.flatMap((seat) => {
+    const w = (seat as { wakeState?: AgentInfo["wakeState"] }).wakeState;
+    if (!w || !Array.isArray(w.waitingRequestIds) || w.waitingRequestIds.length === 0) return [];
+    if (typeof w.ringCount !== "number") return [];
+    const reqs: Record<string, { attempts: number; nextAttemptAt: number; status: string }> = {};
+    for (const [id, rec] of Object.entries(w.requests ?? {})) {
+      if (rec && typeof rec === "object" && typeof rec.attempts === "number" && typeof rec.status === "string") {
+        reqs[id] = { attempts: rec.attempts, nextAttemptAt: typeof rec.nextAttemptAt === "number" ? rec.nextAttemptAt : 0, status: rec.status };
+      }
+    }
+    return [{
+      seat: seat.name,
+      ringCount: w.ringCount,
+      ...(typeof w.lastRingAt === "number" && w.lastRingAt > 0
+        ? { lastRingMinutesAgo: Math.max(0, Math.floor((now - w.lastRingAt) / 60_000)) }
+        : {}),
+      waitingRequestIds: [...w.waitingRequestIds],
+      requests: reqs,
+    }];
+  });
   const pr = loadPolicy(ws);
   const cHash = pr.error ? undefined : commandsHash(pr.policy);
   // The server's version, from server/package.json (the same source
@@ -1840,6 +1879,7 @@ export function bridgeStatus(ws: string): BridgeStatus {
     ...(lastUpdateCheck ? { lastUpdateCheck } : {}),
     ...(updateCheckWaiting ? { updateCheckWaiting } : {}),
     seats,
+    ...(ringing.length ? { ringing } : {}),
     ...(orphanApprovals.length ? { orphanApprovals } : {}),
     policy: { ...(pr.policy?.lead ? { lead: pr.policy.lead } : {}), ...(cHash ? { commandsHash: cHash } : {}) },
   };
