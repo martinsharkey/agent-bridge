@@ -12,6 +12,10 @@
       "defaultSeat": "claude",
       "api": "claude-code-hooks",
       "hooksPath": ".claude/settings.json",
+      "onboard": {
+        "version": "2.1",
+        "script": "integrations/claude-code/2.1/wake-poll.mjs"
+      },
       "mcpConfig": {
         "path": ".mcp.json",
         "format": "claude",
@@ -31,6 +35,10 @@
       },
       "defaultSeat": "zoo",
       "api": "roo-family",
+      "onboard": {
+        "version": "3.93",
+        "note": "Zoo windows are already doorbelled; no hook needed"
+      },
       "extensionsDirs": [
         "~/.vscode/extensions",
         "~/.vscode-insiders/extensions"
@@ -77,6 +85,10 @@
       },
       "defaultSeat": "bob",
       "api": "bob-api",
+      "onboard": {
+        "version": "2.3",
+        "note": "Bob uses the existing bob-wake path; nothing new to install"
+      },
       "extensionsDirs": [
         "~/.bobide/extensions",
         "~/.bobide-insiders/extensions"
@@ -140,6 +152,12 @@
       },
       "defaultSeat": "codex",
       "api": "mcp-only",
+      "onboard": {
+        "version": "0.153",
+        "hookFile": ".codex/settings.json",
+        "script": "integrations/codex/0.153/wake-poll.mjs",
+        "unverifiedLocation": true
+      },
       "capabilities": {
         "receive": {
           "mode": "next-turn",

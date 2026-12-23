@@ -1211,22 +1211,32 @@ else if (cmd === "onboard") {
   const repoRoot = process.env.AGENT_BRIDGE_REPO || HOME_DIR;
   // The wake method per vendor: the seat's host decides, from the shipped
   // integration READMEs (lookup_integration is the same source of truth).
+  // Part R: the seat→wake-method mapping lives in the shipped registry
+  // (hosts/registry.json `onboard` blocks), never as literals here.
+  const reg = registryForSync(ws);
+  const onboardHosts = reg.hosts.filter((h) => h.onboard);
   const wakeMethodFor = (s) => {
-    if (s === "claude") return { vendor: "claude-code", version: "2.1", hookFile: ".claude/settings.json", script: "integrations/claude-code/2.1/wake-poll.mjs" };
-    if (s === "codex") return { vendor: "codex", version: "0.153", hookFile: ".codex/settings.json", script: "integrations/codex/0.153/wake-poll.mjs", unverifiedLocation: true };
-    if (s === "zoo") return { vendor: "zoo-code", version: "3.93", hookFile: null, script: null, note: "Zoo windows are already doorbelled; no hook needed" };
-    if (s === "bob") return { vendor: "ibm-bob", version: "2.3", hookFile: null, script: null, note: "Bob uses the existing bob-wake path; nothing new to install" };
-    return null;
+    const host = onboardHosts.find((h) => h.defaultSeat === s);
+    if (!host) return null;
+    const o = host.onboard;
+    return {
+      vendor: host.id,
+      version: o.version ?? null,
+      hookFile: o.hookFile ?? host.hooksPath ?? null,
+      script: o.script ?? null,
+      unverifiedLocation: o.unverifiedLocation === true,
+      note: o.note,
+    };
   };
   const m = wakeMethodFor(seat);
   if (!m) {
-    console.error(`agent-bridge: no shipped wake method for seat '${seat}' (known: claude, codex, zoo, bob)`);
+    console.error(`agent-bridge: no shipped wake method for seat '${seat}' (known: ${onboardHosts.map((h) => h.defaultSeat).join(", ")})`);
     process.exit(64);
   }
   // discover: the role card.
   console.log(`onboard ${seat}:`);
   console.log(`  seat:        ${seat}`);
-  console.log(`  host:        ${m.vendor} ${m.version}`);
+  console.log(`  host:        ${m.vendor}${m.version ? ` ${m.version}` : ""}`);
   console.log(`  wake method: ${m.script ? `Stop hook (asyncRewake) running ${m.script}` : m.note}`);
   console.log(`  hook file:   ${m.hookFile ?? "(none — nothing written)"}`);
   if (m.unverifiedLocation) {
