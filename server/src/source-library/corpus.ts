@@ -854,11 +854,24 @@ function readLogHit(meta: SourceMeta, needleNfc: string, needleFolded: string): 
 export function searchText(index: CorpusIndex, phrase: string, limit: number): TextHit[] {
   const trimmed = phrase.trim();
   if (trimmed === "") return [];
-  const needleNfc = trimmed.normalize("NFC").toLowerCase();
-  const needleFolded = foldWord(trimmed);
+  // Whitespace normalisation (issue #183): a phrase whose words are joined by
+  // a single space must also match source text where those words are split by
+  // a line break, an indent or repeated spaces — wrapped plain-text sources
+  // (Gutenberg texts, hard-wrapped markdown) routinely break lines
+  // mid-sentence. Both the phrase and every haystack are normalised — each
+  // run of whitespace collapsed to one space — BEFORE the existing NFC and
+  // folded substring passes, so those passes are unchanged for text already
+  // carrying single spaces. Only the MATCH is normalised: the stored chunk
+  // text, the excerpt and the sha256 stay byte-for-byte as loaded, so
+  // citations still validate. Per-chunk haystacks mean a phrase still never
+  // matches across a chunk boundary.
+  const ws = (s: string): string => s.replace(/\s+/g, " ").trim();
+  const needle = ws(trimmed);
+  const needleNfc = needle.normalize("NFC").toLowerCase();
+  const needleFolded = foldWord(needle);
 
   const haystackMatch = (haystackRaw: string): boolean => {
-    const haystackNfc = haystackRaw.normalize("NFC").toLowerCase();
+    const haystackNfc = ws(haystackRaw).normalize("NFC").toLowerCase();
     return haystackNfc.includes(needleNfc) || (needleFolded !== "" && foldWord(haystackNfc).includes(needleFolded));
   };
 
