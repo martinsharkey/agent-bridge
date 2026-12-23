@@ -67,15 +67,31 @@ function insideRoots(p, roots) {
  * is a token scan for CONFINEMENT (a containment test of resolved paths),
  * not command parsing that decides semantics — the judge's actions are
  * approve / reject / queue, and anything it cannot classify is queued. */
-function extractPaths(command) {
+function extractPaths(command, roots = []) {
   const out = [];
+  let rest = command;
+  // A root whose own path contains whitespace is one path, not several
+  // tokens: take it with the run of non-space characters that follows it,
+  // and remove it from the text the bare-token scan sees.
+  for (const r of roots) {
+    const root = String(r ?? "");
+    if (!/\s/.test(root)) continue;
+    let at;
+    while ((at = rest.indexOf(root)) !== -1) {
+      let end = at + root.length;
+      while (end < rest.length && !/\s/.test(rest[end])) end++;
+      out.push(rest.slice(at, end));
+      rest = rest.slice(0, at) + " " + rest.slice(end);
+    }
+  }
   // Redirect targets.
-  for (const m of command.matchAll(/>\s*(\S+)/g)) out.push(m[1]);
-  // Quoted paths.
-  for (const m of command.matchAll(/"([^"]+)"/g)) out.push(m[1]);
-  for (const m of command.matchAll(/'([^']+)'/g)) out.push(m[1]);
+  for (const m of rest.matchAll(/>\s*(\S+)/g)) out.push(m[1]);
+  // Quoted paths (checked whole, so a quoted path with spaces stays one path).
+  for (const m of rest.matchAll(/"([^"]+)"/g)) out.push(m[1]);
+  for (const m of rest.matchAll(/'([^']+)'/g)) out.push(m[1]);
+  rest = rest.replace(/"[^"]*"|'[^']*'/g, " ");
   // Bare tokens with separators or leading . or ~/.
-  for (const tok of command.split(/\s+/)) {
+  for (const tok of rest.split(/\s+/)) {
     if (/\/|\\/.test(tok) || tok.startsWith(".") || tok.startsWith("~/")) out.push(tok.replace(/^["']|["']$/g, ""));
   }
   return out;
@@ -125,7 +141,7 @@ export function judgeCommand(ctx, command) {
   // helper's strict stage approved `cat /etc/passwd` and
   // `cat ../../other/file`; both fail here because the RESOLVED path is
   // compared against the roots.
-  const paths = extractPaths(cmd);
+  const paths = extractPaths(cmd, roots);
   for (const p of paths) {
     if (!insideRoots(p, roots)) {
       return { action: "reject", rule: `path-outside-confinement:${p}` };
