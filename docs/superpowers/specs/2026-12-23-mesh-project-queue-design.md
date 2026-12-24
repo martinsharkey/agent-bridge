@@ -1,6 +1,7 @@
 # Mesh project work queue and approval chain: design
 
-Status: approved by the owner, 2026-12-23. Written against v0.7.16 (f49397e).
+Status: approved by the owner, 2026-12-23; section 8 added after a peer review, 2026-12-24. Written against
+v0.7.16 (f49397e).
 
 ## Intent
 
@@ -77,7 +78,7 @@ These files are the record. A board task is created per item through the Backlog
 
 Runs on the doorbell tick, so the project's VS Code window must be open (workers already need that).
 
-1. Take the oldest `queued` item whose `after` items are all `done` (merged into `base`, checked with
+1. Take the oldest **eligible** `queued` item: one whose `after` items are all `done` (merged into `base`, checked with
    `git merge-base --is-ancestor`; only the lead or owner merges), for a free worker (or its `assignee`). Free is
    judged from the dispatcher's own item state, not from the seat heartbeat, which can report a finished request as
    in flight.
@@ -92,7 +93,8 @@ Runs on the doorbell tick, so the project's VS Code window must be open (workers
 The lead reads the diff and the gate output and calls `work_approve <id>` or `work_reject <id> <reason>` (lead only; a reject puts the item
 back to `queued` with the reason added to the next brief). `work_retry <id>` returns a `blocked` item to `queued`.
 A retry keeps the item's worktree and branch and adds commits; nothing is force-pushed. `work_list` shows the queue.
-These four work over the mesh, under a new `work` capability.
+`work_cancel <id>`, `work_assign <id> <seat>` and `work_reorder <id> <before>` (lead only) complete the set.
+All `work_*` tools run over the mesh, under a new `work` capability.
 
 ### 3a. Commit gate (owner, 2026-12-23: strict test rules, then the lead's approval, then the commit)
 
@@ -163,7 +165,7 @@ worktrees are pinned in the brief. This ships with step 1.
   of step 4, because a chain naming the hub is unusable without it.
 - `list_agents` over the mesh returns each seat's `seat_` id (it is omitted today), so the hub can name an assignee.
 - The mirrored message carries `approvalHash` (today the field is dropped and the hash survives only in the text).
-- New `work` capability for the three queue tools. Work items themselves use the existing `message` capability.
+- New `work` capability for the `work_*` tools. Work items themselves use the existing `message` capability.
 
 Both sides must run the same release.
 
@@ -185,6 +187,45 @@ Both sides must run the same release.
 - A work item carries a test command that a worker will run under the same guard rails as any other command.
 - The gate commands run worker-written code without an approval prompt. Only the owner sets them.
 - The mesh has not been run on two machines or on Windows (CHANGELOG 0.7.13).
+
+## 8. Rules added after review
+
+These are part of sections 2 to 6 and win where they differ.
+
+**Dispatch and recovery**
+- An item is claimed by creating its claim file exclusively, then written as `assigned` with an attempt number,
+  **before** the brief is sent. The brief carries id and attempt, and a repeat is dropped. A lock alone does not
+  decide a takeover.
+- An assigned item with no sign of its worker (window gone, no progress) past a lease moves to `blocked` and the lead
+  is told. Time never approves or commits anything.
+- No item waits behind a blocked item or a busy assignee unless its `after` names it. There is no retry cap (owner:
+  no hard caps); the attempt number is shown to the lead.
+
+**Intake**
+- `id` matches `^[a-z0-9][a-z0-9-]{0,63}$`. Lower case only, because macOS and Windows file systems ignore case.
+- `plan` is relative, with no `..`, and no symlink leading out. `base` and `branch` must pass
+  `git check-ref-format`, must not start with `-`, and `branch` must not already exist on the remote.
+- An `after` naming an unknown id or forming a cycle is refused. If a predecessor is cancelled or blocked, the lead
+  is told.
+
+**Commit gate**
+- The base commit is pinned at assignment and used for every run of that attempt.
+- The seen-failing run is repeated once; it must fail both times. It cannot tell a real failure from a broken test
+  set-up, so the lead reads that output.
+- `gate.protected` lists paths that steer the gate (test configuration, package scripts). A candidate that changes one
+  is shown to the lead as such.
+- A work item's `test` is a note for the worker, run under the guard rails. The dispatcher never runs it.
+- The gate has its own timeout, and quotes every path.
+- The tree covers file modes and submodules; ignored files are not part of it. Pushes are fast-forward only.
+
+**Approval chain**
+- "This seat was reached" is written to disk before the alert is sent.
+- After sleep or a closed window, the chain moves at most one seat per tick.
+- A remote `decide` names the peer, request and hash, and all three must match the waiting prompt.
+
+**More tests**
+Two dispatchers during a takeover; a crash between claim and send; an `after` cycle; an id or plan that escapes its
+folder; a base that moves during the gate; a sleep across a chain step.
 
 ## Build order
 
