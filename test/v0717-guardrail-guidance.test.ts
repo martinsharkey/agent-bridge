@@ -37,6 +37,14 @@ describe("#219 guardrail guidance for the lead", () => {
     assert.strictEqual(outsideWorkspacePath(ws, `use ${root}-other/file.ts`, [root]), `${root}-other/file.ts`, "a sibling that only shares the prefix is still outside");
   });
 
+  it("a drive-letter path inside an approved drive-letter root passes; another folder on that drive is flagged", () => {
+    const ws = mkWs({ files: "workspace-only" });
+    assert.strictEqual(outsideWorkspacePath(ws, "open C:\\work\\wt\\a.ts", ["C:\\work\\wt"]), null, "inside the approved root");
+    assert.strictEqual(outsideWorkspacePath(ws, "open c:/work/wt/a.ts", ["C:\\work\\wt"]), null, "case and separator insensitive");
+    assert.strictEqual(outsideWorkspacePath(ws, "open C:\\work\\other\\a.ts", ["C:\\work\\wt"]), "C:\\work\\other\\a.ts", "a sibling folder is still outside");
+    assert.strictEqual(outsideWorkspacePath(ws, "open C:\\work\\wt\\a.ts"), "C:\\work\\wt\\a.ts", "without the root it is flagged");
+  });
+
   it("a refusal names the rule, the path and the fix", () => {
     const ws = mkWs({ files: "workspace-only" });
     const r = sendMessage(ws, "claude", "zoo", "Work in /somewhere/else/wt and read /somewhere/else/brief.md");
@@ -53,7 +61,8 @@ describe("#219 guardrail guidance for the lead", () => {
     const ok = sendMessage(ws, "claude", "zoo", "Work in tmp/wt-a and read tmp/brief.md");
     assert.strictEqual(ok.refusal, undefined);
     assert.match(String(ok.guardrailNote), /workers\.files = "workspace-only"/);
-    assert.match(String(ok.guardrailNote), /pass/i);
+    assert.match(String(ok.guardrailNote), /not proof/i, "the note says a pass is not proof");
+    assert.doesNotMatch(String(ok.guardrailNote), /every path in this brief is inside/i);
   });
 
   it("a brief naming a path in an approved root is delivered with the root named in the note", () => {

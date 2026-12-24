@@ -797,8 +797,9 @@ export function sendMessage(
       return refusal;
     }
     guardrailNote =
-      `Checked rule workers.files = "workspace-only": every path in this brief is inside the workspace` +
-      `${approved.length ? ` or an owner-approved folder (${approved.join(", ")})` : ""}. Pass.`;
+      `Checked rule workers.files = "workspace-only": no absolute or home-relative path outside the workspace` +
+      `${approved.length ? ` or an owner-approved folder (${approved.join(", ")})` : ""} was found. ` +
+      `Relative paths such as ../x are not checked, so a pass is not proof the work stays inside the workspace.`;
   }
   if (opts.needs && opts.needs.length > 0 && to !== "*") {
     const refused = refusedNeed(policy, to, opts.needs);

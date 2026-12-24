@@ -596,7 +596,10 @@ export function outsideWorkspacePath(ws: string, body: string, allowedRoots: str
       // separator-insensitively (path.resolve normalises separators on POSIX
       // only, so do it by hand here).
       const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
-      if (!norm(path.resolve(abs)).startsWith(norm(wsNorm) + "/") && norm(path.resolve(abs)) !== norm(wsNorm)) return raw;
+      const target = norm(path.resolve(abs));
+      const insideDrive = (root: string) => target === root || target.startsWith(root + "/");
+      // #219: an owner-approved folder is allowed here too, compared the same way.
+      if (!insideDrive(norm(wsNorm)) && !allowedRoots.some((r) => insideDrive(norm(path.resolve(r))))) return raw;
     } else {
       const resolved = path.resolve(abs);
       const inside = (root: string) => resolved === root || resolved.startsWith(root + path.sep);
