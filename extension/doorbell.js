@@ -2004,10 +2004,11 @@ async function start(ctx) {
         // (even one inside the main folder, like dev/ab-wt-*) is pinned to
         // it below, never refused. Refusals are audited and the requester is
         // told to name the worktree instead.
-        const layout98 = mb.gitLayout ? mb.gitLayout(ws) : null;
+        // The workspace repository and the policy project's clone each have one.
+        const layouts98 = mb.guardedLayouts ? mb.guardedLayouts(ws) : [];
         let pin98 = null; // the worktree the request names, when it names one
-        let pinMain98 = layout98 ? layout98.main : null; // that worktree's own main checkout
-        if (layout98) {
+        let pinMain98 = null; // that worktree's own main checkout
+        if (layouts98.length > 0) {
           // The policy read here is the same file the worker instructions
           // come from below; unset git means "not none", so the guard holds.
           let pol98WorkerGit;
@@ -2017,26 +2018,32 @@ async function start(ctx) {
           } catch { pol98WorkerGit = undefined; }
           // #98 on Windows: the mailbox matcher also resolves short names and separators.
           const has98 = typeof mb.containsPath === "function" ? mb.containsPath : containsPath98;
-          const namesMain = has98(next.body, layout98.main);
-          const namedWorktree = layout98.worktrees.find((w) => w !== layout98.main && has98(next.body, w));
+          // A clone inside the workspace repository matches both: the deeper one is meant.
+          const namedMain = layouts98.map((l) => l.main).filter((m) => has98(next.body, m)).sort((a, b) => b.length - a.length)[0];
+          // A worktree that holds the named main checkout is matched only
+          // because the clone's path runs through it: it is not the folder named.
+          const namedWorktree = layouts98
+            .flatMap((l) => l.worktrees.filter((w) => w !== l.main).map((w) => ({ worktree: w, main: l.main })))
+            .find((c) => has98(next.body, c.worktree) && !(namedMain && namedMain !== c.worktree && has98(namedMain, c.worktree)));
           // #135: a worktree of a NESTED clone inside the workspace is not in
           // the workspace repo's list; git resolves it to its own repo.
           const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body, ws) : null;
           if (namedWorktree) {
-            pin98 = namedWorktree;
+            pin98 = namedWorktree.worktree;
+            pinMain98 = namedWorktree.main;
           } else if (nested135) {
             pin98 = nested135.worktree;
             pinMain98 = nested135.main;
-          } else if (namesMain && pol98WorkerGit !== "none") {
+          } else if (namedMain && pol98WorkerGit !== "none") {
             try {
               mb.replyTo(ws, SEAT, next.id,
-                `REFUSED (#98): your request to ${SEAT} names the main checkout (${layout98.main}) as its working folder; a worker task never runs there, because the owner's uncommitted work lives in it. ` +
+                `REFUSED (#98): your request to ${SEAT} names the main checkout (${namedMain}) as its working folder; a worker task never runs there, because the owner's uncommitted work lives in it. ` +
                 `Name the worker's own worktree instead (git worktree list shows them). The request was not started.`);
             } catch {}
             try {
-              mb.appendAudit(ws, { event: "task-refused-main-checkout", seat: SEAT, pid: process.pid, messageId: next.id, main: layout98.main, from: next.from });
+              mb.appendAudit(ws, { event: "task-refused-main-checkout", seat: SEAT, pid: process.pid, messageId: next.id, main: namedMain, from: next.from });
             } catch {}
-            log(`refused request ${next.id}: it names the main checkout ${layout98.main} as its working folder (#98)`);
+            log(`refused request ${next.id}: it names the main checkout ${namedMain} as its working folder (#98)`);
             return;
           }
         }
@@ -2051,10 +2058,11 @@ async function start(ctx) {
         // the pin states the worktree AND the main checkout it must never run
         // in, so the model cannot read "work in the workspace" as permission
         // to run git in the main folder.
-        // #135: a nested clone's worktree has two main checkouts to stay out
-        // of — the workspace's (the owner's uncommitted work) and the clone's.
-        const mains98 = pin98 && pinMain98 !== layout98.main
-          ? `the main checkouts (${layout98.main} and ${pinMain98})`
+        // #135: a clone inside the workspace has its own main checkout: the pin
+        // names it along with the guarded ones.
+        const each98 = [...new Set([...layouts98.map((l) => l.main), pinMain98])];
+        const mains98 = each98.length > 1
+          ? `the main checkouts (${each98.join(" and ")})`
           : `the main checkout (${pinMain98})`;
         const pin98Text = pin98
           ? `WORKTREE PIN: work in ${pin98} — that is this task's folder, for every command and file edit. Never work in, or run git in, ${mains98}; the owner's uncommitted work lives there. `

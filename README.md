@@ -273,6 +273,8 @@ the `yaml` package where the integration bundles need it, v0.6.6; policy stays J
 | `workers.git` | `none` \| `commit-only` \| `full` — what workers may do; push and merge are always lead-only |
 | `workers.shell` | `plain-only` \| `any` |
 | `lead` | the seat that may push and merge |
+| `project.repo` | the one repository this workspace works on, spelled exactly as the clone's `origin`; only the owner edits this file |
+| `project.path` | where that repository is cloned, relative to the workspace (`.` when the workspace is the clone). Worker git writes in its main checkout are refused like the workspace's own. The guard reads the pending command's text, so it catches a write that names that checkout, not every way of reaching it |
 | `updates.paused` | `true` stops every update check before any fetch (#142, the documented pause switch) |
 | `updates.maxStagingAttempts` | stop retrying a version after N failed stagings (default 3, #142) |
 | `updates.diskFloorGB` | refuse to stage below this free-disk floor (default 10 GB, #142) |

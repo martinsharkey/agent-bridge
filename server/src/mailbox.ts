@@ -1209,6 +1209,47 @@ export function gitLayout(ws: string): GitLayout | null {
   }
 }
 
+/**
+ * The real path of the policy project's clone (`project.path`). Null when the
+ * workspace names no project, the folder is not the top of a git repository,
+ * or its real path leaves the workspace (a link may not point the bridge at a
+ * checkout outside it).
+ */
+export function projectCheckout(ws: string): string | null {
+  const project = loadPolicy(ws).policy?.project;
+  if (!project) return null;
+  let root: string;
+  let dir: string;
+  try {
+    root = fs.realpathSync(ws);
+    dir = fs.realpathSync(path.join(ws, project.path));
+  } catch { return null; }
+  const rel = path.relative(root, dir);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  const layout = gitLayout(dir);
+  return layout && samePath(layout.main, dir) ? dir : null;
+}
+
+/**
+ * May this workspace take work for `repo`? The item's repo, the policy's
+ * project.repo and the clone's origin must be the same string: two spellings of
+ * one repository are refused rather than guessed to be equal.
+ */
+export function projectCheck(ws: string, repo: string): { ok: true; path: string } | { ok: false; reason: string } {
+  const project = loadPolicy(ws).policy?.project;
+  if (!project) return { ok: false, reason: "this workspace's policy.json names no project" };
+  if (repo !== project.repo) return { ok: false, reason: `repository ${repo} is not this workspace's project ${project.repo}` };
+  const dir = projectCheckout(ws);
+  if (!dir) return { ok: false, reason: `project.path ${project.path} is not a git clone inside the workspace` };
+  let origin = "";
+  try {
+    origin = execFileSync("git", ["-C", dir, "remote", "get-url", "origin"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+  } catch { /* no origin: it cannot match */ }
+  if (origin !== project.repo) return { ok: false, reason: `the clone's origin is ${origin || "not set"}, not ${project.repo}` };
+  return { ok: true, path: dir };
+}
+
 /** The absolute paths a text names, as written (trailing punctuation dropped). */
 function rawPaths(text: string): string[] {
   const out: string[] = [];
@@ -1308,10 +1349,31 @@ const GIT_WRITE_SUBCOMMANDS = new Set([
  * so it names the folder. Reads are never matched.
  */
 export function isGitWriteInMainCheckout(ws: string, pendingText: string): boolean {
-  const layout = gitLayout(ws);
-  if (!layout) return false;
-  // The pending text must name the main checkout (the working folder).
-  if (!containsPath(pendingText, layout.main)) return false;
+  return gitWriteMainCheckout(ws, pendingText) !== null;
+}
+
+/**
+ * The layouts whose main checkout is guarded: the workspace's own and the
+ * policy project's clone, which is a separate repository inside it.
+ */
+export function guardedLayouts(ws: string): GitLayout[] {
+  const out: GitLayout[] = [];
+  const clone = projectCheckout(ws);
+  for (const layout of [gitLayout(ws), clone ? gitLayout(clone) : null]) {
+    if (layout && !out.some((l) => samePath(l.main, layout.main))) out.push(layout);
+  }
+  return out;
+}
+
+/** The guarded main checkout a pending git write would hit, or null. */
+export function gitWriteMainCheckout(ws: string, pendingText: string): string | null {
+  // The pending text must name a main checkout (the working folder). A clone
+  // inside the workspace repository matches both: the deeper one is meant.
+  const main = guardedLayouts(ws)
+    .map((l) => l.main)
+    .filter((m) => containsPath(pendingText, m))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!main) return null;
   // ...and hold a git write sub-command after ANY occurrence of the word
   // "git" (the prompt may read "Run git command in <dir>: git add -A", where
   // the first "git" is prose and the command follows). `git -C <dir>` is read
@@ -1355,7 +1417,7 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
     }
     if (nearestCd && nearestCd.worktree) scoped++;
   }
-  return writes > 0 && scoped < writes;
+  return writes > 0 && scoped < writes ? main : null;
 }
 
 /**
@@ -1394,17 +1456,16 @@ function namedPaths(text: string): string[] {
 }
 
 /**
- * Does `text` contain `folder` as a path (a path separator or edge at each
- * end)? Exported for the doorbell's #98 worktree pin, so both sides agree.
+ * Does `text` contain `folder` as a path: not merely as the start of a longer
+ * name (`r` is not in `r-notes` or `r.bak`)? Exported for the doorbell's #98
+ * worktree pin, so both sides agree.
  */
 export function containsPath(text: string, folder: string): boolean {
-  let at = text.toLowerCase().indexOf(folder.toLowerCase());
-  while (at !== -1) {
-    const before = at === 0 ? "/" : text[at - 1];
-    const end = at + folder.length;
-    const after = end >= text.length ? "/" : text[end];
-    if ("\\/: \t\n\"'`".includes(before) || "\\/: \t\n\"'`".includes(after)) return true;
-    at = text.toLowerCase().indexOf(folder.toLowerCase(), at + 1);
+  const hay = text.toLowerCase();
+  const needle = folder.toLowerCase();
+  for (let at = hay.indexOf(needle); at !== -1; at = hay.indexOf(needle, at + 1)) {
+    // What follows may continue the folder's name; anything else ends it.
+    if (!/^(?:[\p{L}\p{N}_~-]|\.[\p{L}\p{N}_])/u.test(text.slice(at + folder.length))) return true;
   }
   // #98 on Windows: the same folder spelled differently (short name, separators).
   const f = canonPath(folder);
@@ -1515,20 +1576,20 @@ export function decideApproval(
   // decision itself is refused. Reads (status, log, diff…) are untouched, and
   // workers whose policy forbids git entirely (workers.git none) are already
   // covered by the rulebook.
-  if (decision === "approve" && isGitWriteInMainCheckout(ws, pending)) {
-    const layout = gitLayout(ws);
+  const writesIn = decision === "approve" ? gitWriteMainCheckout(ws, pending) : null;
+  if (writesIn) {
     appendAudit(ws, {
       event: "approval-decide-refused-main-checkout",
       seat: by,
       pid: process.pid,
       messageId: requestId,
       approvalHash: hash,
-      ...(layout ? { main: layout.main } : {}),
+      main: writesIn,
     });
     return {
       applied: false,
       result:
-        `REFUSED: the pending command would write git in the main checkout${layout ? ` (${layout.main})` : ""}, where the owner's uncommitted work lives (#98); nothing was pressed. ` +
+        `REFUSED: the pending command would write git in the main checkout (${writesIn}), where the owner's uncommitted work lives (#98); nothing was pressed. ` +
           `Run it in the worker's own worktree instead.`,
       requestId,
     };
