@@ -1349,10 +1349,31 @@ const GIT_WRITE_SUBCOMMANDS = new Set([
  * so it names the folder. Reads are never matched.
  */
 export function isGitWriteInMainCheckout(ws: string, pendingText: string): boolean {
-  const layout = gitLayout(ws);
-  if (!layout) return false;
-  // The pending text must name the main checkout (the working folder).
-  if (!containsPath(pendingText, layout.main)) return false;
+  return gitWriteMainCheckout(ws, pendingText) !== null;
+}
+
+/**
+ * The layouts whose main checkout is guarded: the workspace's own and the
+ * policy project's clone, which is a separate repository inside it.
+ */
+export function guardedLayouts(ws: string): GitLayout[] {
+  const out: GitLayout[] = [];
+  const clone = projectCheckout(ws);
+  for (const layout of [gitLayout(ws), clone ? gitLayout(clone) : null]) {
+    if (layout && !out.some((l) => samePath(l.main, layout.main))) out.push(layout);
+  }
+  return out;
+}
+
+/** The guarded main checkout a pending git write would hit, or null. */
+export function gitWriteMainCheckout(ws: string, pendingText: string): string | null {
+  // The pending text must name a main checkout (the working folder). A clone
+  // inside the workspace repository matches both: the deeper one is meant.
+  const main = guardedLayouts(ws)
+    .map((l) => l.main)
+    .filter((m) => containsPath(pendingText, m))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!main) return null;
   // ...and hold a git write sub-command after ANY occurrence of the word
   // "git" (the prompt may read "Run git command in <dir>: git add -A", where
   // the first "git" is prose and the command follows). `git -C <dir>` is read
@@ -1396,7 +1417,7 @@ export function isGitWriteInMainCheckout(ws: string, pendingText: string): boole
     }
     if (nearestCd && nearestCd.worktree) scoped++;
   }
-  return writes > 0 && scoped < writes;
+  return writes > 0 && scoped < writes ? main : null;
 }
 
 /**
@@ -1556,20 +1577,20 @@ export function decideApproval(
   // decision itself is refused. Reads (status, log, diff…) are untouched, and
   // workers whose policy forbids git entirely (workers.git none) are already
   // covered by the rulebook.
-  if (decision === "approve" && isGitWriteInMainCheckout(ws, pending)) {
-    const layout = gitLayout(ws);
+  const writesIn = decision === "approve" ? gitWriteMainCheckout(ws, pending) : null;
+  if (writesIn) {
     appendAudit(ws, {
       event: "approval-decide-refused-main-checkout",
       seat: by,
       pid: process.pid,
       messageId: requestId,
       approvalHash: hash,
-      ...(layout ? { main: layout.main } : {}),
+      main: writesIn,
     });
     return {
       applied: false,
       result:
-        `REFUSED: the pending command would write git in the main checkout${layout ? ` (${layout.main})` : ""}, where the owner's uncommitted work lives (#98); nothing was pressed. ` +
+        `REFUSED: the pending command would write git in the main checkout (${writesIn}), where the owner's uncommitted work lives (#98); nothing was pressed. ` +
           `Run it in the worker's own worktree instead.`,
       requestId,
     };
