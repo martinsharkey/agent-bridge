@@ -1335,7 +1335,10 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
     if (!byFile.has(h.mcpConfig.path)) byFile.set(h.mcpConfig.path, h);
   }
   const configured = new Set<string>();
-  for (const [rel] of byFile) {
+  // #175 (#174): the script path each registry entry runs, so a stale entry
+  // (a runtime folder that no longer exists) is reported, not counted as OK.
+  const scriptOf = new Map<string, string[]>();
+  for (const [rel, host] of byFile) {
     let cfg: any;
     try {
       cfg = JSON.parse(fs.readFileSync(path.join(ws, ...rel.split("/")), "utf8"));
@@ -1343,7 +1346,16 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
       continue; // absent or unreadable: not configured there
     }
     const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
-    for (const name of Object.keys(servers)) configured.add(name);
+    for (const name of Object.keys(servers)) {
+      configured.add(name);
+      const first = Array.isArray(servers[name]?.args) ? servers[name].args[0] : undefined;
+      if (typeof first === "string") {
+        // The host's own workspace variable, the one the CLI writer put in the path.
+        const wsVar = host.mcpConfig?.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
+        const resolved = first.split(wsVar).join(ws);
+        if (path.isAbsolute(resolved) && !resolved.includes("${")) scriptOf.set(name, [...(scriptOf.get(name) ?? []), resolved]);
+      }
+    }
   }
   // A manifest's mcpId overrides its id (the CLI writer's rule); read each
   // manifest from the bridge root (the shipped registry).
@@ -1356,6 +1368,16 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
       return [id]; // unknown registry id: checked under the profile's own name
     }
   };
+  const stale = wanted.flatMap((id: string) =>
+    namesFor(id).flatMap((n: string) => (scriptOf.get(n) ?? []).filter((f) => !fs.existsSync(f)).map((f) => `${n} -> ${f}`)),
+  );
+  if (stale.length > 0) {
+    return warn(
+      "registry-servers",
+      `registry server entr${stale.length === 1 ? "y points" : "ies point"} at a missing file: ${stale.join(", ")}`,
+      "run agent-bridge doctor --fix to rewrite the entry against the installed runtime",
+    );
+  }
   const missing = wanted.filter((id: string) => !namesFor(id).some((n: string) => configured.has(n)));
   if (missing.length > 0) {
     return warn(

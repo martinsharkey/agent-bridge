@@ -318,7 +318,7 @@ function writeProfileRegistryServers(ws, hosts) {
         ? manifest.startArgs.split(/\s+/).filter(Boolean)
         : (manifest.startArgs ?? []);
       if (!Array.isArray(rawArgs)) throw new TypeError(`startArgs is neither a string nor an array (got ${typeof manifest.startArgs})`);
-      resolved.push({ mcpId: manifest.mcpId ?? id, runtime: manifest.runtime, source: manifest.source, rawArgs });
+      resolved.push({ mcpId: typeof manifest.mcpId === "string" && manifest.mcpId ? manifest.mcpId : id, runtime: manifest.runtime, source: manifest.source, rawArgs });
     } catch (e) {
       // Only ENOENT on the manifest is an unknown registry id: the
       // workspace's own business, silently skipped. Any other error
@@ -947,34 +947,16 @@ const runFix = async (wsDir, _opts = {}) => {
 // `bridge-question`/`bridge-approval` forms.
 const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map((h) => h.defaultSeat).filter(Boolean))].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})-(question|approval)$`);
 
-// #140: where ask/wait record that they hold a reply for a seat. Under
-// <workspace>/.agent-bridge/waiting/<seat>/<replyTo>.json (the id of the
-// REQUEST whose reply they hold). Per-seat: two seats asking each other never
-// collide. A .waker-style suffix is NOT needed: the file name is the request
-// id, which is unique per request.
-function waitingDir(seat) {
-  return path.join(ws, ".agent-bridge", "waiting", seat);
-}
-function holdReply(seat, replyToId) {
-  const file = path.join(waitingDir(seat), `${replyToId}.json`);
-  fs.mkdirSync(waitingDir(seat), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
-  return file;
-}
-function releaseReply(seat, replyToId) {
-  try { fs.unlinkSync(path.join(waitingDir(seat), `${replyToId}.json`)); } catch { /* not held */ }
-}
-// Is this reply still held by a LIVE waiter (the ask/wait that wants it)?
-// mb.isPidAlive rejects a non-positive or non-integer pid (kill(0|-1, 0)
-// would otherwise "succeed" and hold the reply for ever).
-function replyHeld(seat, replyToId) {
-  try {
-    const h = JSON.parse(fs.readFileSync(path.join(waitingDir(seat), `${replyToId}.json`), "utf8"));
-    return mb.isPidAlive(h.pid);
-  } catch {
-    return false; // not held (or unreadable): no live waiter
-  }
-}
+// #175: the hold helpers live in the mailbox module now, so the MCP ask and
+// the CLI's ask/wait use ONE implementation, and every hold carries its
+// moment with a deadline (a killed waiter's leftover file never holds the
+// reply for ever).
+const holdReply = (seat, replyToId) => mb.holdReply(ws, seat, replyToId);
+const releaseReply = (seat, replyToId) => mb.releaseReply(ws, seat, replyToId);
+// Is this reply still held by a LIVE, FRESH waiter? mb.isPidAlive rejects a
+// non-positive or non-integer pid, and mb.replyHeldFor also applies the hold
+// deadline (pid reuse would otherwise hold the reply for ever).
+const replyHeld = (seat, replyToId) => mb.replyHeldFor(ws, seat, replyToId);
 // The one filter watch and wake share (#140). `seat` is the watching seat.
 // readInbox already limits the inbox to messages sent to the seat or to every
 // seat; broadcasts must still wake it (they can ask the seat by name).
