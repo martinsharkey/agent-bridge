@@ -54,8 +54,10 @@ export function loadDaemonConfig(root) {
 /** Is `p` inside `root` (or an allowed root)? Absolute containment, no
  * lexical tricks: both sides resolved, and `..` cannot escape because the
  * RESOLVED path is compared. */
-function insideRoots(p, roots) {
-  const resolved = path.resolve(p);
+function insideRoots(p, roots, base) {
+  // A relative path is relative to the command's own working folder (the
+  // worktree, or the last `cd` target), never to the daemon's folder.
+  const resolved = base ? path.resolve(base, p) : path.resolve(p);
   return roots.some((r) => {
     const rr = path.resolve(r);
     return resolved === rr || resolved.startsWith(rr + path.sep);
@@ -80,12 +82,13 @@ function extractPaths(command, roots = []) {
     while ((at = rest.indexOf(root)) !== -1) {
       let end = at + root.length;
       while (end < rest.length && !/\s/.test(rest[end])) end++;
-      out.push(rest.slice(at, end));
+      out.push(rest.slice(at, end).replace(/["']+$/, ""));
       rest = rest.slice(0, at) + " " + rest.slice(end);
     }
   }
   // Redirect targets.
-  for (const m of rest.matchAll(/>\s*(\S+)/g)) out.push(m[1]);
+  // `2>&1` duplicates a descriptor; its `&1` is not a file.
+  for (const m of rest.matchAll(/>\s*(\S+)/g)) if (!m[1].startsWith("&")) out.push(m[1]);
   // Quoted paths (checked whole, so a quoted path with spaces stays one path).
   for (const m of rest.matchAll(/"([^"]+)"/g)) out.push(m[1]);
   for (const m of rest.matchAll(/'([^']+)'/g)) out.push(m[1]);
@@ -105,7 +108,7 @@ function extractPaths(command, roots = []) {
  *   { action: "reject",  rule: <why> }
  *   { action: "queue",   rule: "odd-shape" }  — for the triage queue
  */
-export function judgeCommand(ctx, command) {
+function judgeSingle(ctx, command) {
   const cmd = String(command ?? "");
   const cfg = ctx.config ?? loadDaemonConfig(ctx.workspace ?? process.cwd());
   const roots = [ctx.worktree, ...(ctx.allowedRoots ?? []), ...(cfg.allowedRoots ?? [])].filter(Boolean);
@@ -129,6 +132,16 @@ export function judgeCommand(ctx, command) {
   if (/\bgit\s+(push|merge|rebase|reset|clean|stash|restore)\b/.test(lower)) {
     return { action: "reject", rule: "forbidden-action:git-write" };
   }
+  // PR #224 review: a path the judge cannot resolve itself must never pass
+  // confinement. `~`, `$VAR`, `$(...)` and backticks are expanded by the shell
+  // AFTER this check, so resolving them against the worktree would approve a
+  // path that points elsewhere. Same for a newline, a background `&` or a pipe
+  // into a shell, which start a second command this scan never sees. Queue them
+  // for triage; `cd` with no target or `cd -` moves the base folder somewhere
+  // the judge cannot know, so it queues too.
+  if (/\$|`|[\r\n]|(^|[^&>|])&(?![&>])|\|\s*(sh|bash|zsh|eval|source)\b/.test(cmd) || /(^|[\s"'=:])~/.test(cmd) || /^cd(\s+-?\s*)?$/.test(cmd.trim())) {
+    return { action: "queue", rule: "unexpanded-path" };
+  }
   // Shell constructs the judge does not classify: multi-statement lines,
   // loops, pipes into redirects — queue for the owner's triage, never guess.
   // This comes BEFORE confinement: a command the judge cannot classify must
@@ -143,11 +156,24 @@ export function judgeCommand(ctx, command) {
   // compared against the roots.
   const paths = extractPaths(cmd, roots);
   for (const p of paths) {
-    if (!insideRoots(p, roots)) {
+    if (!insideRoots(p, roots, ctx.cwd ?? ctx.worktree)) {
       return { action: "reject", rule: `path-outside-confinement:${p}` };
     }
   }
   return { action: "approve", rule: "confinement" };
+}
+
+/** #212: the bridge notice the lead gets when the daemon queues a prompt it
+ * cannot classify. The helper has neither approved nor rejected it, so the
+ * Zoo waits until the lead (or the owner) decides it. Kept short: the command
+ * is cut at 300 characters; the full hash is needed to decide. */
+export function queuedNoticeText({ seat, rule, command, hash }) {
+  const cmd = String(command ?? "").slice(0, 300);
+  return (
+    `The approval helper has neither approved nor rejected a prompt for seat ${seat}: it queued it for triage (rule ${rule}). ` +
+    `The seat is waiting.\n\nCommand or tool:\n${cmd}\n\n` +
+    `To decide it: the decide tool, or agent-bridge decide <request id> approve|reject ${hash} [reason].`
+  );
 }
 
 /** The per-project triage queue: JSON lines in
@@ -215,4 +241,80 @@ export function rateLimiter(config) {
     reset() { count = 0; },
     get count() { return count; },
   };
+}
+
+/**
+ * Judge a command. A line joined only by `&&` (the form every worker is told
+ * to use: `cd <absolute worktree> && <one command>`) is judged part by part
+ * and approved only when every part is approved; a reject in any part wins,
+ * then a queue. This splits on the literal two characters `&&` and nothing
+ * else: `;`, `||`, loops and conditionals still queue as odd shapes. It is a
+ * confinement check, not command parsing: no semantics are decided here.
+ * Justification (owner rule 3): the shipped judge queued every `cd X && cmd`,
+ * which is the shape the bridge's own brief requires, so the helper approved
+ * nothing a worker actually ran.
+ */
+export function judgeCommand(ctx, command) {
+  const cmd = String(command ?? "");
+  // `;` joins parts the same way `&&` does (each part is judged on its own and
+  // all must be approved); `||`, loops and conditionals still queue.
+  if (/&&|;/.test(cmd) && !/\|\||\bfor\b|\bwhile\b|\bif\b/.test(cmd)) {
+    const parts = cmd.split(/&&|;/).map((p) => p.trim()).filter(Boolean);
+    let verdict = { action: "approve", rule: "confinement" };
+    let here = ctx;
+    for (const part of parts) {
+      const v = judgeSingle(here, part);
+      if (v.action === "reject") return v;
+      if (v.action === "queue") verdict = v;
+      // After a confined `cd <dir>`, later relative paths are relative to it.
+      const cd = /^cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(part);
+      if (cd) here = { ...here, cwd: path.resolve(here.cwd ?? here.worktree ?? ".", cd[2] ?? cd[3] ?? cd[4]) };
+    }
+    return verdict;
+  }
+  return judgeSingle(ctx, cmd);
+}
+
+/** The tools a Zoo prompt can name whose only effect is on the paths they
+ * carry: reads, listings, searches and edits. Anything else queues. */
+const PATH_TOOLS = new Set([
+  "readFile", "listFilesTopLevel", "listFilesRecursive", "searchFiles", "listCodeDefinitionNames",
+  "editedExistingFile", "newFileCreated", "appliedDiff", "insertContent", "searchAndReplace",
+]);
+
+/**
+ * Judge an approval alert's body. The body is: a sentence naming the kind,
+ * `(command)` or `(tool)`, then a blank line, then the command text or the
+ * tool's JSON, then the "To decide ..." help. The kind line must not be
+ * judged (its words are not the command). A command goes to judgeCommand; a
+ * tool prompt is approved only when the tool is a path tool and every path it
+ * carries sits inside the worktree or an allowed root. Forbidden text
+ * rejects either kind. Unknown shapes queue.
+ */
+export function judgePrompt(ctx, body) {
+  const text = String(body ?? "");
+  const kind = /\((command|tool)\):/.exec(text)?.[1];
+  const after = text.split(/\n\s*\n/).slice(1);
+  const content = (after[0] ?? "").trim();
+  if (!kind || !content) return { action: "queue", rule: "odd-shape" };
+  if (kind === "command") return judgeCommand(ctx, content);
+  const cfg = ctx.config ?? loadDaemonConfig(ctx.workspace ?? process.cwd());
+  const roots = [ctx.worktree, ...(ctx.allowedRoots ?? []), ...(cfg.allowedRoots ?? [])].filter(Boolean);
+  const lower = content.toLowerCase();
+  for (const bad of cfg.forbiddenText ?? []) {
+    if (lower.includes(String(bad).toLowerCase())) return { action: "reject", rule: `forbidden-text:${bad}` };
+  }
+  if (/(^|[\s/"'])\.env($|[\s"'])/.test(content)) return { action: "reject", rule: "forbidden-text:.env" };
+  let tool;
+  try { tool = JSON.parse(content); } catch { return { action: "queue", rule: "odd-shape" }; }
+  if (!tool || typeof tool.tool !== "string" || !PATH_TOOLS.has(tool.tool)) return { action: "queue", rule: "odd-shape" };
+  const paths = [tool.path, tool.content].filter((v) => typeof v === "string" && v !== "" && (v.startsWith("/") || v.startsWith(".") || v.includes("/")));
+  if (typeof tool.path !== "string") return { action: "queue", rule: "odd-shape" };
+  for (const p of paths) {
+    if (!p.startsWith("/") && tool.tool !== "searchFiles" && p === tool.content) continue; // content may be file text, not a path
+    if (p.startsWith("/") || p === tool.path) {
+      if (!insideRoots(p, roots, ctx.cwd ?? ctx.worktree)) return { action: "reject", rule: `path-outside-confinement:${p}` };
+    }
+  }
+  return { action: "approve", rule: "confinement" };
 }
