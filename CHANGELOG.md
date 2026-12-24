@@ -2,6 +2,10 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## Unreleased
+
+- **A workspace can name its project.** `policy.json` takes `project { repo, path }`. The clone's main checkout is guarded like the workspace's own (dispatch and `decide`), and `doctor` reports a `project` row that FAILs when the clone is missing, outside the workspace, or has another `origin`.
+
 ## 0.7.16 (2026-12-23): Codex hook repair, workspace paths with spaces
 
 - **onboard writes a valid hook.** The Stop hook is now a matcher group (`{ hooks: [ ... ] }`), not a flat `{ type, command }` entry; `--remove` handles both shapes. The command quotes the script and workspace paths, so a workspace path with spaces works. Codex's hook file is `.codex/hooks.json` (not `.codex/settings.json`). Not yet checked against Codex's own documentation on a real install.

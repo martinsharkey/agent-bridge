@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { validatePolicy } from "../server/src/policy.js";
 import { projectCheck, projectCheckout } from "../server/src/mailbox.js";
+import { checkProject } from "../server/src/doctor.js";
 import { mkdtemp } from "./helpers/temp-dir.js";
 
 const REPO = "https://example.test/o/r.git";
@@ -86,5 +87,17 @@ describe("the workspace's project repository", () => {
     fs.symlinkSync(outside, path.join(ws, "r"), "junction");
     assert.strictEqual(projectCheckout(ws), null);
     assert.strictEqual(projectCheck(ws, REPO).ok, false);
+  });
+});
+
+describe("doctor: the project row", () => {
+  it("is OK with no project or a matching clone, FAIL otherwise", () => {
+    const plain = mkdtemp("ab-project-");
+    assert.strictEqual(checkProject(plain).status, "OK");
+    assert.strictEqual(checkProject(mkProject(REPO)).status, "OK");
+    const bad = checkProject(mkProject("https://example.test/o/other.git"));
+    assert.strictEqual(bad.name, "project");
+    assert.strictEqual(bad.status, "FAIL");
+    assert.match(bad.detail, /other\.git/);
   });
 });
