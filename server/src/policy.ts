@@ -20,6 +20,7 @@
  *     "handles": { "<seat>": "<estate-unique handle>" },
  *     "workers": { "git": "none" | "commit-only" | "full", "shell": "plain-only" | "any" },
  *     "lead": "<seat>",    // push and merge are lead-only
+ *     "project": { "repo": "<origin url>", "path": "<clone folder in the workspace>" },
  *     "lease": { "stepMinutes": 30, "approvalMinutes": 10 },  // v0.6.6: stuck-request lease
  *     "hosts": [ { ...host adapter entry... } ]  // part R: registry overrides
  *   }
@@ -60,6 +61,12 @@ export interface Policy {
   };
   /** The seat that may push and merge. */
   lead?: string;
+  /**
+   * The one repository this workspace works on: its origin URL, compared
+   * exactly, and the clone's folder relative to the workspace. Set by the
+   * owner. Absent: no restriction.
+   */
+  project?: { repo: string; path: string };
   /**
    * v0.6.6: the stuck-request lease. A request busy with no new step for
    * `stepMinutes`, or waiting on an approval for `approvalMinutes`, gets the
@@ -163,7 +170,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants", "project"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -188,6 +195,15 @@ export function validatePolicy(raw: unknown): Policy {
   if (p.lead !== undefined) {
     if (typeof p.lead !== "string" || !SEAT_RE.test(p.lead)) throw new Error(`lead must be a seat name (lowercase letters, digits, dashes; max 32): "${p.lead}"`);
     out.lead = p.lead;
+  }
+  if (p.project !== undefined) {
+    if (typeof p.project !== "object" || p.project === null || Array.isArray(p.project)) throw new Error("project must be an object with repo and path");
+    const pj = p.project as Record<string, unknown>;
+    for (const key of Object.keys(pj)) if (key !== "repo" && key !== "path") throw new Error(`project.${key} is not a known policy key (expected repo or path)`);
+    if (typeof pj.repo !== "string" || pj.repo.trim() === "") throw new Error("project.repo must be the clone's origin URL, a non-empty string");
+    const rel = typeof pj.path === "string" && pj.path.trim() !== "" ? path.normalize(pj.path) : "";
+    if (!rel || path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`)) throw new Error("project.path must be a folder inside the workspace, relative to it");
+    out.project = { repo: pj.repo, path: pj.path as string };
   }
   if (p.handles !== undefined) {
     if (typeof p.handles !== "object" || p.handles === null || Array.isArray(p.handles)) throw new Error("handles must be an object of seat -> handle");
