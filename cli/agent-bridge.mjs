@@ -1172,6 +1172,10 @@ else if (cmd === "approval-watch") {
       } else if (verdict.action === "queue") {
         daemon.enqueueTriage(ws, { seat: a.to, requestId: a.replyTo ?? null, hash: a.approvalHash, rule: verdict.rule, command: String(command).slice(0, 300) });
         console.error(`agent-bridge: QUEUED for triage (rule ${verdict.rule}) for seat ${a.to}`);
+        // #212: tell the lead now, so a prompt nobody pre-approved is not found by chance.
+        try {
+          mb.bridgeNotice(ws, a.to, daemon.queuedNoticeText({ seat: a.from, rule: verdict.rule, command, hash: a.approvalHash }), { subject: "approval-needs-lead", replyTo: a.replyTo });
+        } catch (e) { console.error(`agent-bridge: could not notify ${a.to} of the queued prompt: ${e && e.message ? e.message : e}`); }
       } else {
         // The verdict is "approve": decide it, the same way a reject is decided
         // (by request when the alert names one, else by seat). Before this the

@@ -153,6 +153,19 @@ function judgeSingle(ctx, command) {
   return { action: "approve", rule: "confinement" };
 }
 
+/** #212: the bridge notice the lead gets when the daemon queues a prompt it
+ * cannot classify. The helper has neither approved nor rejected it, so the
+ * Zoo waits until the lead (or the owner) decides it. Kept short: the command
+ * is cut at 300 characters; the full hash is needed to decide. */
+export function queuedNoticeText({ seat, rule, command, hash }) {
+  const cmd = String(command ?? "").slice(0, 300);
+  return (
+    `The approval helper has neither approved nor rejected a prompt for seat ${seat}: it queued it for triage (rule ${rule}). ` +
+    `The seat is waiting.\n\nCommand or tool:\n${cmd}\n\n` +
+    `To decide it: the decide tool, or agent-bridge decide <request id> approve|reject ${hash} [reason].`
+  );
+}
+
 /** The per-project triage queue: JSON lines in
  * .agent-bridge/approval-triage.jsonl — { ts, seat, requestId, hash, rule,
  * command (first 300 chars) } — the owner approves or rejects with
