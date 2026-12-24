@@ -2020,9 +2020,11 @@ async function start(ctx) {
           const has98 = typeof mb.containsPath === "function" ? mb.containsPath : containsPath98;
           // A clone inside the workspace repository matches both: the deeper one is meant.
           const namedMain = layouts98.map((l) => l.main).filter((m) => has98(next.body, m)).sort((a, b) => b.length - a.length)[0];
+          // A worktree that holds the named main checkout is matched only
+          // because the clone's path runs through it: it is not the folder named.
           const namedWorktree = layouts98
             .flatMap((l) => l.worktrees.filter((w) => w !== l.main).map((w) => ({ worktree: w, main: l.main })))
-            .find((c) => has98(next.body, c.worktree));
+            .find((c) => has98(next.body, c.worktree) && !(namedMain && namedMain !== c.worktree && has98(namedMain, c.worktree)));
           // #135: a worktree of a NESTED clone inside the workspace is not in
           // the workspace repo's list; git resolves it to its own repo.
           const nested135 = !namedWorktree && typeof mb.namedWorktree === "function" ? mb.namedWorktree(next.body, ws) : null;

@@ -167,11 +167,33 @@ describe("the project clone's main checkout is guarded", () => {
     const h = await start(ws, POLICY);
     try {
       const req = h.mb.sendMessage(ws, "claude", "zoo", `Work in ${main} on the fix.`);
-      await until(() => h.mb.transcript(ws, 50).some((m: any) => m.replyTo === req.id));
+      // A task started instead of a refusal is a different fault from a slow reply: say which.
+      await until(() => h.zoo.tasks.length > 0 || h.mb.transcript(ws, 50).some((m: any) => m.replyTo === req.id), 15000);
+      assert.strictEqual(h.zoo.tasks.length, 0, "no host task was started");
       const reply = h.mb.transcript(ws, 50).find((m: any) => m.replyTo === req.id);
       assert.match(reply.body, /REFUSED \(#98\)/);
       assert.ok(reply.body.includes(main), "the refusal names the clone's main checkout");
+    } finally { h.ext.deactivate(); }
+  });
+
+  it("refuses the clone's main checkout when the workspace is itself a worktree", { timeout: 30000 }, async () => {
+    // The clone's path lies inside the workspace's worktree: that must not
+    // read as "the request names a worktree".
+    const outer = mkdtemp("ab-guard-outer-");
+    repoAt(outer);
+    const ws = path.join(mkdtemp("ab-guard-wt-"), "ws");
+    git(outer, "worktree", "add", "-q", "-b", "seat", ws);
+    const clone = path.join(ws, "r");
+    repoAt(clone);
+    git(clone, "remote", "add", "origin", REPO);
+    const main = fs.realpathSync.native(clone);
+    const h = await start(ws, POLICY);
+    try {
+      const req = h.mb.sendMessage(ws, "claude", "zoo", `Work in ${main} on the fix.`);
+      await until(() => h.zoo.tasks.length > 0 || h.mb.transcript(ws, 50).some((m: any) => m.replyTo === req.id), 15000);
       assert.strictEqual(h.zoo.tasks.length, 0, "no host task was started");
+      const reply = h.mb.transcript(ws, 50).find((m: any) => m.replyTo === req.id);
+      assert.match(reply.body, /REFUSED \(#98\)/);
     } finally { h.ext.deactivate(); }
   });
 
