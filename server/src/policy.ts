@@ -53,6 +53,12 @@ export interface Policy {
      */
     files?: "workspace-only";
     /**
+     * #219: external folders the owner has approved for workers, as absolute
+     * paths. A brief naming a path inside one passes the "workspace-only" check.
+     * Only the owner adds to this list (policy.json).
+     */
+    allowedRoots?: string[];
+    /**
      * #62: the owner's approved command lists for roo-family hosts' auto-approval
      * (allowedCommands / deniedCommands). Applied by the doorbell; deny wins.
      */
@@ -207,7 +213,7 @@ export function validatePolicy(raw: unknown): Policy {
     if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
     const w = p.workers as Record<string, unknown>;
     for (const key of Object.keys(w)) {
-      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands or files)`);
+      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files" && key !== "allowedRoots") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands, files or allowedRoots)`);
     }
     const workers: NonNullable<Policy["workers"]> = {};
     if (w.git !== undefined) {
@@ -221,6 +227,13 @@ export function validatePolicy(raw: unknown): Policy {
     if (w.files !== undefined) {
       if (typeof w.files !== "string" || w.files !== "workspace-only") throw new Error('workers.files must be "workspace-only"');
       workers.files = "workspace-only";
+    }
+    if (w.allowedRoots !== undefined) {
+      const r = w.allowedRoots;
+      if (!Array.isArray(r) || r.length > 50 || r.some((x) => typeof x !== "string" || !path.isAbsolute(x) && !/^[A-Za-z]:[\\/]/.test(x))) {
+        throw new Error("workers.allowedRoots must be a list of at most 50 absolute folder paths");
+      }
+      workers.allowedRoots = r as string[];
     }
     if (w.commands !== undefined) {
       const c = w.commands as Record<string, unknown>;
@@ -566,8 +579,9 @@ function grantHint(policy: Policy | undefined, seat: string, need: string): stri
  * seeing a token start. An unclosed backtick or fence means nothing is
  * skipped at all — fail closed.
  */
-export function outsideWorkspacePath(ws: string, body: string): string | null {
+export function outsideWorkspacePath(ws: string, body: string, allowedRoots: string[] = []): string | null {
   const wsNorm = path.resolve(ws);
+  const roots = allowedRoots.map((r) => path.resolve(r));
   const checked = preprocessForOutsideCheck(body);
   // The path must START a token: a "/" that follows a word character is a
   // relative path's separator ("corpora/inbox/a.md"), not an absolute path.
@@ -582,10 +596,14 @@ export function outsideWorkspacePath(ws: string, body: string): string | null {
       // separator-insensitively (path.resolve normalises separators on POSIX
       // only, so do it by hand here).
       const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
-      if (!norm(path.resolve(abs)).startsWith(norm(wsNorm) + "/") && norm(path.resolve(abs)) !== norm(wsNorm)) return raw;
+      const target = norm(path.resolve(abs));
+      const insideDrive = (root: string) => target === root || target.startsWith(root + "/");
+      // #219: an owner-approved folder is allowed here too, compared the same way.
+      if (!insideDrive(norm(wsNorm)) && !allowedRoots.some((r) => insideDrive(norm(path.resolve(r))))) return raw;
     } else {
       const resolved = path.resolve(abs);
-      if (resolved !== wsNorm && !resolved.startsWith(wsNorm + path.sep)) return raw;
+      const inside = (root: string) => resolved === root || resolved.startsWith(root + path.sep);
+      if (!inside(wsNorm) && !roots.some(inside)) return raw;
     }
   }
   return null;

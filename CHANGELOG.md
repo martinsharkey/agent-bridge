@@ -2,6 +2,11 @@
 
 > Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
 
+## Unreleased
+
+- **The bridge guides the lead on workspace guardrails (#219).** With `workers.files = "workspace-only"`, a refused brief now names the rule, the path and the fix (build the worktree and briefs inside the workspace, or ask the owner to approve the folder). A delivered brief carries a `guardrailNote` naming the rule that was checked and passed.
+- **Approved external folders.** `workers.allowedRoots` in policy.json (absolute paths, set by the owner) lets a brief name a path inside an approved folder. Not yet done: reading the coding agent's own allow and deny command lists to check commands in a brief.
+
 ## 0.7.16 (2026-12-23): Codex hook repair, workspace paths with spaces
 
 - **onboard writes a valid hook.** The Stop hook is now a matcher group (`{ hooks: [ ... ] }`), not a flat `{ type, command }` entry; `--remove` handles both shapes. The command quotes the script and workspace paths, so a workspace path with spaces works. Codex's hook file is `.codex/hooks.json` (not `.codex/settings.json`). Not yet checked against Codex's own documentation on a real install.
