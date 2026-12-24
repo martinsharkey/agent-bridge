@@ -155,7 +155,9 @@ describe("agent-bridge #178: a press is confirmed before it is reported as decid
       await until(() => h.zoo.tasks.length === 1);
       await until(() => fs.existsSync(path.join(h.ws, ".agent-bridge", "inflight-zoo.json")));
       h.zoo.ask("task-1", "command", "npm test");
-      await until(() => msg(h, "zoo-approval").length === 1, 30000);
+      // v0.7.15 A6: the lead gets their own alert when the issuer (bob) is not
+      // the lead, so count the lead's alerts, not every alert.
+      await until(() => msg(h, "zoo-approval").filter((m: any) => m.to === "claude").length === 1, 30000);
       const hash = sha256("command:npm test");
       const r = h.mb.decideApproval(h.ws, "claude", req.id, "approve", hash, "go ahead");
       assert.strictEqual(r.applied, true, `the decision applies: ${r.result}`);
@@ -176,7 +178,7 @@ describe("agent-bridge #178: a press is confirmed before it is reported as decid
       // A second alert must not follow the press either: the press itself is
       // the response, and the NOT CONFIRMED note carries the news.
       await sleep(1500);
-      assert.strictEqual(msg(h, "zoo-approval").length, 1, "no second approval alert after the press");
+      assert.strictEqual(msg(h, "zoo-approval").filter((m: any) => m.to === "claude").length, 1, "no second approval alert to the lead after the press");
       // pendingApproval is kept, with its hash, so the lead can decide again.
       assert.ok(fs.existsSync(approvalFile(h)), "the approval record (pendingApproval) is kept");
       const rec = JSON.parse(fs.readFileSync(approvalFile(h), "utf8"));
