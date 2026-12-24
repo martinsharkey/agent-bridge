@@ -1456,17 +1456,16 @@ function namedPaths(text: string): string[] {
 }
 
 /**
- * Does `text` contain `folder` as a path (a path separator or edge at each
- * end)? Exported for the doorbell's #98 worktree pin, so both sides agree.
+ * Does `text` contain `folder` as a path: not merely as the start of a longer
+ * name (`r` is not in `r-notes` or `r.bak`)? Exported for the doorbell's #98
+ * worktree pin, so both sides agree.
  */
 export function containsPath(text: string, folder: string): boolean {
-  let at = text.toLowerCase().indexOf(folder.toLowerCase());
-  while (at !== -1) {
-    const before = at === 0 ? "/" : text[at - 1];
-    const end = at + folder.length;
-    const after = end >= text.length ? "/" : text[end];
-    if ("\\/: \t\n\"'`".includes(before) || "\\/: \t\n\"'`".includes(after)) return true;
-    at = text.toLowerCase().indexOf(folder.toLowerCase(), at + 1);
+  const hay = text.toLowerCase();
+  const needle = folder.toLowerCase();
+  for (let at = hay.indexOf(needle); at !== -1; at = hay.indexOf(needle, at + 1)) {
+    // What follows may continue the folder's name; anything else ends it.
+    if (!/^(?:[\p{L}\p{N}_~-]|\.[\p{L}\p{N}_])/u.test(text.slice(at + folder.length))) return true;
   }
   // #98 on Windows: the same folder spelled differently (short name, separators).
   const f = canonPath(folder);

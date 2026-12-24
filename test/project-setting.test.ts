@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { validatePolicy } from "../server/src/policy.js";
-import { projectCheck, projectCheckout } from "../server/src/mailbox.js";
+import { containsPath, projectCheck, projectCheckout } from "../server/src/mailbox.js";
 import { checkProject } from "../server/src/doctor.js";
 import { mkdtemp } from "./helpers/temp-dir.js";
 
@@ -99,5 +99,18 @@ describe("doctor: the project row", () => {
     assert.strictEqual(bad.name, "project");
     assert.strictEqual(bad.status, "FAIL");
     assert.match(bad.detail, /other\.git/);
+  });
+});
+
+describe("naming a path", () => {
+  it("does not take a sibling whose name starts with the folder's name", () => {
+    const folder = path.join(mkdtemp("ab-project-"), "r");
+    fs.mkdirSync(folder);
+    for (const t of [`${folder}-notes${path.sep}x.md`, `git -C ${folder}-tools commit`, `${folder}_old`, `${folder}2`, `${folder}.bak`]) {
+      assert.strictEqual(containsPath(`see ${t} first`, folder), false, t);
+    }
+    for (const t of [folder, `${folder}${path.sep}x.md`, `${folder}/`, `"${folder}"`, `(${folder})`, `${folder}.`, `${folder}, then`, `cd ${folder}&& git reset`, `cd ${folder}; git reset`]) {
+      assert.strictEqual(containsPath(`work in ${t}`, folder), true, t);
+    }
   });
 });
