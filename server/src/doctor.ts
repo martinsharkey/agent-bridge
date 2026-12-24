@@ -1338,7 +1338,7 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
   // #175 (#174): the script path each registry entry runs, so a stale entry
   // (a runtime folder that no longer exists) is reported, not counted as OK.
   const scriptOf = new Map<string, string[]>();
-  for (const [rel, host] of byFile) {
+  for (const [rel] of byFile) {
     let cfg: any;
     try {
       cfg = JSON.parse(fs.readFileSync(path.join(ws, ...rel.split("/")), "utf8"));
@@ -1350,9 +1350,9 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
       configured.add(name);
       const first = Array.isArray(servers[name]?.args) ? servers[name].args[0] : undefined;
       if (typeof first === "string") {
-        // The host's own workspace variable, the one the CLI writer put in the path.
-        const wsVar = host.mcpConfig?.workspaceVar ?? "${CLAUDE_PROJECT_DIR:-.}";
-        const resolved = first.split(wsVar).join(ws);
+        // The CLI writer starts the script path with the host's workspace
+        // variable (whatever form the host uses); it stands for this workspace.
+        const resolved = first.replace(/^\$\{[^}]*\}/, ws);
         if (path.isAbsolute(resolved) && !resolved.includes("${")) scriptOf.set(name, [...(scriptOf.get(name) ?? []), resolved]);
       }
     }
