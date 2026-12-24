@@ -1209,6 +1209,47 @@ export function gitLayout(ws: string): GitLayout | null {
   }
 }
 
+/**
+ * The real path of the policy project's clone (`project.path`). Null when the
+ * workspace names no project, the folder is not the top of a git repository,
+ * or its real path leaves the workspace (a link may not point the bridge at a
+ * checkout outside it).
+ */
+export function projectCheckout(ws: string): string | null {
+  const project = loadPolicy(ws).policy?.project;
+  if (!project) return null;
+  let root: string;
+  let dir: string;
+  try {
+    root = fs.realpathSync(ws);
+    dir = fs.realpathSync(path.join(ws, project.path));
+  } catch { return null; }
+  const rel = path.relative(root, dir);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  const layout = gitLayout(dir);
+  return layout && samePath(layout.main, dir) ? dir : null;
+}
+
+/**
+ * May this workspace take work for `repo`? The item's repo, the policy's
+ * project.repo and the clone's origin must be the same string: two spellings of
+ * one repository are refused rather than guessed to be equal.
+ */
+export function projectCheck(ws: string, repo: string): { ok: true; path: string } | { ok: false; reason: string } {
+  const project = loadPolicy(ws).policy?.project;
+  if (!project) return { ok: false, reason: "this workspace's policy.json names no project" };
+  if (repo !== project.repo) return { ok: false, reason: `repository ${repo} is not this workspace's project ${project.repo}` };
+  const dir = projectCheckout(ws);
+  if (!dir) return { ok: false, reason: `project.path ${project.path} is not a git clone inside the workspace` };
+  let origin = "";
+  try {
+    origin = execFileSync("git", ["-C", dir, "remote", "get-url", "origin"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+  } catch { /* no origin: it cannot match */ }
+  if (origin !== project.repo) return { ok: false, reason: `the clone's origin is ${origin || "not set"}, not ${project.repo}` };
+  return { ok: true, path: dir };
+}
+
 /** The absolute paths a text names, as written (trailing punctuation dropped). */
 function rawPaths(text: string): string[] {
   const out: string[] = [];
