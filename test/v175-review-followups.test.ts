@@ -188,19 +188,21 @@ describe("#175: registry servers (#174)", () => {
   it("a non-string mcpId in a manifest is ignored by the writer like doctor ignores it", () => {
     const ws = fixtureWs("reg-175-mcpid");
     seedRuntime(ws);
-    // A fake bridge HOME: this tree without node_modules/.git/tmp, its
-    // source-library manifest given a non-string mcpId (a malformed manifest).
+    // A fake bridge HOME: each top-level folder of this tree (not the tree
+    // itself, which fails when the test temp folder sits inside it) except
+    // node_modules, .git, tmp and test, with the source-library manifest given
+    // a non-string mcpId (a malformed manifest).
     const home = mkdtemp("reg-175-mcpid-home");
     const skipped = new Set(["node_modules", ".git", "tmp", "test"]);
-    fs.cpSync(root, home, {
-      recursive: true,
-      filter: (s: string) => {
-        if (s === root) return true;
-        const rel = path.relative(root, s);
-        if (rel.startsWith("..")) return false;
-        return !skipped.has(rel.split(path.sep)[0]);
-      },
-    });
+    for (const name of fs.readdirSync(root)) {
+      if (skipped.has(name)) continue;
+      fs.cpSync(path.join(root, name), path.join(home, name), { recursive: true, filter: (src: string) => !src.split(path.sep).includes("node_modules") });
+    }
+    // The copied code resolves its packages through node_modules: link them
+    // from the real tree (junctions on Windows need no admin rights).
+    for (const rel of ["node_modules", path.join("extension", "node_modules"), path.join("server", "node_modules")]) {
+      if (fs.existsSync(path.join(root, rel))) fs.symlinkSync(path.join(root, rel), path.join(home, rel), "junction");
+    }
     const manifestPath = path.join(home, "registry", "source-library", "manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest.mcpId = 123; // non-string: doctor ignores it; the writer must too
