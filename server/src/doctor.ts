@@ -1371,19 +1371,19 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
   const stale = wanted.flatMap((id: string) =>
     namesFor(id).flatMap((n: string) => (scriptOf.get(n) ?? []).filter((f) => !fs.existsSync(f)).map((f) => `${n} -> ${f}`)),
   );
-  if (stale.length > 0) {
-    return warn(
-      "registry-servers",
-      `registry server entr${stale.length === 1 ? "y points" : "ies point"} at a missing file: ${stale.join(", ")}`,
-      "run agent-bridge doctor --fix to rewrite the entry against the installed runtime",
-    );
-  }
   const missing = wanted.filter((id: string) => !namesFor(id).some((n: string) => configured.has(n)));
-  if (missing.length > 0) {
+  // Report both problems at once, so fixing a stale entry does not reveal a
+  // missing one afterwards.
+  const problems: string[] = [];
+  if (stale.length > 0) problems.push(`registry server entr${stale.length === 1 ? "y points" : "ies point"} at a missing file: ${stale.join(", ")}`);
+  if (missing.length > 0) problems.push(`profile registry server(s) not registered in any host MCP config: ${missing.join(", ")}`);
+  if (problems.length > 0) {
     return warn(
       "registry-servers",
-      `profile registry server(s) not registered in any host MCP config: ${missing.join(", ")}`,
-      "run agent-bridge init (or agent-bridge doctor --fix) to write the registry server entries into the host configs",
+      problems.join("; "),
+      stale.length > 0 && missing.length === 0
+        ? "run agent-bridge doctor --fix to rewrite the entry against the installed runtime"
+        : "run agent-bridge init (or agent-bridge doctor --fix) to write the registry server entries into the host configs",
     );
   }
   return ok("registry-servers", `${wanted.length} profile registry server(s) registered in the host MCP configs: ${wanted.join(", ")}`);

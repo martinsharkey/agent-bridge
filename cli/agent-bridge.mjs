@@ -951,7 +951,7 @@ const ALERT_SUBJECT = new RegExp(`^(${[...new Set(registryForSync(ws).hosts.map(
 // the CLI's ask/wait use ONE implementation, and every hold carries its
 // moment with a deadline (a killed waiter's leftover file never holds the
 // reply for ever).
-const holdReply = (seat, replyToId) => mb.holdReply(ws, seat, replyToId);
+const holdReply = (seat, replyToId, timeoutMs) => mb.holdReply(ws, seat, replyToId, timeoutMs);
 const releaseReply = (seat, replyToId) => mb.releaseReply(ws, seat, replyToId);
 // Is this reply still held by a LIVE, FRESH waiter? mb.isPidAlive rejects a
 // non-positive or non-integer pid, and mb.replyHeldFor also applies the hold
@@ -994,7 +994,7 @@ if (cmd === "ask") {
   const sent = mb.sendMessage(ws, me, a1, body(a2));
   // #140: this ask holds the reply to `sent` while it lives, so `watch` does
   // not double-report it (the waiter gets it; see heldReplyFilter above).
-  holdReply(me, sent.id);
+  holdReply(me, sent.id, timeoutMs);
   const deadline = Date.now() + timeoutMs;
   // #49: alerts print to stderr, each once; the wait itself never acks
   // anything (an acked reply would be lost to the filter below).
@@ -1034,7 +1034,7 @@ if (cmd === "ask") {
   }
   // #140: like ask, a wait holds the reply to the request it resumes, so a
   // running watch does not double-report what this process is about to get.
-  holdReply(me, a1);
+  holdReply(me, a1, timeoutMs);
   const deadline = Date.now() + timeoutMs;
   const r = await new Promise((resolve) => {
     const check = () => {
@@ -1399,6 +1399,7 @@ else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, r
 else if (cmd === "agents") out(explicitPeer ? await meshCallOrExit(explicitPeer, "list_agents", {}) : mb.listAgents(ws));
 else if (cmd === "transcript") out(explicitPeer ? await meshCallOrExit(explicitPeer, "transcript", { limit: Math.min(Number(a1 || 20), 200) }) : mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
+  mb.sweepWaiting(ws); // #175: holds left by killed waiters do not accumulate
   // #140: the filter is heldReplyFilter — ONE shared filter, the same one
   // `wake` uses, so the two commands can never disagree about what counts as
   // new work. A reply to an earlier request of ours counts as new work when no

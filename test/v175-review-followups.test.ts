@@ -102,6 +102,26 @@ describe("#175: reply holds (#140)", () => {
     assert.ok(removed.includes(file), `the sweep removed the past-deadline hold file (live pid), got ${removed.join(", ")}`);
   });
 
+  it("a hold records its waiter's timeout and expires with it, not after a week", () => {
+    const ws = tmpWs();
+    const file = mb.holdReply(ws, "claude", "timed-hold", 2000);
+    const rec = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.ok(typeof rec.expiresAt === "number", "the hold records an expiry");
+    assert.ok(rec.expiresAt - Date.now() <= 2000 + mb.HOLD_MARGIN_MS + 50, "the expiry is the timeout plus the margin");
+    assert.strictEqual(mb.replyHeldFor(ws, "claude", "timed-hold"), true, "held while the waiter's timeout runs");
+    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), expiresAt: Date.now() - 1 }));
+    assert.strictEqual(mb.replyHeldFor(ws, "claude", "timed-hold"), false, "a live pid does not hold past the waiter's own expiry");
+    assert.ok(mb.sweepWaiting(ws).includes(file), "the sweep removes it");
+  });
+
+  it("an MCP ask sweeps stale holds before it writes its own", async () => {
+    const ws = tmpWs();
+    const stale = mb.holdReply(ws, "claude", "old-hold", 1);
+    fs.writeFileSync(stale, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), expiresAt: Date.now() - 1 }));
+    await mb.ask(ws, "claude", "zoo", "work", 200);
+    assert.strictEqual(fs.existsSync(stale), false, "the stale hold file was swept by ask");
+  });
+
   it("a live, fresh hold survives the sweep", () => {
     const ws = tmpWs();
     const file = mb.holdReply(ws, "claude", "live-hold");
@@ -166,6 +186,22 @@ describe("#175: registry servers (#174)", () => {
     assert.ok(check, "a registry-servers check exists");
     assert.strictEqual(check.status, "WARN", `WARN on a missing runtime path, got ${check.status}: ${check.detail}`);
     assert.match(check.detail, /0\.0\.0-does-not-exist|missing/, "the WARN names the missing path");
+  });
+
+  it("doctor reports a stale entry and a missing registration together", () => {
+    const ws = fixtureWs("reg-175-both");
+    const version = seedRuntime(ws);
+    fs.writeFileSync(path.join(ws, ".workspace-profile.json"), JSON.stringify({ registry: [{ id: "source-library", roots: ["corpus"] }, "no-such-registry-server"] }));
+    assert.strictEqual(spawnSyncOk(cli, ["init", ws, "--hosts", "claude-code"]), 0, "init succeeded");
+    const file = path.join(ws, ".mcp.json");
+    const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    const entry = (cfg.mcpServers ?? cfg.servers)["source-library"];
+    entry.args = entry.args.map((a: string) => String(a).replace(`/runtime/${version}/`, "/runtime/0.0.0-does-not-exist/"));
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
+    const check = runDoctor(ws, { repo: root, workspaceFolders: [ws] }).checks.find((c) => c.name === "registry-servers")!;
+    assert.strictEqual(check.status, "WARN");
+    assert.match(check.detail, /missing file/, "names the stale entry");
+    assert.match(check.detail, /not registered[^;]*no-such-registry-server/, "names the missing registration too");
   });
 
   it("doctor --fix survives a host config with invalid JSON (no unhandled rejection)", { timeout: 60000 }, async () => {

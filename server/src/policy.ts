@@ -135,7 +135,9 @@ export interface Policy {
    * cannot act on the request — it only folds or interrupts the work. A seat
    * listed here as "off" reads its inbox on its own schedule: the doorbell
    * never rings it (no new task, no listener start, no ack on its behalf).
-   * Absent or "on": today's behaviour. Default "on".
+   * Absent or "on": today's behaviour. Default "on". Today only the Bob
+   * listener path reads this setting; "off" on any other seat is accepted but
+   * has no effect.
    */
   doorbell?: Record<string, "on" | "off">;
 }

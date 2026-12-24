@@ -962,11 +962,17 @@ export function waitingDir(ws: string, seat: string): string {
 export const HOLD_DEADLINE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Record that THIS process holds the reply to `replyToId` for `seat`. Atomic (tmp file, then rename): a reader never sees a half-written hold. */
-export function holdReply(ws: string, seat: string, replyToId: string): string {
+/** A hold lasts its waiter's own timeout plus this margin (#175 review). */
+export const HOLD_MARGIN_MS = 60_000;
+
+export function holdReply(ws: string, seat: string, replyToId: string, timeoutMs?: number): string {
   const file = path.join(waitingDir(ws, seat), `${replyToId}.json`);
   fs.mkdirSync(waitingDir(ws, seat), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  // The hold expires at the waiter's own timeout plus a small margin, so a
+  // killed waiter whose pid is reused holds the reply for minutes, not days.
+  const expiresAt = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Date.now() + timeoutMs + HOLD_MARGIN_MS : undefined;
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(expiresAt ? { expiresAt } : {}) }));
   try {
     fs.renameSync(tmp, file);
   } catch (e) {
@@ -989,13 +995,15 @@ export function releaseReply(ws: string, seat: string, replyToId: string): void 
  * not a hold (fail open: the reply counts as unheld).
  */
 export function replyHeldFor(ws: string, seat: string, replyToId: string): boolean {
-  let h: { pid?: unknown; at?: unknown };
+  let h: { pid?: unknown; at?: unknown; expiresAt?: unknown };
   try {
     h = JSON.parse(fs.readFileSync(path.join(waitingDir(ws, seat), `${replyToId}.json`), "utf8"));
   } catch {
     return false; // not held (or unreadable): no live waiter
   }
   if (typeof h.pid !== "number" || !isPidAlive(h.pid)) return false;
+  // A hold that recorded its waiter's timeout expires with it.
+  if (typeof h.expiresAt === "number") return Date.now() < h.expiresAt;
   const at = typeof h.at === "string" ? Date.parse(h.at) : NaN;
   if (!Number.isFinite(at)) return false; // no recorded moment: fail open
   return Date.now() - at < HOLD_DEADLINE_MS;
@@ -1088,7 +1096,8 @@ export async function ask(
   // hold the CLI's ask/wait records — so a CLI `watch` on the same seat does
   // not double-report what this ask is about to receive. Released on every
   // exit path (reply or timeout) through the finally below.
-  holdReply(ws, from, sent.id);
+  sweepWaiting(ws); // stale holds from killed waiters go before a new one is written
+  holdReply(ws, from, sent.id, timeoutMs);
   try {
     // #41: a reply matches when it is from the addressee, OR from the bridge
     // itself (a bridge-generated CANCELLED reply, which is no longer signed as
