@@ -122,9 +122,16 @@ describe("#175: reply holds (#140)", () => {
     assert.strictEqual(fs.existsSync(stale), false, "the stale hold file was swept by ask");
   });
 
+  it("a hold with no finite timeout is refused", () => {
+    const ws = tmpWs();
+    assert.throws(() => mb.holdReply(ws, "claude", "no-timeout", Number.POSITIVE_INFINITY), /finite/);
+    assert.throws(() => mb.holdReply(ws, "claude", "no-timeout", Number.NaN), /finite/);
+    assert.throws(() => (mb.holdReply as any)(ws, "claude", "no-timeout"), /finite/);
+  });
+
   it("a live, fresh hold survives the sweep", () => {
     const ws = tmpWs();
-    const file = mb.holdReply(ws, "claude", "live-hold");
+    const file = mb.holdReply(ws, "claude", "live-hold", 60_000);
     assert.ok(fs.existsSync(file), "the hold file exists");
     assert.strictEqual(mb.replyHeldFor(ws, "claude", "live-hold"), true, "our own live pid holds the reply");
     const removed = mb.sweepWaiting(ws);

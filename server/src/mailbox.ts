@@ -959,20 +959,23 @@ export function waitingDir(ws: string, seat: string): string {
 }
 
 /** #175: a hold file's maximum age before the sweep removes it (7 days). */
+/** Only for hold files written before holds recorded an expiry. New holds always carry one. */
 export const HOLD_DEADLINE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Record that THIS process holds the reply to `replyToId` for `seat`. Atomic (tmp file, then rename): a reader never sees a half-written hold. */
 /** A hold lasts its waiter's own timeout plus this margin (#175 review). */
 export const HOLD_MARGIN_MS = 60_000;
 
-export function holdReply(ws: string, seat: string, replyToId: string, timeoutMs?: number): string {
+export function holdReply(ws: string, seat: string, replyToId: string, timeoutMs: number): string {
+  // A hold with no finite timeout would last the legacy 7 days; refuse it (#175 review).
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("holdReply needs a finite, positive timeoutMs");
   const file = path.join(waitingDir(ws, seat), `${replyToId}.json`);
   fs.mkdirSync(waitingDir(ws, seat), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   // The hold expires at the waiter's own timeout plus a small margin, so a
   // killed waiter whose pid is reused holds the reply for minutes, not days.
-  const expiresAt = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Date.now() + timeoutMs + HOLD_MARGIN_MS : undefined;
-  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), ...(expiresAt ? { expiresAt } : {}) }));
+  const expiresAt = Date.now() + timeoutMs + HOLD_MARGIN_MS;
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), expiresAt }));
   try {
     fs.renameSync(tmp, file);
   } catch (e) {
