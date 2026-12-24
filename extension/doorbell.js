@@ -2715,6 +2715,9 @@ async function startBobDoorbell(A, host, { ws, mb, policy, out }) {
   A.timers.push(it);
   const bell = bobWake.makeBobDoorbell({
     api, ws, seat, mb, log, wake,
+    // #201: per-seat doorbell setting — "off" means the seat reads its inbox
+    // on its own schedule and is never rung.
+    doorbell: policy?.doorbell?.[seat],
     workspaceFolder: folder,
     youAre: () => `${mb.describeSeat(mb.listAgents(ws).find((a) => a.name === seat) || { name: seat })} ${mb.seatRule(seat)}`,
     instructions: () => mb.workerInstructions(policy, seat),

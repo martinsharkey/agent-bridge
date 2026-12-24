@@ -129,6 +129,17 @@ export interface Policy {
    * by the human or the policy lead editing policy.json.
    */
   grants?: Grant[];
+  /**
+   * #201: per-seat doorbell setting. The doorbell expects a seat like Bob to
+   * sit in listener mode; when the seat works in Agent mode a listener task
+   * cannot act on the request — it only folds or interrupts the work. A seat
+   * listed here as "off" reads its inbox on its own schedule: the doorbell
+   * never rings it (no new task, no listener start, no ack on its behalf).
+   * Absent or "on": today's behaviour. Default "on". Today only the Bob
+   * listener path reads this setting; "off" on any other seat is accepted but
+   * has no effect.
+   */
+  doorbell?: Record<string, "on" | "off">;
 }
 
 /** v0.7.15 D: one delegated capability. */
@@ -163,7 +174,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants", "doorbell"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -334,6 +345,18 @@ export function validatePolicy(raw: unknown): Policy {
       grants.push(g as unknown as Grant);
     }
     out.grants = grants;
+  }
+  if (p.doorbell !== undefined) {
+    // #201: per-seat doorbell setting. "off" means the seat reads its inbox
+    // on its own schedule and the doorbell never rings it.
+    if (typeof p.doorbell !== "object" || p.doorbell === null || Array.isArray(p.doorbell)) throw new Error("doorbell must be an object of seat -> \"on\" | \"off\"");
+    const doorbell: Record<string, "on" | "off"> = {};
+    for (const [seat, value] of Object.entries(p.doorbell as Record<string, unknown>)) {
+      if (!SEAT_RE.test(seat)) throw new Error(`doorbell seat "${seat}" is not a valid seat name (lowercase letters, digits, dashes; max 32)`);
+      if (value !== "on" && value !== "off") throw new Error(`doorbell["${seat}"] must be "on" or "off"`);
+      doorbell[seat] = value;
+    }
+    out.doorbell = doorbell;
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {

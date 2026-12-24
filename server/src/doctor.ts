@@ -1335,6 +1335,9 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
     if (!byFile.has(h.mcpConfig.path)) byFile.set(h.mcpConfig.path, h);
   }
   const configured = new Set<string>();
+  // #175 (#174): the script path each registry entry runs, so a stale entry
+  // (a runtime folder that no longer exists) is reported, not counted as OK.
+  const scriptOf = new Map<string, string[]>();
   for (const [rel] of byFile) {
     let cfg: any;
     try {
@@ -1343,7 +1346,16 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
       continue; // absent or unreadable: not configured there
     }
     const servers = cfg?.servers ?? cfg?.mcpServers ?? {};
-    for (const name of Object.keys(servers)) configured.add(name);
+    for (const name of Object.keys(servers)) {
+      configured.add(name);
+      const first = Array.isArray(servers[name]?.args) ? servers[name].args[0] : undefined;
+      if (typeof first === "string") {
+        // The CLI writer starts the script path with the host's workspace
+        // variable (whatever form the host uses); it stands for this workspace.
+        const resolved = first.replace(/^\$\{[^}]*\}/, ws);
+        if (path.isAbsolute(resolved) && !resolved.includes("${")) scriptOf.set(name, [...(scriptOf.get(name) ?? []), resolved]);
+      }
+    }
   }
   // A manifest's mcpId overrides its id (the CLI writer's rule); read each
   // manifest from the bridge root (the shipped registry).
@@ -1356,12 +1368,22 @@ export function checkRegistryServers(ws: string, root?: string): CheckResult {
       return [id]; // unknown registry id: checked under the profile's own name
     }
   };
+  const stale = wanted.flatMap((id: string) =>
+    namesFor(id).flatMap((n: string) => (scriptOf.get(n) ?? []).filter((f) => !fs.existsSync(f)).map((f) => `${n} -> ${f}`)),
+  );
   const missing = wanted.filter((id: string) => !namesFor(id).some((n: string) => configured.has(n)));
-  if (missing.length > 0) {
+  // Report both problems at once, so fixing a stale entry does not reveal a
+  // missing one afterwards.
+  const problems: string[] = [];
+  if (stale.length > 0) problems.push(`registry server entr${stale.length === 1 ? "y points" : "ies point"} at a missing file: ${stale.join(", ")}`);
+  if (missing.length > 0) problems.push(`profile registry server(s) not registered in any host MCP config: ${missing.join(", ")}`);
+  if (problems.length > 0) {
     return warn(
       "registry-servers",
-      `profile registry server(s) not registered in any host MCP config: ${missing.join(", ")}`,
-      "run agent-bridge init (or agent-bridge doctor --fix) to write the registry server entries into the host configs",
+      problems.join("; "),
+      stale.length > 0 && missing.length === 0
+        ? "run agent-bridge doctor --fix to rewrite the entry against the installed runtime"
+        : "run agent-bridge init (or agent-bridge doctor --fix) to write the registry server entries into the host configs",
     );
   }
   return ok("registry-servers", `${wanted.length} profile registry server(s) registered in the host MCP configs: ${wanted.join(", ")}`);

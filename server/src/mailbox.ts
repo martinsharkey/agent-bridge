@@ -943,6 +943,111 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
  * them), or with [] after `timeoutMs`. Wakes on fs.watch events, with a 1 s
  * polling fallback.
  */
+// --- #175: the reply-hold file, shared by the CLI's ask/wait and the MCP ask ---
+// The CLI's holdReply (#140) lived only in cli/agent-bridge.mjs, so an MCP
+// `ask` (mailbox.ask, the server's own process) held nothing: while it waited,
+// a CLI `watch` on the same seat could double-report the reply (#175). The
+// hold now lives here, once, and every waiter uses it. The file records its
+// pid AND its moment (`at`): a killed waiter leaves the file behind, and pid
+// reuse (likely on Windows) would hold the reply for ever — so a hold older
+// than the deadline is not a hold either, and sweepWaiting removes the stale
+// files nothing else reads.
+
+/** Where a seat's reply holds live: <ws>/.agent-bridge/waiting/<seat>/. */
+export function waitingDir(ws: string, seat: string): string {
+  return path.join(ws, ".agent-bridge", "waiting", seat);
+}
+
+/** #175: a hold file's maximum age before the sweep removes it (7 days). */
+/** Only for hold files written before holds recorded an expiry. New holds always carry one. */
+export const HOLD_DEADLINE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Record that THIS process holds the reply to `replyToId` for `seat`. Atomic (tmp file, then rename): a reader never sees a half-written hold. */
+/** A hold lasts its waiter's own timeout plus this margin (#175 review). */
+export const HOLD_MARGIN_MS = 60_000;
+
+export function holdReply(ws: string, seat: string, replyToId: string, timeoutMs: number): string {
+  // A hold with no finite timeout would last the legacy 7 days; refuse it (#175 review).
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("holdReply needs a finite, positive timeoutMs");
+  const file = path.join(waitingDir(ws, seat), `${replyToId}.json`);
+  fs.mkdirSync(waitingDir(ws, seat), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  // The hold expires at the waiter's own timeout plus a small margin, so a
+  // killed waiter whose pid is reused holds the reply for minutes, not days.
+  const expiresAt = Date.now() + timeoutMs + HOLD_MARGIN_MS;
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), expiresAt }));
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    throw e;
+  }
+  return file;
+}
+
+/** Remove a hold (the waiter returned: reply, timeout, or error). */
+export function releaseReply(ws: string, seat: string, replyToId: string): void {
+  try { fs.unlinkSync(path.join(waitingDir(ws, seat), `${replyToId}.json`)); } catch { /* not held */ }
+}
+
+/**
+ * Is this reply still held by a LIVE, FRESH waiter? A hold counts only when
+ * its pid is alive (isPidAlive rejects a non-positive or non-integer pid) AND
+ * its `at` is within HOLD_DEADLINE_MS — the killed-waiter and pid-reuse cases
+ * the review named. A missing, unreadable, half-written or malformed file is
+ * not a hold (fail open: the reply counts as unheld).
+ */
+export function replyHeldFor(ws: string, seat: string, replyToId: string): boolean {
+  let h: { pid?: unknown; at?: unknown; expiresAt?: unknown };
+  try {
+    h = JSON.parse(fs.readFileSync(path.join(waitingDir(ws, seat), `${replyToId}.json`), "utf8"));
+  } catch {
+    return false; // not held (or unreadable): no live waiter
+  }
+  if (typeof h.pid !== "number" || !isPidAlive(h.pid)) return false;
+  // A hold that recorded its waiter's timeout expires with it.
+  if (typeof h.expiresAt === "number") return Date.now() < h.expiresAt;
+  const at = typeof h.at === "string" ? Date.parse(h.at) : NaN;
+  if (!Number.isFinite(at)) return false; // no recorded moment: fail open
+  return Date.now() - at < HOLD_DEADLINE_MS;
+}
+
+/**
+ * Remove every hold file under .agent-bridge/waiting/ that no longer counts:
+ * a dead pid, a missing/invalid `at`, or a moment past the deadline. Nothing
+ * else read these files' `at` before (#175), so they accumulated for ever.
+ * Returns the removed file paths (empty when nothing was stale). A directory
+ * that cannot be read is left alone (never fatal).
+ */
+export function sweepWaiting(ws: string): string[] {
+  const removed: string[] = [];
+  let seats: string[];
+  try {
+    seats = fs.readdirSync(path.join(ws, ".agent-bridge", "waiting"));
+  } catch {
+    return removed;
+  }
+  for (const seat of seats) {
+    let files: string[];
+    try {
+      files = fs.readdirSync(path.join(ws, ".agent-bridge", "waiting", seat));
+    } catch {
+      continue;
+    }
+    for (const name of files) {
+      const file = path.join(ws, ".agent-bridge", "waiting", seat, name);
+      // The hold key is the file name without .json; a reply held for that
+      // key still counts only while replyHeldFor says so.
+      const key = name.endsWith(".json") ? name.slice(0, -".json".length) : null;
+      if (!key) continue;
+      if (replyHeldFor(ws, seat, key)) continue;
+      try { fs.unlinkSync(file); } catch { /* gone */ }
+      removed.push(file);
+    }
+  }
+  return removed;
+}
+
 export function waitForMessages(
   ws: string,
   agent: string,
@@ -990,11 +1095,21 @@ export async function ask(
   if (to === "*") throw new Error("ask needs a single recipient, not a broadcast");
   const sent = sendMessage(ws, from, to, body, { subject, needs });
   if (sent.refusal) return { sent, reply: sent, refused: true as const };
-  // #41: a reply matches when it is from the addressee, OR from the bridge
-  // itself (a bridge-generated CANCELLED reply, which is no longer signed as
-  // the recipient seat). Either resolves the wait.
-  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
-  return { sent, reply: replies[0] ?? null };
+  // #175: the MCP ask holds the reply to `sent` while it waits — the same
+  // hold the CLI's ask/wait records — so a CLI `watch` on the same seat does
+  // not double-report what this ask is about to receive. Released on every
+  // exit path (reply or timeout) through the finally below.
+  sweepWaiting(ws); // stale holds from killed waiters go before a new one is written
+  holdReply(ws, from, sent.id, timeoutMs);
+  try {
+    // #41: a reply matches when it is from the addressee, OR from the bridge
+    // itself (a bridge-generated CANCELLED reply, which is no longer signed as
+    // the recipient seat). Either resolves the wait.
+    const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
+    return { sent, reply: replies[0] ?? null };
+  } finally {
+    releaseReply(ws, from, sent.id); // #175: no longer holding it
+  }
 }
 
 export function replyTo(ws: string, from: string, messageId: string, body: string, outcome: "done" | "abandoned" = "done"): Message {
