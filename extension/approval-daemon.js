@@ -132,6 +132,16 @@ function judgeSingle(ctx, command) {
   if (/\bgit\s+(push|merge|rebase|reset|clean|stash|restore)\b/.test(lower)) {
     return { action: "reject", rule: "forbidden-action:git-write" };
   }
+  // PR #224 review: a path the judge cannot resolve itself must never pass
+  // confinement. `~`, `$VAR`, `$(...)` and backticks are expanded by the shell
+  // AFTER this check, so resolving them against the worktree would approve a
+  // path that points elsewhere. Same for a newline, a background `&` or a pipe
+  // into a shell, which start a second command this scan never sees. Queue them
+  // for triage; `cd` with no target or `cd -` moves the base folder somewhere
+  // the judge cannot know, so it queues too.
+  if (/\$|`|[\r\n]|(^|[^&>|])&(?![&>])|\|\s*(sh|bash|zsh|eval|source)\b/.test(cmd) || /(^|[\s"'=:])~/.test(cmd) || /^cd(\s+-?\s*)?$/.test(cmd.trim())) {
+    return { action: "queue", rule: "unexpanded-path" };
+  }
   // Shell constructs the judge does not classify: multi-statement lines,
   // loops, pipes into redirects — queue for the owner's triage, never guess.
   // This comes BEFORE confinement: a command the judge cannot classify must
