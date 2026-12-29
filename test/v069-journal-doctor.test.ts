@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 // #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
 import { mkdtemp } from "./helpers/temp-dir.js";
+import { failAppends } from "./helpers/fail-append.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const journalMod = await import(pathToFileURL(path.join(root, "server", "src", "journal.ts")).href);
@@ -31,12 +32,11 @@ describe("v0.6.9 Part 1: doctor reports journal write failures", () => {
     const w = ws();
     const okEntry = appendJournal(w, "zoo", { kind: "goal", task: "t1", text: "goal", source: "bridge" });
     assert.ok(okEntry, "the healthy append works");
-    // The failure route: a read-only journal file. appendFileSync opens with
-    // 'a', which needs write permission — chmod 0444 makes it EACCES.
+    // The failure route: the append to the journal file throws EACCES.
     const file = journalFile(w, "zoo");
-    fs.chmodSync(file, 0o444);
+    const restore = failAppends(file);
     const failed = appendJournal(w, "zoo", { kind: "step", task: "t1", text: "nope", source: "agent" });
-    fs.chmodSync(file, 0o644); // restore before any read
+    restore(); // restore before any read
     assert.strictEqual(failed, null, "a failed append returns null (the action proceeds; spec §8)");
     assert.strictEqual(verifyJournal(w, "zoo").ok, true, "the journal itself is still whole");
     // The failure was recorded, with seat, time and error.
@@ -66,10 +66,10 @@ describe("v0.6.9 Part 1: doctor reports journal write failures", () => {
     const file = journalFile(w, "zoo");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "");
-    fs.chmodSync(file, 0o444);
+    const restore = failAppends(file);
     appendJournal(w, "zoo", { kind: "step", task: "t", text: "one", source: "agent" });
     appendJournal(w, "zoo", { kind: "step", task: "t", text: "two", source: "agent" });
-    fs.chmodSync(file, 0o644);
+    restore();
     const failures = fs.readFileSync(journalWriteFailuresFile(w), "utf8").trim().split("\n").map((l: string) => JSON.parse(l));
     assert.strictEqual(failures.length, 2, "both failures recorded");
     const r = checkJournals(w);
