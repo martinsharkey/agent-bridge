@@ -442,7 +442,7 @@ async function start(ctx) {
   // A window that attached to no workspace (or an ambiguous one) still runs
   // the updater: that window is the one most in need of a fix (#57).
   if (!ws) {
-    startUpdater(A, context, { ws: null, doorbells: [], mb, attachNote });
+    startUpdater(A, context, { ws: null, doorbells: [], mb, hostsMod, attachNote });
     return;
   }
 
@@ -520,7 +520,7 @@ async function start(ctx) {
       "No roo-family agent extension found. Known from the registry: " +
         knownIds.join(", ") + `. Add the agent's entry to hosts/registry.json or the workspace policy (see README "Adding a compatible agent").`
     );
-    startUpdater(A, context, { ws, doorbells: [], mb, attachNote: "no agent extension with a task API found in this window" });
+    startUpdater(A, context, { ws, doorbells: [], mb, hostsMod, attachNote: "no agent extension with a task API found in this window" });
     return;
   }
   for (const m of matched) out.appendLine(`Using agent extension: ${m.id} (host ${m.host.id}, seat ${m.host.defaultSeat})`);
@@ -944,7 +944,6 @@ async function start(ctx) {
       return { requestId: saved.msgId, taskId: saved.taskId, ...(ageMinutes !== undefined ? { ageMinutes } : {}), ...(lastProgressMinutesAgo !== undefined ? { lastProgressMinutesAgo } : {}) };
     }
     const approvalFile = path.join(ws, ".agent-bridge", `approval-${SEAT}.json`);
-  let bobWakeSnapshot = () => undefined;
     const decisionFile = path.join(ws, ".agent-bridge", `decision-${SEAT}.json`);
     // v0.7.1 #88 (a): the lead's reload instruction. Authority was checked on
     // the mailbox side (policy lead / human seat, audited); here the doorbell
@@ -1854,6 +1853,7 @@ async function start(ctx) {
                 } catch (e) {
                   log(`cancelCurrentTask failed: ${e && e.message ? e.message : e}`);
                 }
+                const done = current;
                 current = null;
                 clearInflight();
                 if (done) deleteEnvelope(done.msg.id); // #151: cancelled is terminal
@@ -2398,7 +2398,7 @@ async function start(ctx) {
       restoreInflight,
       handoverOut,
       beat: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}), ...(host.api === "bob-api" ? { wakeState: bobDoorbellSnapshot() } : {}) }); }
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); }
         catch (e) { log(`heartbeat failed: ${e && e.message ? e.message : e}`); }
         // #84 part 2: the doorbell's OWN heartbeat, separate from the MCP seat
         // record — the extension host's pid, this window (vscode.env.sessionId,
@@ -2410,7 +2410,7 @@ async function start(ctx) {
       },
       inboxState,
       announce: () => {
-        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}), ...(host.api === "bob-api" ? { wakeState: bobWakeSnapshot() } : {}) }); } catch {}
+        try { mb.heartbeat(ws, SEAT, { ...refreshIdentity(), beatEveryMs: BEAT_MS, inbox: inboxState(), ...(inflightInfo() ? { inflight: inflightInfo() } : {}) }); } catch {}
         try {
           mb.sendMessage(ws, SEAT, "*", `BRIDGE UP: ${product} (seat ${SEAT}) is reachable via agent-bridge in this workspace. Use ask/send to '${SEAT}'.`, { subject: "bridge-up" });
         } catch (e) { log(`announce failed: ${e.message}`); }
@@ -2437,7 +2437,7 @@ async function start(ctx) {
     };
   }
 
-  startUpdater(A, context, { ws, doorbells, mb });
+  startUpdater(A, context, { ws, doorbells, mb, hostsMod });
 
   A.subs.push(
     registerCommandOnce(A, "agentBridge.status", () => {
@@ -2520,7 +2520,7 @@ const BEAT_MS = Number(process.env.AGENT_BRIDGE_BEAT_MS || 5000);
 // #57: started on every activation path, including a window that attaches to
 // no workspace (none configured, or ambiguous). With no mailbox it broadcasts
 // nothing and records why in its state file.
-function startUpdater(A, context, { ws, doorbells, mb, attachNote }) {
+function startUpdater(A, context, { ws, doorbells, mb, hostsMod, attachNote }) {
   const out = A.ctx.out;
   const attached = Boolean(ws) && doorbells.length > 0;
   const { Updater, defaultHome, runtimeHome } = require("./updater.js");
@@ -2740,7 +2740,6 @@ async function startBobDoorbell(A, host, { ws, mb, policy, out }) {
     },
     notify: (t) => { try { vscode.window.showInformationMessage(t); } catch {} },
   });
-  bobWakeSnapshot = () => bell.snapshot();
   log(`bob doorbell: ${ext.id} ${ext.packageJSON?.version ?? ""} for seat ${seat}, delivery ${wake.delivery} (fallback ${wake.fallback})`);
   let busy = false;
   const t = setInterval(async () => {
