@@ -51,6 +51,83 @@ export function loadDaemonConfig(root) {
   return { ...defaults, ...(committed ?? {}), ...(local ?? {}) };
 }
 
+// What the daemon may approve without a person. It answers as the owner, so
+// this is a list of what is known to be safe, not of what is known to be bad:
+// anything else waits in the triage queue. Test runs are on the list because
+// workers cannot work without them; they do run the project's own code. The
+// owner adds exact commands with `approvedCommands` in approval-daemon.json.
+const SAFE_PROGRAMS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "echo", "cd", "stat", "diff", "sort", "uniq", "cut", "nl", "true", "find"]);
+const SAFE_GIT = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "blame"]);
+/** Options that turn a reading command into one that writes or runs something. */
+const BAD_OPTIONS = {
+  find: /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/,
+  sort: /^(-[a-zA-Z]*o|--output|--compress-program)/,
+  rg: /^--(pre|hostname-bin)/,
+  git: /^(--output|--ext-diff|--textconv|--open-files-in-pager|-O)/,
+};
+/** Folders and files that configure agents, hooks or approval itself. */
+const PROTECTED = /(^|\/)(\.git|\.agent-bridge|\.roo|\.kilo|\.claude|\.vscode|\.husky)(\/|$)|(^|\/)(kilo\.jsonc?|\.roomodes)$/i;
+/** Is `p`, seen from the worktree, inside one of them? */
+const isProtected = (p, ctx) => {
+  const root = ctx.worktree ?? ".";
+  return PROTECTED.test(path.relative(root, path.resolve(ctx.cwd ?? root, String(p))).replace(/\\/g, "/"));
+};
+
+/**
+ * Split a command into pipeline parts of plain words, plus the files it
+ * redirects into. Returns null for any spelling the daemon cannot read with
+ * certainty (the shell would see different text from the path check).
+ */
+function parseSimple(cmd) {
+  const parts = [[]];
+  const writes = [];
+  const re = /\s*(?:(2>&1)(?=\s|\||$)|([012]?>>?)\s*([^\s|<>"'(){}\\]+)|(\|)|((?:[^\s|<>"'(){}]*=)?(?:"[^"]*"|'[^']*'))(?=\s|\||$)|([^\s|<>"'(){}]+)(?=\s|[|<>]|$))/y;
+  let at = 0;
+  const text = cmd.trim();
+  while (at < text.length) {
+    re.lastIndex = at;
+    const m = re.exec(text);
+    if (!m) return null;
+    at = re.lastIndex;
+    if (m[2]) { if (m[3] !== "/dev/null") writes.push(m[3]); }
+    else if (m[4]) parts.push([]);
+    else if (m[5]) parts.at(-1).push(m[5].replace(/^([^"']*)["'](.*)["']$/s, "$1$2"));
+    else if (m[6]) {
+      // Backslash escapes and globs that can match ".." change the path.
+      if ((process.platform !== "win32" && m[6].includes("\\")) || /(^|\/)\.[^/]*[*?[]/.test(m[6])) return null;
+      parts.at(-1).push(m[6]);
+    }
+  }
+  return parts.every((p) => p.length > 0) ? { parts, writes } : null;
+}
+
+function safePart([program, ...args], cfg, words) {
+  if ((cfg.approvedCommands ?? []).includes(words)) return true;
+  const bad = BAD_OPTIONS[program];
+  if (bad && args.some((a) => bad.test(a))) return false;
+  if (SAFE_PROGRAMS.has(program)) return program !== "uniq" || args.filter((a) => !a.startsWith("-")).length <= 1;
+  if (program === "git") {
+    if (args[0] === "branch") return args.length === 2 && ["--show-current", "--list"].includes(args[1]);
+    return SAFE_GIT.has(args[0]);
+  }
+  const plain = (list) => list.every((a) => !a.startsWith("-"));
+  if (program === "npm") {
+    const rest = args[0] === "test" ? args.slice(1) : args[0] === "run" && /^test(:[\w-]+)?$/.test(args[1] ?? "") ? args.slice(2) : null;
+    return rest !== null && plain(rest[0] === "--" ? rest.slice(1) : rest);
+  }
+  if (program === "npx") return args[0] === "tsx" && args[1] === "--test" && plain(args.slice(2));
+  if (program === "node") return (args[0] === "--test" || args[0] === "scripts/run-tests.mjs") && plain(args.slice(1));
+  return false;
+}
+
+function onSafeList(cmd, cfg, ctx) {
+  // An exact command the owner listed, taken whole.
+  if ((cfg.approvedCommands ?? []).includes(cmd.trim())) return true;
+  const parsed = parseSimple(cmd);
+  if (!parsed || parsed.writes.some((w) => isProtected(w, ctx))) return false;
+  return parsed.parts.every((p) => safePart(p, cfg, p.join(" ")));
+}
+
 /** Is `p` inside `root` (or an allowed root)? Absolute containment, no
  * lexical tricks: both sides resolved, and `..` cannot escape because the
  * RESOLVED path is compared. */
@@ -88,7 +165,7 @@ function extractPaths(command, roots = []) {
   }
   // Redirect targets.
   // `2>&1` duplicates a descriptor; its `&1` is not a file.
-  for (const m of rest.matchAll(/>\s*(\S+)/g)) if (!m[1].startsWith("&")) out.push(m[1]);
+  for (const m of rest.matchAll(/>\s*(\S+)/g)) if (!m[1].startsWith("&") && m[1] !== "/dev/null") out.push(m[1]);
   // Quoted paths (checked whole, so a quoted path with spaces stays one path).
   for (const m of rest.matchAll(/"([^"]+)"/g)) out.push(m[1]);
   for (const m of rest.matchAll(/'([^']+)'/g)) out.push(m[1]);
@@ -160,6 +237,7 @@ function judgeSingle(ctx, command) {
       return { action: "reject", rule: `path-outside-confinement:${p}` };
     }
   }
+  if (!onSafeList(cmd, cfg, ctx)) return { action: "queue", rule: "not-on-safe-list" };
   return { action: "approve", rule: "confinement" };
 }
 
@@ -310,6 +388,9 @@ export function judgePrompt(ctx, body) {
   if (!tool || typeof tool.tool !== "string" || !PATH_TOOLS.has(tool.tool)) return { action: "queue", rule: "odd-shape" };
   const paths = [tool.path, tool.content].filter((v) => typeof v === "string" && v !== "" && (v.startsWith("/") || v.startsWith(".") || v.includes("/")));
   if (typeof tool.path !== "string") return { action: "queue", rule: "odd-shape" };
+  if (!["readFile", "listFilesTopLevel", "listFilesRecursive", "searchFiles", "listCodeDefinitionNames"].includes(tool.tool) && isProtected(tool.path, ctx)) {
+    return { action: "queue", rule: "protected-path" };
+  }
   for (const p of paths) {
     if (!p.startsWith("/") && tool.tool !== "searchFiles" && p === tool.content) continue; // content may be file text, not a path
     if (p.startsWith("/") || p === tool.path) {
