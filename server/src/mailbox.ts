@@ -20,7 +20,7 @@ import * as crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { loadPolicy, handleFor, refusedNeed, outsideWorkspacePath, commandsHash } from "./policy.js";
 import { requireInitialised, discoverInitialised } from "./workspace.js";
-export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, type Policy, type ApprovedCommands } from "./policy.js";
+export { handleFor, loadPolicy, workerInstructions, commandsHash, recordedHosts, loadApprovedCommands, effectiveCommands, refusedAllowEntry, RULEBOOK_SHA256, outsideWorkspacePath, type Policy, type ApprovedCommands } from "./policy.js";
 // v0.7.0 Task 2: the bridge journals its own events (goal/done/abandoned).
 // Task 6: the doorbell also resumes through these copies.
 import { appendJournal, redact } from "./journal.js";
