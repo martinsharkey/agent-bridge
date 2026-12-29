@@ -25,5 +25,16 @@ export function seedRuntime(ws: string, version = JSON.parse(fs.readFileSync(pat
   fs.writeFileSync(path.join(runtime, "package.json"), JSON.stringify({ name: "agent-bridge", version }));
   fs.writeFileSync(path.join(runtime, "server", "build", "index.js"), "");
   fs.copyFileSync(path.join(root, "cli", "agent-bridge.mjs"), path.join(runtime, "cli", "agent-bridge.mjs"));
+  // #175: doctor flags a registry entry whose script is missing, so the seeded
+  // runtime carries an empty script for every shipped registry server.
+  const registry = path.join(root, "registry");
+  for (const id of fs.existsSync(registry) ? fs.readdirSync(registry) : []) {
+    try {
+      const source = JSON.parse(fs.readFileSync(path.join(registry, id, "manifest.json"), "utf8")).source;
+      if (typeof source !== "string" || !source) continue;
+      fs.mkdirSync(path.dirname(path.join(runtime, source)), { recursive: true });
+      fs.writeFileSync(path.join(runtime, source), "");
+    } catch { /* a registry folder without a readable manifest has no script to seed */ }
+  }
   return version;
 }
