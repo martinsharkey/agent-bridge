@@ -81,6 +81,7 @@ import {
   type HostIdentity,
   type SeatMeta,
 } from "./mailbox.js";
+import { addWork, claimWork, checkInWork, completeWork, listWork } from "./work.js";
 import * as os from "node:os";
 // v0.7.0 stage 1 (issue #31): the journal and its note tool, and resume.
 import { toolNote, readJournal } from "./journal.js";
@@ -714,6 +715,70 @@ server.registerTool(
       return fail(e);
     }
   }
+);
+
+// #231: the work queue. Local to this workspace.
+const workTool = (run: (me: string) => unknown) => {
+  try {
+    return ok(run(requireSeat()));
+  } catch (e) {
+    return fail(e);
+  }
+};
+const WORK_AT = {
+  id: z.string().describe("Work package id"),
+  leaseId: z.string().describe("The leaseId work_claim gave you"),
+};
+
+server.registerTool(
+  "work_add",
+  {
+    description: "Add a package to the work queue for agents to claim. With a policy lead, only the lead or the human seat may add.",
+    inputSchema: {
+      id: z.string().describe("Short unique id, e.g. 'auth-rewrite'"),
+      title: z.string().describe("One line"),
+      body: z.string().optional().describe("Everything a worker with no other context needs"),
+      leaseMinutes: z.number().optional().describe("How long a claim lasts without a check-in (default 30; give slow work more)"),
+    },
+  },
+  async (item) => workTool((me) => addWork(workspace, me, item))
+);
+
+server.registerTool(
+  "work_claim",
+  {
+    description: "Call when you are free. Returns the package you already hold, or the next waiting one, with its checkpoints, your leaseId and what to do next.",
+    inputSchema: {},
+  },
+  async () => workTool((me) => claimWork(workspace, me))
+);
+
+server.registerTool(
+  "work_checkin",
+  {
+    description: "Tell the bridge you are still working: renews your lease. Add a note after each step, so another agent can carry on if you stop.",
+    inputSchema: {
+      ...WORK_AT,
+      note: z.string().optional().describe("What is done and what is next"),
+      extendMinutes: z.number().optional().describe("Ask for a longer lease before a long step"),
+    },
+  },
+  async (at) => workTool((me) => checkInWork(workspace, me, at))
+);
+
+server.registerTool(
+  "work_done",
+  {
+    description: "Finish a package you hold, once all of it is done and checked.",
+    inputSchema: { ...WORK_AT, note: z.string().describe("What was delivered and how it was checked (commit, tests)") },
+  },
+  async (at) => workTool((me) => completeWork(workspace, me, at))
+);
+
+server.registerTool(
+  "work_list",
+  { description: "Every work package: holder, lease expiry and checkpoints.", inputSchema: {} },
+  async () => workTool(() => listWork(workspace))
 );
 
 server.registerTool(

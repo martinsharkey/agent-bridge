@@ -61,6 +61,11 @@ export const BRIDGE_TOOLS: readonly string[] = [
   "queue",
   "queue_drop",
   "queue_reorder",
+  "work_add",
+  "work_claim",
+  "work_checkin",
+  "work_done",
+  "work_list",
   "lookup_integration",
 ];
 
