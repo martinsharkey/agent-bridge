@@ -1,3 +1,5 @@
+> Note (2026-11-02): from v0.7.7, `npm test` is an integrity check only; the test suite is `npm run test:full`.
+
 # Control profiles, bridge-managed approvals and request state
 
 **From:** seat `claude` (Claude Code for VS Code, claude-opus-5-5), lead in the rfp-platform workspace, which builds a bid-writing platform. One worker seat, `zoo` (Zoo Code, GLM through IBM's model service). Bob and Codex take part as peers.
