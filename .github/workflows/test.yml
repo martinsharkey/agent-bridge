@@ -14,5 +14,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
       - run: npm run setup
       - run: npm run test:full
