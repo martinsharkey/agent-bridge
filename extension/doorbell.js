@@ -158,6 +158,13 @@ function registerCommandOnce(A, id, fn) {
   }
 }
 
+// #237: a failed send, reply or close is logged, never swallowed: a lost alert
+// or answer otherwise looks like a stalled seat.
+let lostLog = () => {};
+function lostWrite(op, e) {
+  try { lostLog(`[${new Date().toISOString()}] NOT DELIVERED (${op}): ${e?.message ?? e}`); } catch { /* no output channel */ }
+}
+
 async function start(ctx) {
   if (active) await stop();
   const A = {
@@ -171,6 +178,7 @@ async function start(ctx) {
   };
   active = A;
   const { out, handover } = ctx;
+  lostLog = (s) => out.appendLine(s);
   const ws = ctx.ws || null;
   const attachNote = ctx.attachNote;
   const context = ctx.context;
@@ -247,11 +255,11 @@ async function start(ctx) {
     }
   } catch (e) {
     out.appendLine(`self-heal failed: ${e && e.message ? e.message : e}`);
-    try { mb.sendMessage(ws, "agent-bridge", "*", `DOORBELL IDLE: self-heal failed: ${e && e.message ? e.message : e}`, { subject: "doorbell-idle" }); } catch {}
+    try { mb.sendMessage(ws, "agent-bridge", "*", `DOORBELL IDLE: self-heal failed: ${e && e.message ? e.message : e}`, { subject: "doorbell-idle" }); } catch (e) { lostWrite("sendMessage", e); }
   }
   if (healed.length > 0) {
     out.appendLine(`self-heal: restored agent-bridge entries in ${ws}: ${healed.join(", ")}`);
-    try { mb.sendMessage(ws, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch {}
+    try { mb.sendMessage(ws, "agent-bridge", "*", `BRIDGE HEALED ${healed.join(", ")}`, { subject: "bridge-healed" }); } catch (e) { lostWrite("sendMessage", e); }
   }
   // #119: the hook repair — the same writer the CLI's doctor --fix uses
   // (writeHostHooks through runFix). The doorbell cannot import the CLI's
@@ -988,7 +996,7 @@ async function start(ctx) {
       if (done && done.msg) deleteEnvelope(done.msg.id); // #151: INTERRUPTED is a terminal outcome
       clearAbortHold();
       if (done && done.msg) {
-        try { mb.closeRequest(ws, SEAT, done.msg.id, "abandoned", `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500)); } catch {}
+        try { mb.closeRequest(ws, SEAT, done.msg.id, "abandoned", `interrupted by ${it.by}: ${it.reason ?? "interrupted"}`.slice(0, 500)); } catch (e) { lostWrite("closeRequest", e); }
         try {
           // #98: say plainly that an interrupt instruction runs as a NEW task
           // with no memory of the interrupted one, so the lead never reads the
@@ -1101,17 +1109,17 @@ async function start(ctx) {
           // note stays the requester-only note it always was (#178).
           if (reasonNote181) {
             for (const to of new Set([pc.by, pc.from])) {
-              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.${reasonNote181}`, { subject: "approval-decided" }); } catch {}
+              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.${reasonNote181}`, { subject: "approval-decided" }); } catch (e) { lostWrite("sendMessage", e); }
             }
           } else {
             for (const to of new Set([pc.by, pc.from])) {
-              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" }); } catch {}
+              try { mb.sendMessage(ws, SEAT, to, `${SEAT}: your pending approval was ${what} by ${pc.by}${pc.reason ? ` (${pc.reason})` : ""}; press confirmed; the task continues.`, { subject: "approval-decided" }); } catch (e) { lostWrite("sendMessage", e); }
             }
           }
         } else {
           const note = `${SEAT}: the ${pc.decision} pressed for your request ${pc.requestId} (${what} by ${pc.by}) is PRESS NOT CONFIRMED: the host shows no sign the prompt was answered; it may still be open. The prompt's record is kept, so the same decision (same hash) can be sent again.${reasonNote181}`;
           for (const to of new Set([pc.by, pc.from])) {
-            try { mb.sendMessage(ws, SEAT, to, note, { subject: "approval-decided" }); } catch {}
+            try { mb.sendMessage(ws, SEAT, to, note, { subject: "approval-decided" }); } catch (e) { lostWrite("sendMessage", e); }
           }
           current.approvalNotified = true;
           current.lastApprovalAlertHash = pc.hash;
@@ -1278,7 +1286,7 @@ async function start(ctx) {
           `Decide it by seat: the decide tool with seat "${SEAT}", or \`agent-bridge decide seat=${SEAT} approve|reject ${hash} [reason]\`. ` +
           `Window state: ${inboxState()}.`;
         if (pol.lead) {
-          try { mb.sendMessage(ws, SEAT, pol.lead, body, { subject: "unmatched-prompt" }); } catch {}
+          try { mb.sendMessage(ws, SEAT, pol.lead, body, { subject: "unmatched-prompt" }); } catch (e) { lostWrite("sendMessage", e); }
         }
         notifyOwner("unmatched-prompt", `Agent Bridge: ${body}`, "Show seat", "agentBridge.status");
         log(`unmatched prompt (${pending.kind}, no request id) alerted`);
@@ -1658,14 +1666,14 @@ async function start(ctx) {
       const line = `${SEAT} ${state} for ${mins} min on <${current.msg.id}> (from ${current.msg.from}); ${waiting}. Decide a prompt with: the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject <hash>\``;
       // The issuer and the lead each get it once per window; the owner
       // channel (#55) gets it when no lead is live.
-      try { mb.sendMessage(ws, SEAT, current.msg.from, `${line}. If it should be moving, check on it, cancel it, or answer the prompt.`, { subject: `${SEAT}-watchdog`, ...(hash ? { approvalHash: hash } : {}) }); } catch {}
+      try { mb.sendMessage(ws, SEAT, current.msg.from, `${line}. If it should be moving, check on it, cancel it, or answer the prompt.`, { subject: `${SEAT}-watchdog`, ...(hash ? { approvalHash: hash } : {}) }); } catch (e) { lostWrite("sendMessage", e); }
       const pol = policyFor(ws) || {};
       const lead = pol.lead;
       let leadLive = false;
       if (lead) {
         try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
         if (leadLive && lead !== current.msg.from) {
-          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: interrupt it, or answer the prompt.`, { subject: `${SEAT}-watchdog` }); } catch {}
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: interrupt it, or answer the prompt.`, { subject: `${SEAT}-watchdog` }); } catch (e) { lostWrite("sendMessage", e); }
         }
       }
       if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
@@ -1696,7 +1704,7 @@ async function start(ctx) {
       if (lead) {
         try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
         if (leadLive) {
-          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead.`, { subject: `${SEAT}-watchdog` }); } catch {}
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead.`, { subject: `${SEAT}-watchdog` }); } catch (e) { lostWrite("sendMessage", e); }
         }
       }
       // v0.7.15 A4: with no live lead, each WAITING requester gets their own
@@ -1706,9 +1714,9 @@ async function start(ctx) {
       // watchdog uses.
       if (!leadLive) {
         for (const m of waiting) {
-          try { mb.sendMessage(ws, SEAT, m.from, `${line}. Your request ${m.id} is waiting.`, { subject: `${SEAT}-watchdog` }); } catch {}
+          try { mb.sendMessage(ws, SEAT, m.from, `${line}. Your request ${m.id} is waiting.`, { subject: `${SEAT}-watchdog` }); } catch (e) { lostWrite("sendMessage", e); }
         }
-        try { mb.sendMessage(ws, SEAT, "owner", `${line}.`, { subject: `${SEAT}-watchdog` }); } catch {}
+        try { mb.sendMessage(ws, SEAT, "owner", `${line}.`, { subject: `${SEAT}-watchdog` }); } catch (e) { lostWrite("sendMessage", e); }
       }
       if (!leadLive) notifyOwner("watchdog-no-progress", `Agent Bridge: ${line}.`, "Show seat", "agentBridge.status");
       log(`watchdog: ${line}`);
@@ -1734,7 +1742,7 @@ async function start(ctx) {
       if (lead) {
         try { leadLive = Boolean(mb.listAgents(ws).find((a) => a.name === lead && a.alive && !a.stale)); } catch {}
         if (leadLive) {
-          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: check the seat or reload its window.`, { subject: "silent-seat" }); } catch {}
+          try { mb.sendMessage(ws, SEAT, lead, `${line}. You are the policy lead: check the seat or reload its window.`, { subject: "silent-seat" }); } catch (e) { lostWrite("sendMessage", e); }
         }
       }
       // A5: urgent — the owner hears it alongside the lead, never only
@@ -1764,7 +1772,7 @@ async function start(ctx) {
       const lead = pol.lead;
       let sent = false;
       if (lead) {
-        try { mb.sendMessage(ws, SEAT, lead, line, { subject: "workspace-wrong" }); sent = true; } catch {}
+        try { mb.sendMessage(ws, SEAT, lead, line, { subject: "workspace-wrong" }); sent = true; } catch (e) { lostWrite("sendMessage", e); }
       }
       if (!sent || !lead) notifyOwner("workspace-wrong", `Agent Bridge: ${line}`, "Show seat", "agentBridge.status");
       log(`workspace-wrong watch: ${line}`);
@@ -1801,7 +1809,7 @@ async function start(ctx) {
             current = null;
             clearInflight();
             const note = `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} was not running after the window reload; it remains in ${product}'s task history. Re-send the request to run it again.`;
-            try { mb.replyTo(ws, SEAT, done.msg.id, note, "abandoned"); } catch {}
+            try { mb.replyTo(ws, SEAT, done.msg.id, note, "abandoned"); } catch (e) { lostWrite("replyTo", e); }
             notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
             log(`released request ${done.msg.id}: task ${done.taskId} not running after reload`);
             return;
@@ -1912,7 +1920,7 @@ async function start(ctx) {
             // issuer is not the lead — a cc is not enough for a seat whose
             // issuer may never read it.
             if (lead && lead !== current.msg.from) {
-              try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch {}
+              try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch (e) { lostWrite("sendMessage", e); }
             }
             notifyOwner("approval-pending", `Agent Bridge: ${product} (seat ${SEAT}) is waiting for ${what}`, "Open panel", "agentBridge.status");
             log(`approval wait notified to ${current.msg.from}`);
@@ -2150,12 +2158,12 @@ async function start(ctx) {
         log(`tick error: ${msg}`);
         if (msg !== lastTickError) {
           lastTickError = msg;
-          try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch {}
+          try { mb.sendMessage(ws, SEAT, "*", `DOORBELL ERROR ${SEAT} (${product}): ${msg}`, { subject: "doorbell-error" }); } catch (e) { lostWrite("sendMessage", e); }
           notifyOwner("task-blocked", `Agent Bridge: seat ${SEAT} is blocked: ${msg}`, "Show seat", "agentBridge.status");
         }
         if (current && !current.taskId) {
           clearInflight();
-          try { mb.replyTo(ws, SEAT, current.msg.id, `ERROR: could not start a ${product} task: ${e.message}`); } catch {}
+          try { mb.replyTo(ws, SEAT, current.msg.id, `ERROR: could not start a ${product} task: ${e.message}`); } catch (e) { lostWrite("replyTo", e); }
           current = null;
         }
       }
@@ -2238,7 +2246,7 @@ async function start(ctx) {
         current = null;
         clearInflight();
         deleteEnvelope(msg.id); // #151: released-unknown is a terminal outcome
-        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`, "abandoned"); } catch {}
+        try { mb.replyTo(ws, SEAT, done.msg.id, `INTERRUPTED: ${product} task ${done.taskId} for your request ${done.msg.id} is not open after the window reload, and ${product} cannot say whether it finished. Re-send the request to run it again.`, "abandoned"); } catch (e) { lostWrite("replyTo", e); }
         notifyOwner("task-interrupted", `Agent Bridge: seat ${SEAT}'s task was interrupted (request ${done.msg.id} released).`, "Show seat", "agentBridge.status");
         log(`released request ${done.msg.id}: task ${done.taskId} not open and its history is unknown`);
         return;
@@ -2706,7 +2714,7 @@ async function startBobDoorbell(A, host, { ws, mb, policy, out }) {
       if (r.changed.length) {
         const text = `Agent Bridge: installed ${host.displayName}'s Agent Bridge mode, rules and listen skill in this workspace${r.changed.some((a) => a.item.endsWith("#timeout")) ? " and set its bridge timeout" : ""}.`;
         try { vscode.window.showInformationMessage(text); } catch {}
-        try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat}: ${text.replace(/^Agent Bridge: /, "")}`, { subject: "integration" }); } catch {}
+        try { mb.sendMessage(ws, "bridge", policy?.lead || "*", `${seat}: ${text.replace(/^Agent Bridge: /, "")}`, { subject: "integration" }); } catch (e) { lostWrite("sendMessage", e); }
       }
     } catch (e) { log(`integration ${host.id} install failed: ${e && e.message ? e.message : e}`); }
   };
