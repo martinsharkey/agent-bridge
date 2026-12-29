@@ -59,6 +59,8 @@ export interface Message {
   refusal?: boolean;
   /** Needs the sender declared for this message (F7a: policy beats brief). */
   needs?: string[];
+  /** #219: which workspace guardrail the bridge checked on this brief, and that it passed. */
+  guardrailNote?: string;
   /**
    * Mesh: set when the message arrived over the agent mesh from a paired
    * workspace, as "mesh:<peer alias>". `from` is then the peer's proxy seat
@@ -766,8 +768,10 @@ export function sendMessage(
   // back to the sender, the same way a refused need does — the owner never
   // sees one-approval-at-a-time prompts for outside reads. The sender is told
   // to raise the outside work with the lead instead.
+  let guardrailNote: string | undefined;
   if (to !== "*" && policy?.workers?.files === "workspace-only" && to !== policy.lead) {
-    const outside = outsideWorkspacePath(ws, body);
+    const approved = policy.workers?.allowedRoots ?? [];
+    const outside = outsideWorkspacePath(ws, body, approved);
     if (outside) {
       const refusal = publish(ws, {
         id: crypto.randomUUID(),
@@ -777,9 +781,10 @@ export function sendMessage(
         subject: "refused",
         refusal: true,
         body:
-          `REFUSED by workspace policy: your request to ${to} names a path outside the workspace ("${outside}"), ` +
-          `but workers.files is "workspace-only". The request was not delivered. Raise the outside read or run with the ` +
-          `lead${policy.lead ? ` (${policy.lead})` : ""} as a bridge question, not as an approval prompt to the owner.`,
+          `REFUSED by workspace policy (rule: workers.files = "workspace-only"): your request to ${to} names a path outside the workspace ("${outside}"). ` +
+          `The request was not delivered. Fix: create the worktree and briefs inside the workspace and name those paths. ` +
+          `If the work must happen elsewhere, ask the owner to approve the folder by adding it to workers.allowedRoots in policy.json` +
+          `${policy.lead ? `, or raise it with the lead (${policy.lead}) as a bridge question` : ""}; do not send the worker there unapproved.`,
       });
       appendAudit(ws, {
         event: "message-refused",
@@ -791,6 +796,10 @@ export function sendMessage(
       });
       return refusal;
     }
+    guardrailNote =
+      `Checked rule workers.files = "workspace-only": no absolute or home-relative path outside the workspace` +
+      `${approved.length ? ` or an owner-approved folder (${approved.join(", ")})` : ""} was found. ` +
+      `Relative paths such as ../x are not checked, so a pass is not proof the work stays inside the workspace.`;
   }
   if (opts.needs && opts.needs.length > 0 && to !== "*") {
     const refused = refusedNeed(policy, to, opts.needs);
@@ -835,6 +844,7 @@ export function sendMessage(
     ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
     ...(fromHandle ? { fromHandle } : {}),
     ...(opts.needs && opts.needs.length > 0 ? { needs: opts.needs } : {}),
+    ...(guardrailNote ? { guardrailNote } : {}),
     ...(opts.approvalHash ? { approvalHash: opts.approvalHash } : {}),
     ...(opts.via ? { via: opts.via } : {}),
     ...(opts.generatedBy ? { generatedBy: opts.generatedBy } : {}),
@@ -943,6 +953,111 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
  * them), or with [] after `timeoutMs`. Wakes on fs.watch events, with a 1 s
  * polling fallback.
  */
+// --- #175: the reply-hold file, shared by the CLI's ask/wait and the MCP ask ---
+// The CLI's holdReply (#140) lived only in cli/agent-bridge.mjs, so an MCP
+// `ask` (mailbox.ask, the server's own process) held nothing: while it waited,
+// a CLI `watch` on the same seat could double-report the reply (#175). The
+// hold now lives here, once, and every waiter uses it. The file records its
+// pid AND its moment (`at`): a killed waiter leaves the file behind, and pid
+// reuse (likely on Windows) would hold the reply for ever — so a hold older
+// than the deadline is not a hold either, and sweepWaiting removes the stale
+// files nothing else reads.
+
+/** Where a seat's reply holds live: <ws>/.agent-bridge/waiting/<seat>/. */
+export function waitingDir(ws: string, seat: string): string {
+  return path.join(ws, ".agent-bridge", "waiting", seat);
+}
+
+/** #175: a hold file's maximum age before the sweep removes it (7 days). */
+/** Only for hold files written before holds recorded an expiry. New holds always carry one. */
+export const HOLD_DEADLINE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Record that THIS process holds the reply to `replyToId` for `seat`. Atomic (tmp file, then rename): a reader never sees a half-written hold. */
+/** A hold lasts its waiter's own timeout plus this margin (#175 review). */
+export const HOLD_MARGIN_MS = 60_000;
+
+export function holdReply(ws: string, seat: string, replyToId: string, timeoutMs: number): string {
+  // A hold with no finite timeout would last the legacy 7 days; refuse it (#175 review).
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("holdReply needs a finite, positive timeoutMs");
+  const file = path.join(waitingDir(ws, seat), `${replyToId}.json`);
+  fs.mkdirSync(waitingDir(ws, seat), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  // The hold expires at the waiter's own timeout plus a small margin, so a
+  // killed waiter whose pid is reused holds the reply for minutes, not days.
+  const expiresAt = Date.now() + timeoutMs + HOLD_MARGIN_MS;
+  fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), expiresAt }));
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    throw e;
+  }
+  return file;
+}
+
+/** Remove a hold (the waiter returned: reply, timeout, or error). */
+export function releaseReply(ws: string, seat: string, replyToId: string): void {
+  try { fs.unlinkSync(path.join(waitingDir(ws, seat), `${replyToId}.json`)); } catch { /* not held */ }
+}
+
+/**
+ * Is this reply still held by a LIVE, FRESH waiter? A hold counts only when
+ * its pid is alive (isPidAlive rejects a non-positive or non-integer pid) AND
+ * its `at` is within HOLD_DEADLINE_MS — the killed-waiter and pid-reuse cases
+ * the review named. A missing, unreadable, half-written or malformed file is
+ * not a hold (fail open: the reply counts as unheld).
+ */
+export function replyHeldFor(ws: string, seat: string, replyToId: string): boolean {
+  let h: { pid?: unknown; at?: unknown; expiresAt?: unknown };
+  try {
+    h = JSON.parse(fs.readFileSync(path.join(waitingDir(ws, seat), `${replyToId}.json`), "utf8"));
+  } catch {
+    return false; // not held (or unreadable): no live waiter
+  }
+  if (typeof h.pid !== "number" || !isPidAlive(h.pid)) return false;
+  // A hold that recorded its waiter's timeout expires with it.
+  if (typeof h.expiresAt === "number") return Date.now() < h.expiresAt;
+  const at = typeof h.at === "string" ? Date.parse(h.at) : NaN;
+  if (!Number.isFinite(at)) return false; // no recorded moment: fail open
+  return Date.now() - at < HOLD_DEADLINE_MS;
+}
+
+/**
+ * Remove every hold file under .agent-bridge/waiting/ that no longer counts:
+ * a dead pid, a missing/invalid `at`, or a moment past the deadline. Nothing
+ * else read these files' `at` before (#175), so they accumulated for ever.
+ * Returns the removed file paths (empty when nothing was stale). A directory
+ * that cannot be read is left alone (never fatal).
+ */
+export function sweepWaiting(ws: string): string[] {
+  const removed: string[] = [];
+  let seats: string[];
+  try {
+    seats = fs.readdirSync(path.join(ws, ".agent-bridge", "waiting"));
+  } catch {
+    return removed;
+  }
+  for (const seat of seats) {
+    let files: string[];
+    try {
+      files = fs.readdirSync(path.join(ws, ".agent-bridge", "waiting", seat));
+    } catch {
+      continue;
+    }
+    for (const name of files) {
+      const file = path.join(ws, ".agent-bridge", "waiting", seat, name);
+      // The hold key is the file name without .json; a reply held for that
+      // key still counts only while replyHeldFor says so.
+      const key = name.endsWith(".json") ? name.slice(0, -".json".length) : null;
+      if (!key) continue;
+      if (replyHeldFor(ws, seat, key)) continue;
+      try { fs.unlinkSync(file); } catch { /* gone */ }
+      removed.push(file);
+    }
+  }
+  return removed;
+}
+
 export function waitForMessages(
   ws: string,
   agent: string,
@@ -990,11 +1105,21 @@ export async function ask(
   if (to === "*") throw new Error("ask needs a single recipient, not a broadcast");
   const sent = sendMessage(ws, from, to, body, { subject, needs });
   if (sent.refusal) return { sent, reply: sent, refused: true as const };
-  // #41: a reply matches when it is from the addressee, OR from the bridge
-  // itself (a bridge-generated CANCELLED reply, which is no longer signed as
-  // the recipient seat). Either resolves the wait.
-  const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
-  return { sent, reply: replies[0] ?? null };
+  // #175: the MCP ask holds the reply to `sent` while it waits — the same
+  // hold the CLI's ask/wait records — so a CLI `watch` on the same seat does
+  // not double-report what this ask is about to receive. Released on every
+  // exit path (reply or timeout) through the finally below.
+  sweepWaiting(ws); // stale holds from killed waiters go before a new one is written
+  holdReply(ws, from, sent.id, timeoutMs);
+  try {
+    // #41: a reply matches when it is from the addressee, OR from the bridge
+    // itself (a bridge-generated CANCELLED reply, which is no longer signed as
+    // the recipient seat). Either resolves the wait.
+    const replies = await waitForMessages(ws, from, timeoutMs, (m) => m.replyTo === sent.id && (m.from === to || m.from === BRIDGE_SEAT));
+    return { sent, reply: replies[0] ?? null };
+  } finally {
+    releaseReply(ws, from, sent.id); // #175: no longer holding it
+  }
 }
 
 export function replyTo(ws: string, from: string, messageId: string, body: string, outcome: "done" | "abandoned" = "done"): Message {
@@ -1487,9 +1612,18 @@ export function decideApproval(
       ? `no pending approval is recorded for request ${requestId}`
       : `the prompt waiting now is not the one this decision was for (request ${requestId})`;
     const rec = pendingApprovalRecord(ws, msg.to);
+    // v0.7.15 A3: never a bare "nothing is waiting". With no pending approval
+    // for this request, the seat's prompt record may still show a prompt (an
+    // interrupt instruction, a Zoo-started task): say so and list it.
+    let visible: { kind?: string; text?: string } | null = null;
+    if (!rec) {
+      try { visible = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `prompt-${msg.to}.json`), "utf8")); } catch { /* not recorded */ }
+    }
     const waiting = rec && typeof rec.text === "string"
       ? `the prompt waiting now is a ${rec.kind} approval${rec.text.length > `${rec.kind}:`.length ? `: ${rec.text.slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)}` : ""} (approvalHash ${crypto.createHash("sha256").update(rec.text, "utf8").digest("hex")})`
-      : "nothing is waiting for this seat now";
+      : visible && typeof visible.text === "string"
+        ? `could not match this request id to a waiting prompt; the prompt visible in ${msg.to}'s window is a ${visible.kind} approval: ${visible.text.slice(`${visible.kind}:`.length, `${visible.kind}:`.length + 400)} (approvalHash ${crypto.createHash("sha256").update(visible.text, "utf8").digest("hex")})`
+        : "nothing is waiting for this seat now";
     try {
       sendMessage(ws, msg.to, by, `DECISION NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, { subject: "decision-not-applied" });
     } catch { /* the mailbox note is best-effort; the result still says it */ }
