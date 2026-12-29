@@ -165,45 +165,7 @@ function lostWrite(op, e) {
   try { lostLog(`[${new Date().toISOString()}] NOT DELIVERED (${op}): ${e?.message ?? e}`); } catch { /* no output channel */ }
 }
 
-async function start(ctx) {
-  if (active) await stop();
-  const A = {
-    ctx,
-    timers: [],      // every setInterval/setTimeout this start() owns
-    disposers: [],   // per-doorbell cleanups (the delegation abort-hold, spawned board server, bob integration timer)
-    subs: [],        // disposables from registerCommand
-    listeners: [],   // [api, event, fn] added on host APIs; removed by stop()
-    doorbells: [],
-    updater: null,
-  };
-  active = A;
-  const { out, handover } = ctx;
-  lostLog = (s) => out.appendLine(s);
-  const ws = ctx.ws || null;
-  const attachNote = ctx.attachNote;
-  const context = ctx.context;
-
-  const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
-  doorbellMailboxMod = mb; // #120: the closeRequest re-export's module
-  const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
-  // #84: this editor window's id — the heartbeat records which window holds
-  // each seat's doorbell (vscode.env.sessionId, vendored vscode-api.d.ts.md:10795-10799).
-  const windowId = (() => { try { return vscode.env.sessionId; } catch { return "unknown-window"; } })();
-
-  // A window that attached to no workspace (or an ambiguous one) still runs
-  // the updater: that window is the one most in need of a fix (#57).
-  if (!ws) {
-    startUpdater(A, context, { ws: null, doorbells: [], mb, attachNote });
-    return;
-  }
-
-  // --- which hosts exist, from the registry + workspace policy (part R) -----
-  const policyFor = (w) => {
-    const pr = mb.loadPolicy(w);
-    return pr.error ? undefined : pr.policy;
-  };
-  const registryFor = (w) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(w)?.hosts);
-
+async function selfHealOnActivation({ ws, out, mb, hostsMod, registryFor }) {
   // --- C (#32): self-heal on activation, on the workspace the shim chose ----
   // #119 (owner ruling, 2026-11-01): the same activation self-heal also
   // repairs hooks — repoints stale agent-bridge hook commands at the
@@ -296,10 +258,9 @@ async function start(ctx) {
   } catch (e) {
     out.appendLine(`hooks self-heal failed: ${e && e.message ? e.message : e}`);
   }
-  const registry = registryFor(ws);
-  const policy = policyFor(ws);
-  const BRIDGE_TOOLS = hostsMod.toolsList();
+}
 
+function startTaskBoard(A, { ws, out, context }) {
   // --- DEL-21: Backlog.md board auto-open (design section 7) ----------------
   try {
     const boardOpen = require("./board-auto-open.js");
@@ -451,6 +412,53 @@ async function start(ctx) {
   } catch (e) {
     out.appendLine(`board auto-open not started: ${e && e.message ? e.message : e}`);
   }
+}
+
+async function start(ctx) {
+  if (active) await stop();
+  const A = {
+    ctx,
+    timers: [],      // every setInterval/setTimeout this start() owns
+    disposers: [],   // per-doorbell cleanups (the delegation abort-hold, spawned board server, bob integration timer)
+    subs: [],        // disposables from registerCommand
+    listeners: [],   // [api, event, fn] added on host APIs; removed by stop()
+    doorbells: [],
+    updater: null,
+  };
+  active = A;
+  const { out, handover } = ctx;
+  lostLog = (s) => out.appendLine(s);
+  const ws = ctx.ws || null;
+  const attachNote = ctx.attachNote;
+  const context = ctx.context;
+
+  const mb = await import(pathToFileURL(path.join(__dirname, "mailbox.mjs")).href);
+  doorbellMailboxMod = mb; // #120: the closeRequest re-export's module
+  const hostsMod = await import(pathToFileURL(path.join(__dirname, "hosts.mjs")).href);
+  // #84: this editor window's id — the heartbeat records which window holds
+  // each seat's doorbell (vscode.env.sessionId, vendored vscode-api.d.ts.md:10795-10799).
+  const windowId = (() => { try { return vscode.env.sessionId; } catch { return "unknown-window"; } })();
+
+  // A window that attached to no workspace (or an ambiguous one) still runs
+  // the updater: that window is the one most in need of a fix (#57).
+  if (!ws) {
+    startUpdater(A, context, { ws: null, doorbells: [], mb, attachNote });
+    return;
+  }
+
+  // --- which hosts exist, from the registry + workspace policy (part R) -----
+  const policyFor = (w) => {
+    const pr = mb.loadPolicy(w);
+    return pr.error ? undefined : pr.policy;
+  };
+  const registryFor = (w) => hostsMod.mergeHosts(hostsMod.loadRegistry(__dirname), policyFor(w)?.hosts);
+
+  await selfHealOnActivation({ ws, out, mb, hostsMod, registryFor });
+  const registry = registryFor(ws);
+  const policy = policyFor(ws);
+  const BRIDGE_TOOLS = hostsMod.toolsList();
+
+  startTaskBoard(A, { ws, out, context });
 
   // --- bob-api hosts (IBM Bob IDE): own adapter, see ./bob-wake.js ---------
   for (const host of registry.hosts.filter((h) => h.api === "bob-api" && h.wake)) {
