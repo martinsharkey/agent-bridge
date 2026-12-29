@@ -31,7 +31,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 // #84 part 2: doorbell liveness is the doorbell's own heartbeat record, never
 // the MCP seat record (an MCP-only seat is a dead doorbell that looks live).
-import { isPidAlive, listAgents, doorbellState } from "./mailbox.js";
+import { isPidAlive, listAgents, doorbellState, projectCheck } from "./mailbox.js";
 // SDK-free (front-state, not front: doctor must load in a tree without
 // server/node_modules — a temp repo, a stripped install).
 import { newestRuntimeRelease, readFrontState, frontStateFile, cmpVersions } from "./front-state.js";
@@ -718,6 +718,15 @@ export function checkPolicy(ws: string): CheckResult {
   if (p.handles) bits.push(`handles ${Object.keys(p.handles).length}`);
   const preamble = workerInstructions(p, defaultWorkerSeat(ws, p));
   return ok("policy", `${bits.join("; ")}; doorbell preamble it would produce: "${preamble}"`);
+}
+
+/** Is the policy's project cloned here, with the origin the policy names? */
+export function checkProject(ws: string): CheckResult {
+  const project = loadPolicy(ws).policy?.project;
+  if (!project) return ok("project", "no project in policy.json");
+  const r = projectCheck(ws, project.repo);
+  if (!r.ok) return fail("project", r.reason, `clone ${project.repo} at ${project.path} inside the workspace, with that URL as origin, or fix project in ${policyFile(ws)}`);
+  return ok("project", `${project.repo} at ${project.path}`);
 }
 
 /**
@@ -1429,6 +1438,7 @@ export function runDoctor(ws: string, input: DoctorInput): DoctorReport {
     checkMultiRoot(ws, input.workspaceFolders, input.workspaceFile),
     checkMailboxes(ws, input.workspaceFolders, input.workspaceFile, input.repo),
     checkPolicy(ws),
+    checkProject(ws),
     checkCommandPolicy(ws, input.repo),
     checkGitIdentity(ws, gitUserName(ws)),
     checkAsideFolders(input.home ?? input.repo),
