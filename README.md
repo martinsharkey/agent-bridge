@@ -46,6 +46,12 @@ with a note of what is done and what is next, and `work_done` at the end. A clai
 the notes, and the old holder can no longer check in or finish it. `work_list` shows the queue. State is in
 `.agent-bridge/work/`. The queue is local to one workspace.
 
+The bridge wakes idle agents. While work is waiting, or a holder has been silent, each such agent gets a
+message at most every 15 minutes, and never a second while the first is unread. Set
+`"work": { "pollMinutes": 30 }` in `policy.json` to change the interval, or `0` to switch it off. A wake
+only reaches a seat that something can already wake (a doorbell or a wake hook), and needs at least one
+agent's bridge server running.
+
 ## Adding a compatible agent
 
 No agent is hard-coded in the bridge. Every host it knows — and any new one — is an entry in

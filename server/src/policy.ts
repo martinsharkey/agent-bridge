@@ -72,6 +72,8 @@ export interface Policy {
    * requester one "possibly stuck" message. Defaults 30 and 10.
    */
   lease?: { stepMinutes?: number; approvalMinutes?: number };
+  /** #231: how often an idle agent is woken while work waits (default 15; 0 is off). */
+  work?: { pollMinutes?: number };
   /**
    * #108: the watchdog. A request in flight with no progress signal for
    * `noProgressMinutes` alerts the lead and the issuer once (repeating at
@@ -180,7 +182,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants", "doorbell"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "work", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants", "doorbell"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -291,6 +293,14 @@ export function validatePolicy(raw: unknown): Policy {
     const approval = minutes("approvalMinutes");
     if (approval !== undefined) lease.approvalMinutes = approval;
     out.lease = lease;
+  }
+  if (p.work !== undefined) {
+    if (typeof p.work !== "object" || p.work === null || Array.isArray(p.work)) throw new Error("work must be an object with pollMinutes");
+    const w = p.work as Record<string, unknown>;
+    for (const key of Object.keys(w)) if (key !== "pollMinutes") throw new Error(`work.${key} is not a known policy key (expected pollMinutes)`);
+    const every = w.pollMinutes;
+    if (every !== undefined && (typeof every !== "number" || !Number.isFinite(every) || every < 0)) throw new Error("work.pollMinutes must be a number of minutes, 0 or more");
+    out.work = every === undefined ? {} : { pollMinutes: every };
   }
   if (p.watchdog !== undefined) {
     if (typeof p.watchdog !== "object" || p.watchdog === null || Array.isArray(p.watchdog)) throw new Error("watchdog must be an object with noProgressMinutes");

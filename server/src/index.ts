@@ -81,7 +81,7 @@ import {
   type HostIdentity,
   type SeatMeta,
 } from "./mailbox.js";
-import { addWork, claimWork, checkInWork, completeWork, listWork } from "./work.js";
+import { addWork, claimWork, checkInWork, completeWork, listWork, wakeIdle } from "./work.js";
 import * as os from "node:os";
 // v0.7.0 stage 1 (issue #31): the journal and its note tool, and resume.
 import { toolNote, readJournal } from "./journal.js";
@@ -909,6 +909,16 @@ server.registerTool(
  * host is recorded either way so other agents can see which extension — and
  * which model — is behind the seat.
  */
+// #231: every running server checks once a minute; wakeIdle itself keeps each
+// seat to one wake per policy interval.
+setInterval(() => {
+  try {
+    wakeIdle(workspace);
+  } catch (e) {
+    console.error(`agent-bridge: waking idle agents failed: ${e instanceof Error ? e.message : e}`);
+  }
+}, 60_000).unref();
+
 server.server.oninitialized = () => {
   try {
     const client = server.server.getClientVersion();

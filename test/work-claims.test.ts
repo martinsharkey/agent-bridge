@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { mkdtemp } from "./helpers/temp-dir.js";
 
 const work: any = await import("../server/src/work.js");
+const mb: any = await import("../server/src/mailbox.js");
 
 const MIN = 60_000;
 const T0 = Date.parse("2027-01-01T09:00:00Z");
@@ -14,6 +15,7 @@ const T0 = Date.parse("2027-01-01T09:00:00Z");
 function ws(lead?: string): string {
   const w = mkdtemp("ab-work-");
   fs.mkdirSync(path.join(w, ".agent-bridge"), { recursive: true });
+  fs.writeFileSync(path.join(w, ".agent-bridge", "init.json"), JSON.stringify({ hosts: [], via: "init", at: new Date().toISOString() }));
   if (lead) fs.writeFileSync(path.join(w, ".agent-bridge", "policy.json"), JSON.stringify({ lead }));
   return w;
 }
@@ -83,5 +85,52 @@ describe("#231: claim and check in", () => {
     assert.throws(() => add(w, "one", "a"), /already exists/);
     fs.writeFileSync(path.join(w, ".agent-bridge", "work", "packages.json"), "{oops");
     assert.throws(() => work.claimWork(w, "one", T0), /unreadable/);
+  });
+});
+
+describe("#231: idle agents are woken", () => {
+  const seats = (w: string, ...names: string[]) => names.forEach((n) => mb.heartbeat(w, n, {}));
+  const nudges = (w: string, seat: string) => mb.transcript(w, 500).filter((m: any) => m.to === seat && m.subject === "work-waiting");
+
+  it("an idle seat is told once while work waits, and again only after the interval (15 minutes by default)", () => {
+    const w = ws();
+    seats(w, "one", "two");
+    add(w, "one", "a");
+    assert.deepStrictEqual(work.wakeIdle(w, T0).sort(), ["one", "two"]);
+    assert.deepStrictEqual(work.wakeIdle(w, T0 + 14 * MIN), []);
+    mb.readInbox(w, "two", { ack: true });
+    assert.deepStrictEqual(work.wakeIdle(w, T0 + 16 * MIN), ["two"], "one still has the first message unread, so it is not piled on");
+    assert.strictEqual(nudges(w, "one").length, 1);
+  });
+
+  it("nobody is woken when there is nothing to claim", () => {
+    const w = ws();
+    seats(w, "one");
+    assert.deepStrictEqual(work.wakeIdle(w, T0), []);
+  });
+
+  it("a working agent is left alone; a holder silent for the interval is asked to check in", () => {
+    const w = ws();
+    seats(w, "one");
+    add(w, "one", "a", 60);
+    const c = work.claimWork(w, "one", T0);
+    assert.deepStrictEqual(work.wakeIdle(w, T0 + 10 * MIN), []);
+    assert.deepStrictEqual(work.wakeIdle(w, T0 + 16 * MIN), ["one"]);
+    assert.match(nudges(w, "one")[0].body, /work_checkin/);
+    work.checkInWork(w, "one", { id: "a", leaseId: c.leaseId }, T0 + 17 * MIN);
+    assert.strictEqual(mb.readInbox(w, "one").length, 0, "checking in clears the wake message");
+  });
+
+  it("the interval is set in policy.json, and 0 switches waking off", () => {
+    const w = ws();
+    seats(w, "one");
+    add(w, "one", "a");
+    const policy = path.join(w, ".agent-bridge", "policy.json");
+    fs.writeFileSync(policy, JSON.stringify({ work: { pollMinutes: 0 } }));
+    assert.deepStrictEqual(work.wakeIdle(w, T0), []);
+    fs.writeFileSync(policy, JSON.stringify({ work: { pollMinutes: 5 } }));
+    assert.strictEqual(work.wakeIdle(w, T0).length, 1);
+    mb.readInbox(w, "one", { ack: true });
+    assert.strictEqual(work.wakeIdle(w, T0 + 6 * MIN).length, 1);
   });
 });
