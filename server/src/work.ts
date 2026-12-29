@@ -10,12 +10,16 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withLock } from "./chain.js";
-import { appendAudit, bridgeRoot } from "./mailbox.js";
+import { appendAudit, bridgeRoot, listAgents, readInbox, sendMessage } from "./mailbox.js";
 import { loadPolicy } from "./policy.js";
 
 export const DEFAULT_LEASE_MINUTES = 30;
 export const MAX_LEASE_MINUTES = 24 * 60;
 export const GRACE_MINUTES = 5;
+export const DEFAULT_POLL_MINUTES = 15;
+const WAKE_SUBJECT = "work-waiting";
+// Not agents: there is nobody to wake behind these names.
+const NOT_AGENTS = new Set(["human", "owner", "bridge", "agent-bridge"]);
 
 export interface Checkpoint { at: string; seat: string; note: string }
 export interface WorkPackage {
@@ -29,6 +33,8 @@ export interface WorkPackage {
   holder?: string;
   leaseId?: string;
   expiresAt?: string;
+  /** When the holder last claimed or checked in. */
+  checkedAt?: string;
   checkpoints: Checkpoint[];
 }
 
@@ -119,8 +125,10 @@ export function claimWork(ws: string, seat: string, now = Date.now()) {
     const from = p.holder;
     if (!mine) Object.assign(p, { status: "claimed", holder: seat, leaseId: crypto.randomUUID() });
     p.expiresAt = iso(now + p.leaseMinutes * 60_000);
+    p.checkedAt = iso(now);
     return { p, from: mine ? undefined : from };
   });
+  clearWake(ws, seat);
   if (!claimed) return { package: null, leaseId: null, next: "No work is waiting. Call read_inbox, then work_claim again later." };
   const { p, from } = claimed;
   appendAudit(ws, { event: "work-claimed", seat, pid: process.pid, workId: p.id, ...(from ? { takenFrom: from } : {}) });
@@ -132,9 +140,11 @@ export function checkInWork(ws: string, seat: string, at: { id: string; leaseId:
   const p = change(ws, (list) => {
     const found = held(list, seat, at.id, at.leaseId);
     found.expiresAt = iso(now + minutes(at.extendMinutes, found.leaseMinutes) * 60_000);
+    found.checkedAt = iso(now);
     if (at.note) found.checkpoints.push({ at: iso(now), seat, note: at.note });
     return found;
   });
+  clearWake(ws, seat);
   return { package: p, leaseId: at.leaseId, next: nextStep(p) };
 }
 
@@ -154,4 +164,54 @@ export function completeWork(ws: string, seat: string, at: { id: string; leaseId
 /** Every package, without leaseIds: only the holder may act on a claim. */
 export function listWork(ws: string, now = Date.now()) {
   return read(ws).map(({ leaseId: _leaseId, ...p }) => ({ ...p, lapsed: lapsed(p, now) }));
+}
+
+/** A wake message has done its job once the seat calls the queue. */
+function clearWake(ws: string, seat: string): void {
+  readInbox(ws, seat, { ack: true, filter: (m) => m.subject === WAKE_SUBJECT });
+}
+
+/**
+ * Send a wake message to each agent that should be looking at the queue and is
+ * not: idle while work is waiting, or holding a package and silent. It arrives
+ * as an ordinary message, so whatever already wakes that seat (doorbell or wake
+ * hook) starts it. At most one per seat per interval, and never a second while
+ * the first is unread. Safe to call from any number of processes.
+ */
+export function wakeIdle(ws: string, now = Date.now()): string[] {
+  const policy = loadPolicy(ws);
+  const every = (policy.error ? undefined : policy.policy?.work?.pollMinutes) ?? DEFAULT_POLL_MINUTES;
+  if (every <= 0 || !fs.existsSync(stateFile(ws))) return [];
+  const gap = every * 60_000;
+  const nudgeFile = path.join(workDir(ws), "nudges.json");
+  return change(ws, (list) => {
+    const waiting = list.filter((p) => p.status === "queued" || lapsed(p, now)).length;
+    let last: Record<string, number> = {};
+    try {
+      last = JSON.parse(fs.readFileSync(nudgeFile, "utf8"));
+    } catch {
+      /* none yet, or damaged: waking once more is harmless */
+    }
+    const woken: string[] = [];
+    for (const agent of listAgents(ws)) {
+      const seat = agent.name;
+      if (NOT_AGENTS.has(seat) || seat.endsWith("-front") || agent.inflight) continue;
+      if (now - (last[seat] ?? 0) < gap) continue;
+      const mine = list.find((p) => p.status === "claimed" && p.holder === seat && !lapsed(p, now));
+      let body: string;
+      if (mine) {
+        if (now - Date.parse(mine.checkedAt ?? mine.addedAt) < gap) continue;
+        body = `You hold work package ${mine.id} and have not checked in for ${every} minutes. Call work_claim to get your leaseId and checkpoints, then work_checkin and carry on.`;
+      } else {
+        if (!waiting) continue;
+        body = `${waiting} work package${waiting === 1 ? " is" : "s are"} waiting. If you are free, call work_claim.`;
+      }
+      if (readInbox(ws, seat, { filter: (m) => m.subject === WAKE_SUBJECT }).length) continue;
+      sendMessage(ws, "agent-bridge", seat, body, { subject: WAKE_SUBJECT });
+      last[seat] = now;
+      woken.push(seat);
+    }
+    fs.writeFileSync(nudgeFile, JSON.stringify(last));
+    return woken;
+  });
 }
