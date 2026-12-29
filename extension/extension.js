@@ -329,7 +329,7 @@ async function activate(context) {
     const text = `Agent Bridge: ambiguous workspace: ${choice.ambiguous.join(" and ")} are each configured for agent-bridge, so this window attaches to none of them. Remove the agent-bridge entry from all but one, or open them in separate windows.`;
     warnOwner(text);
     for (const tied of choice.ambiguous) {
-      try { mb.sendMessage(tied, "bridge", "*", text, { subject: "workspace-ambiguous" }); } catch {}
+      try { mb.sendMessage(tied, "bridge", "*", text, { subject: "workspace-ambiguous" }); } catch (e) { out.appendLine(`NOT DELIVERED (sendMessage): ${e?.message ?? e}`); }
     }
     releaseDir = __dirname;
     doorbell = await loadDoorbell(releaseDir);
