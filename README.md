@@ -37,6 +37,21 @@ Zoo Code  ◀──(Zoo API, in-process)── Agent Bridge VS Code extension (p
 - **Restarts:** messages persist on disk. The extension re-announces **BRIDGE UP** when VS Code starts;
   the wake hook re-arms itself on every SessionStart, so a reload does not leave messages unanswered.
 
+## Work queue
+
+Agents claim work instead of being handed it. `work_add` puts a package in the queue (with a policy lead,
+only the lead or the human seat may). A free agent calls `work_claim`, then `work_checkin` after each step
+with a note of what is done and what is next, and `work_done` at the end. A claim lasts `leaseMinutes`
+(default 30) from the last check-in. After that plus 5 minutes, another agent can claim the package; it gets
+the notes, and the old holder can no longer check in or finish it. `work_list` shows the queue. State is in
+`.agent-bridge/work/`. The queue is local to one workspace.
+
+The bridge wakes idle agents. While work is waiting, or a holder has been silent, each such agent gets a
+message at most every 15 minutes, and never a second while the first is unread. Set
+`"work": { "pollMinutes": 30 }` in `policy.json` to change the interval, or `0` to switch it off. A wake
+only reaches a seat that something can already wake (a doorbell or a wake hook), and needs at least one
+agent's bridge server running.
+
 ## Adding a compatible agent
 
 No agent is hard-coded in the bridge. Every host it knows — and any new one — is an entry in

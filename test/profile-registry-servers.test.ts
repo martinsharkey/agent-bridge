@@ -177,15 +177,11 @@ describe("v0.7.10: profile registry servers in host MCP configs", () => {
     // folder named tmp (the runner uses tmp/).
     const home = mkdtemp("reg-malformed-home");
     const skipped = new Set(["node_modules", ".git", "tmp"]);
-    fs.cpSync(root, home, {
-      recursive: true,
-      filter: (src: string) => {
-        if (src === root) return true;
-        const rel = path.relative(root, src);
-        if (rel.startsWith("..")) return false; // outside the tree: never
-        return !skipped.has(rel.split(path.sep)[0]);
-      },
-    });
+    // Entry by entry: cpSync refuses a whole-tree copy when the temp folder
+    // is inside the tree (the runner's tmp/), even with a filter.
+    for (const name of fs.readdirSync(root)) {
+      if (!skipped.has(name)) fs.cpSync(path.join(root, name), path.join(home, name), { recursive: true });
+    }
     const manifestPath = path.join(home, "registry", "source-library", "manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest.startArgs = { nope: true };

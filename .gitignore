@@ -9,6 +9,9 @@ registry/**/__pycache__/
 extension/policy.mjs
 extension/hosts.mjs
 extension/workspace.mjs
+extension/chain.mjs
+extension/journal.mjs
+extension/resume.mjs
 extension/registry.json
 extension/rules/worker-commands.json
 extension/node_modules/

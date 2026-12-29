@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 // #113: every mkdtemp folder this file makes is removed by the helper's after() hook.
 import { mkdtemp } from "./helpers/temp-dir.js";
+import { failAppends } from "./helpers/fail-append.js";
 // #153: the names under test may not exist yet on the current code, so no new
 // name is imported statically — the module must load and each test must fail
 // on its own assertion, not at import time.
@@ -75,15 +76,13 @@ describe("#153: audit write failures are durable, gapped and reported", () => {
     assert.strictEqual(readAuditWriteFailures(ws).length, 0, "no failure recorded yet");
     assert.ok(!fs.existsSync(auditWriteFailuresFile(ws)), "no failure sidecar yet");
 
-    // Force the failure: the audit file becomes read-only (owner loses the
-    // write bit; POSIX denies the append with EACCES for a non-root owner).
-    // The file stays readable, so the failed append's attempted seq is still
-    // the real last seq + 1 — the gap the next append must account for.
+    // Force the failure: the append to the audit file throws EACCES. The
+    // file stays readable, so the attempted seq is still the last seq + 1.
     const file = auditFile(ws);
     const lastSeqBefore = auditEntries(ws).at(-1)?.seq as number;
-    fs.chmodSync(file, 0o444);
+    const restore = failAppends(file);
     sendMessage(ws, "alice", "bob", "second message"); // the audit append fails; the message itself is still sent
-    fs.chmodSync(file, 0o666);
+    restore();
 
     // The failure is recorded durably in the sidecar, naming the attempted seq.
     const failures = readAuditWriteFailures(ws);

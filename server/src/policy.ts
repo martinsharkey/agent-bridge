@@ -53,6 +53,12 @@ export interface Policy {
      */
     files?: "workspace-only";
     /**
+     * #219: external folders the owner has approved for workers, as absolute
+     * paths. A brief naming a path inside one passes the "workspace-only" check.
+     * Only the owner adds to this list (policy.json).
+     */
+    allowedRoots?: string[];
+    /**
      * #62: the owner's approved command lists for roo-family hosts' auto-approval
      * (allowedCommands / deniedCommands). Applied by the doorbell; deny wins.
      */
@@ -66,6 +72,8 @@ export interface Policy {
    * requester one "possibly stuck" message. Defaults 30 and 10.
    */
   lease?: { stepMinutes?: number; approvalMinutes?: number };
+  /** #231: how often an idle agent is woken while work waits (default 15; 0 is off). */
+  work?: { pollMinutes?: number };
   /**
    * #108: the watchdog. A request in flight with no progress signal for
    * `noProgressMinutes` alerts the lead and the issuer once (repeating at
@@ -129,6 +137,17 @@ export interface Policy {
    * by the human or the policy lead editing policy.json.
    */
   grants?: Grant[];
+  /**
+   * #201: per-seat doorbell setting. The doorbell expects a seat like Bob to
+   * sit in listener mode; when the seat works in Agent mode a listener task
+   * cannot act on the request — it only folds or interrupts the work. A seat
+   * listed here as "off" reads its inbox on its own schedule: the doorbell
+   * never rings it (no new task, no listener start, no ack on its behalf).
+   * Absent or "on": today's behaviour. Default "on". Today only the Bob
+   * listener path reads this setting; "off" on any other seat is accepted but
+   * has no effect.
+   */
+  doorbell?: Record<string, "on" | "off">;
 }
 
 /** v0.7.15 D: one delegated capability. */
@@ -163,7 +182,7 @@ export const NEEDS: readonly Need[] = ["git:commit", "git:push", "git:merge", "g
 const GIT_MODES = ["none", "commit-only", "full"] as const;
 const SHELL_MODES = ["plain-only", "any"] as const;
 const SEAT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants"];
+const TOP_KEYS = ["workspace", "owner", "handles", "workers", "lead", "lease", "work", "watchdog", "subtasks", "approvals", "hosts", "initHosts", "interruptibleBy", "runtime", "updates", "grants", "doorbell"];
 
 export function policyFile(ws: string): string {
   return path.join(ws, ".agent-bridge", "policy.json");
@@ -207,7 +226,7 @@ export function validatePolicy(raw: unknown): Policy {
     if (typeof p.workers !== "object" || p.workers === null || Array.isArray(p.workers)) throw new Error("workers must be an object");
     const w = p.workers as Record<string, unknown>;
     for (const key of Object.keys(w)) {
-      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands or files)`);
+      if (key !== "git" && key !== "shell" && key !== "commands" && key !== "files" && key !== "allowedRoots") throw new Error(`workers.${key} is not a known policy key (expected git, shell, commands, files or allowedRoots)`);
     }
     const workers: NonNullable<Policy["workers"]> = {};
     if (w.git !== undefined) {
@@ -221,6 +240,13 @@ export function validatePolicy(raw: unknown): Policy {
     if (w.files !== undefined) {
       if (typeof w.files !== "string" || w.files !== "workspace-only") throw new Error('workers.files must be "workspace-only"');
       workers.files = "workspace-only";
+    }
+    if (w.allowedRoots !== undefined) {
+      const r = w.allowedRoots;
+      if (!Array.isArray(r) || r.length > 50 || r.some((x) => typeof x !== "string" || !path.isAbsolute(x) && !/^[A-Za-z]:[\\/]/.test(x))) {
+        throw new Error("workers.allowedRoots must be a list of at most 50 absolute folder paths");
+      }
+      workers.allowedRoots = r as string[];
     }
     if (w.commands !== undefined) {
       const c = w.commands as Record<string, unknown>;
@@ -267,6 +293,14 @@ export function validatePolicy(raw: unknown): Policy {
     const approval = minutes("approvalMinutes");
     if (approval !== undefined) lease.approvalMinutes = approval;
     out.lease = lease;
+  }
+  if (p.work !== undefined) {
+    if (typeof p.work !== "object" || p.work === null || Array.isArray(p.work)) throw new Error("work must be an object with pollMinutes");
+    const w = p.work as Record<string, unknown>;
+    for (const key of Object.keys(w)) if (key !== "pollMinutes") throw new Error(`work.${key} is not a known policy key (expected pollMinutes)`);
+    const every = w.pollMinutes;
+    if (every !== undefined && (typeof every !== "number" || !Number.isFinite(every) || every < 0)) throw new Error("work.pollMinutes must be a number of minutes, 0 or more");
+    out.work = every === undefined ? {} : { pollMinutes: every };
   }
   if (p.watchdog !== undefined) {
     if (typeof p.watchdog !== "object" || p.watchdog === null || Array.isArray(p.watchdog)) throw new Error("watchdog must be an object with noProgressMinutes");
@@ -334,6 +368,18 @@ export function validatePolicy(raw: unknown): Policy {
       grants.push(g as unknown as Grant);
     }
     out.grants = grants;
+  }
+  if (p.doorbell !== undefined) {
+    // #201: per-seat doorbell setting. "off" means the seat reads its inbox
+    // on its own schedule and the doorbell never rings it.
+    if (typeof p.doorbell !== "object" || p.doorbell === null || Array.isArray(p.doorbell)) throw new Error("doorbell must be an object of seat -> \"on\" | \"off\"");
+    const doorbell: Record<string, "on" | "off"> = {};
+    for (const [seat, value] of Object.entries(p.doorbell as Record<string, unknown>)) {
+      if (!SEAT_RE.test(seat)) throw new Error(`doorbell seat "${seat}" is not a valid seat name (lowercase letters, digits, dashes; max 32)`);
+      if (value !== "on" && value !== "off") throw new Error(`doorbell["${seat}"] must be "on" or "off"`);
+      doorbell[seat] = value;
+    }
+    out.doorbell = doorbell;
   }
   if (p.initHosts !== undefined) {
     if (!Array.isArray(p.initHosts) || p.initHosts.some((id) => typeof id !== "string" || id.trim() === "")) {
@@ -566,8 +612,9 @@ function grantHint(policy: Policy | undefined, seat: string, need: string): stri
  * seeing a token start. An unclosed backtick or fence means nothing is
  * skipped at all — fail closed.
  */
-export function outsideWorkspacePath(ws: string, body: string): string | null {
+export function outsideWorkspacePath(ws: string, body: string, allowedRoots: string[] = []): string | null {
   const wsNorm = path.resolve(ws);
+  const roots = allowedRoots.map((r) => path.resolve(r));
   const checked = preprocessForOutsideCheck(body);
   // The path must START a token: a "/" that follows a word character is a
   // relative path's separator ("corpora/inbox/a.md"), not an absolute path.
@@ -582,10 +629,14 @@ export function outsideWorkspacePath(ws: string, body: string): string | null {
       // separator-insensitively (path.resolve normalises separators on POSIX
       // only, so do it by hand here).
       const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
-      if (!norm(path.resolve(abs)).startsWith(norm(wsNorm) + "/") && norm(path.resolve(abs)) !== norm(wsNorm)) return raw;
+      const target = norm(path.resolve(abs));
+      const insideDrive = (root: string) => target === root || target.startsWith(root + "/");
+      // #219: an owner-approved folder is allowed here too, compared the same way.
+      if (!insideDrive(norm(wsNorm)) && !allowedRoots.some((r) => insideDrive(norm(path.resolve(r))))) return raw;
     } else {
       const resolved = path.resolve(abs);
-      if (resolved !== wsNorm && !resolved.startsWith(wsNorm + path.sep)) return raw;
+      const inside = (root: string) => resolved === root || resolved.startsWith(root + path.sep);
+      if (!inside(wsNorm) && !roots.some(inside)) return raw;
     }
   }
   return null;

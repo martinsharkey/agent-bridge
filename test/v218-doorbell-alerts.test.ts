@@ -112,7 +112,7 @@ describe("v218 doorbell approval and delegated-subtask alerts", () => {
       const updated = alerts(h, "codex")[1];
       assert.strictEqual(updated.replyTo, undefined, "approval alert is an alert, not a terminal reply");
       assert.strictEqual(updated.approvalHash, h.mb.approvalHash("command", "npm run changed"));
-      assert.deepStrictEqual(updated.cc, ["codex"], "the lead gets the same alert as a copied recipient without duplicating the mailbox event");
+      assert.strictEqual(updated.to, "codex", "the lead gets their own message (A6), and only one per prompt");
       assert.strictEqual(alerts(h, "claude").length, 2, "the requester receives the initial and changed-prompt alerts");
       assert.strictEqual(alerts(h, "codex").length, 2, "the lead receives both prompt alerts");
       assert.strictEqual(h.mb.readInbox(h.ws, "codex", { filter: (m: any) => m.subject === "zoo-approval" }).length, 2, "the mailbox routes copied alerts to the lead");

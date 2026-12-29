@@ -1,0 +1,96 @@
+// Kilo Code wake plugin: prompts an idle Kilo session when a bridge message is
+// waiting for its seat (a lead's request, or "work is waiting" from the queue).
+//
+// It runs `agent-bridge wake`, the same blocking waiter the Claude Code hook
+// uses (exit 2 and a summary when there is something new), and hands the
+// summary to Kilo. A busy session is never interrupted. See README.md.
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CLI = fileURLToPath(new URL("../../../cli/agent-bridge.mjs", import.meta.url));
+const RETRY_MS = 30_000;
+
+async function server({ client, directory }, options = {}) {
+  if (!fs.existsSync(path.join(directory, ".agent-bridge", "init.json"))) return {};
+  const seat = options.seat ?? process.env.AGENT_BRIDGE_NAME ?? "kilo";
+  const node = options.node ?? "node";
+  const cli = options.cli ?? CLI;
+
+  const children = new Set(); // subagent sessions are never prompted
+  let session = null; // the last top-level session seen
+  let busy = false;
+  let waiter = null;
+  let pending = null; // a wake summary not yet handed to Kilo
+  let retry = null;
+  let stopped = false;
+
+  const later = () => {
+    if (stopped || retry) return;
+    retry = setTimeout(() => { retry = null; void step(); }, RETRY_MS);
+    retry.unref?.();
+  };
+
+  // Deliver what is pending, else make sure a waiter is running. The waiter is
+  // only started while idle: it records a message as announced, so it must not
+  // run before there is a session to announce it to.
+  async function step() {
+    if (stopped || busy || !session) return;
+    if (pending) {
+      const text = pending;
+      pending = null;
+      busy = true;
+      try {
+        const res = await client.session.promptAsync({ path: { id: session }, body: { parts: [{ type: "text", text }] } });
+        if (res?.error) throw new Error(JSON.stringify(res.error));
+      } catch (e) {
+        console.error(`agent-bridge: could not prompt the Kilo session: ${e?.message ?? e}`);
+        pending = text;
+        busy = false;
+        later();
+      }
+      return;
+    }
+    if (waiter) return;
+    let out = "";
+    waiter = spawn(node, [cli, "wake", "--workspace", directory], {
+      env: { ...process.env, AGENT_BRIDGE_NAME: seat },
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    waiter.stdout.on("data", (d) => { out += d; });
+    const done = (code) => {
+      if (!waiter) return;
+      waiter = null;
+      if (code === 2) { pending = out.trim(); void step(); }
+      else later(); // 0: another window is this seat's waker; anything else: failed
+    };
+    waiter.on("error", (e) => { console.error(`agent-bridge: wake waiter failed: ${e.message}`); done(1); });
+    waiter.on("close", done);
+  }
+
+  const stop = () => { stopped = true; clearTimeout(retry); waiter?.kill(); };
+  process.once("exit", stop);
+
+  return {
+    event: async ({ event }) => {
+      const p = event?.properties ?? {};
+      if (event.type === "session.created" || event.type === "session.updated") {
+        if (p.info?.parentID) children.add(p.info.id);
+        return;
+      }
+      if (!p.sessionID || children.has(p.sessionID)) return;
+      if (event.type === "session.idle") {
+        session = p.sessionID;
+        busy = false;
+        void step();
+      } else if (event.type === "session.status" && p.status?.type !== "idle") {
+        session = p.sessionID;
+        busy = true;
+      }
+    },
+    dispose: async () => { stop(); process.removeListener("exit", stop); },
+  };
+}
+
+export default { id: "agent-bridge-wake", server };
