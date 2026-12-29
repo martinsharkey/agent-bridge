@@ -1487,9 +1487,18 @@ export function decideApproval(
       ? `no pending approval is recorded for request ${requestId}`
       : `the prompt waiting now is not the one this decision was for (request ${requestId})`;
     const rec = pendingApprovalRecord(ws, msg.to);
+    // v0.7.15 A3: never a bare "nothing is waiting". With no pending approval
+    // for this request, the seat's prompt record may still show a prompt (an
+    // interrupt instruction, a Zoo-started task): say so and list it.
+    let visible: { kind?: string; text?: string } | null = null;
+    if (!rec) {
+      try { visible = JSON.parse(fs.readFileSync(path.join(bridgeRoot(ws), `prompt-${msg.to}.json`), "utf8")); } catch { /* not recorded */ }
+    }
     const waiting = rec && typeof rec.text === "string"
       ? `the prompt waiting now is a ${rec.kind} approval${rec.text.length > `${rec.kind}:`.length ? `: ${rec.text.slice(`${rec.kind}:`.length, `${rec.kind}:`.length + 400)}` : ""} (approvalHash ${crypto.createHash("sha256").update(rec.text, "utf8").digest("hex")})`
-      : "nothing is waiting for this seat now";
+      : visible && typeof visible.text === "string"
+        ? `could not match this request id to a waiting prompt; the prompt visible in ${msg.to}'s window is a ${visible.kind} approval: ${visible.text.slice(`${visible.kind}:`.length, `${visible.kind}:`.length + 400)} (approvalHash ${crypto.createHash("sha256").update(visible.text, "utf8").digest("hex")})`
+        : "nothing is waiting for this seat now";
     try {
       sendMessage(ws, msg.to, by, `DECISION NOT APPLIED: ${why}; nothing was pressed. ${waiting}.`, { subject: "decision-not-applied" });
     } catch { /* the mailbox note is best-effort; the result still says it */ }

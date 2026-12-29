@@ -1923,10 +1923,10 @@ async function start(ctx) {
             const decideHow = hash ? `\n\nTo decide it through the bridge (issuer or lead only): the decide tool, or \`agent-bridge decide ${current.msg.id} approve|reject ${hash} [reason]\`.` : "";
             const alertText = `${product} is waiting for ${what}${decideHow}\n\n(on your request ${current.msg.id})`;
             const lead = (policyFor(ws) || {}).lead;
-            mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}), ...(!lead || lead === current.msg.from ? {} : { cc: [lead] }) });
+            mb.sendMessage(ws, SEAT, current.msg.from, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) });
             // v0.7.15 A6: the lead gets their OWN message whenever the
-            // issuer is not the lead — a cc is not enough for a seat whose
-            // issuer may never read it.
+            // issuer is not the lead. No cc as well, or the lead gets every
+            // alert twice (#218).
             if (lead && lead !== current.msg.from) {
               try { mb.sendMessage(ws, SEAT, lead, alertText, { subject: `${SEAT}-approval`, ...(hash ? { approvalHash: hash } : {}) }); } catch (e) { lostWrite("sendMessage", e); }
             }
