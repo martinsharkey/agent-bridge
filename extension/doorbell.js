@@ -1226,6 +1226,21 @@ async function start(ctx) {
         // settlePressConfirm above.
         current.pendingApproval.pressedAt = Date.now();
         recordPendingApproval();
+        // #199: an outside-workspace readFile prompt can never settle. The
+        // watch's settle signals — a newer host message, lastAsk.answered or
+        // taskActive — all assume the host moves past the prompt; but a tool
+        // ask naming a path outside the workspace (readFile /etc/passwd) never
+        // does: approving fails the read and rejecting denies the tool, and in
+        // neither case does the host emit a newer message or restart the task.
+        // The press IS the decision's whole effect there, so the watch would
+        // always end PRESS NOT CONFIRMED and falsely tell the decider the
+        // prompt may still be open. Such a press is settled as confirmed at
+        // once instead.
+        const outsideReadFile199 =
+          current.pendingApproval.kind === "tool" &&
+          /readfile/i.test(current.pendingApproval.detail) &&
+          typeof mb.outsideWorkspacePath === "function" &&
+          mb.outsideWorkspacePath(ws, current.pendingApproval.detail) !== null;
         current.pressConfirm = {
           requestId: current.msg ? current.msg.id : null,
           hash,
@@ -1244,6 +1259,7 @@ async function start(ctx) {
           confirmMs: Number(process.env.AGENT_BRIDGE_PRESS_CONFIRM_MS || 10000),
         };
         schedulePressConfirm();
+        if (outsideReadFile199) settlePressConfirm(true);
       } catch (e) {
         log(`pressing ${dec.decision} failed: ${e && e.message ? e.message : e}`);
       }
@@ -2731,6 +2747,9 @@ async function startBobDoorbell(A, host, { ws, mb, policy, out }) {
   A.timers.push(it);
   const bell = bobWake.makeBobDoorbell({
     api, ws, seat, mb, log, wake,
+    // #201: per-seat doorbell setting — "off" means the seat reads its inbox
+    // on its own schedule and is never rung.
+    doorbell: policy?.doorbell?.[seat],
     workspaceFolder: folder,
     youAre: () => `${mb.describeSeat(mb.listAgents(ws).find((a) => a.name === seat) || { name: seat })} ${mb.seatRule(seat)}`,
     instructions: () => mb.workerInstructions(policy, seat),
