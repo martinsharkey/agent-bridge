@@ -948,6 +948,29 @@ export function readInbox(ws: string, agent: string, opts: { ack?: boolean; filt
   return unread;
 }
 
+/** What a queued request says when its own seat reads it early (#253). */
+export const QUEUED_NOTE = "Queued: do not act on this now. The doorbell starts it as its own task once your current task has ended.";
+
+/** A request a doorbell has still to start: the same set `queuedFor` and the doorbell read. */
+const isQueuedRequest = (m: Message, seat: string) => m.to === seat && !m.replyTo && !m.refusal;
+
+/**
+ * The inbox as an agent reads it (read_inbox, wait_for_messages, CLI inbox).
+ * #253: a seat with a live doorbell has its tasks started from its unread
+ * requests, so marking those read emptied the queue and the work was never
+ * started. They are shown, marked queued, and left unread; the doorbell marks
+ * each one read when it starts it.
+ */
+export function readAsAgent(ws: string, agent: string, opts: { ack?: boolean; filter?: (m: Message) => boolean } = {}): (Message & { queued?: string })[] {
+  if (doorbellState(ws, agent) !== "live") return readInbox(ws, agent, opts);
+  const unread = readInbox(ws, agent, { filter: opts.filter });
+  if (opts.ack) {
+    const rest = new Set(unread.filter((m) => !isQueuedRequest(m, agent)).map((m) => m.id));
+    if (rest.size > 0) readInbox(ws, agent, { ack: true, filter: (m) => rest.has(m.id) });
+  }
+  return unread.map((m) => (isQueuedRequest(m, agent) ? { ...m, queued: QUEUED_NOTE } : m));
+}
+
 /**
  * Resolve as soon as `agent` has unread messages matching `filter` (acknowledging
  * them), or with [] after `timeoutMs`. Wakes on fs.watch events, with a 1 s
@@ -1078,7 +1101,12 @@ export function waitForMessages(
     };
     const check = () => {
       if (done) return;
-      const msgs = readInbox(ws, agent, { ack: true, filter });
+      // #253: a queued request stays unread, so it must not end the wait.
+      const driven = doorbellState(ws, agent) === "live";
+      const msgs = readAsAgent(ws, agent, {
+        ack: true,
+        filter: (m) => !(driven && isQueuedRequest(m, agent)) && (!filter || filter(m)),
+      });
       if (msgs.length > 0) finish(msgs);
     };
     const poll = setInterval(check, 1000);
@@ -2295,7 +2323,8 @@ export function deliveryFor(ws: string, me: string, messages: Message[]) {
   const info = listAgents(ws).find((a) => a.name === me) ?? { name: me };
   return {
     you: { seat: me, ...pickIdentity(info), summary: describeSeat(info), rule: seatRule(me) },
-    messages: messages.map((m) => addressFor(me, m)),
+    // #253: a queued request is not the reader's to act on yet.
+    messages: messages.map((m) => ((m as { queued?: string }).queued ? { ...addressFor(me, m), forYou: false } : addressFor(me, m))),
   };
 }
 
