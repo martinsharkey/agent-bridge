@@ -21,9 +21,9 @@ function ws(initialised = true): string {
   }
   return w;
 }
-async function start(w: string) {
+async function start(w: string, list?: () => Promise<any>) {
   const prompts: any[] = [];
-  const client = { session: { promptAsync: async (o: any) => { prompts.push(o); return {}; } } };
+  const client = { session: { promptAsync: async (o: any) => { prompts.push(o); return {}; }, ...(list ? { list } : {}) } };
   const hooks = await plugin.server({ client, directory: w }, { seat: "kilo", node: process.execPath });
   open.push(hooks);
   return { hooks, prompts };
@@ -80,5 +80,27 @@ describe("Kilo wake plugin", () => {
     const { hooks } = await start(w);
     assert.deepStrictEqual(Object.keys(hooks), []);
     assert.ok(!fs.existsSync(path.join(w, ".agent-bridge")));
+  });
+
+  const saved = (id: string, updated: number, parentID?: string) => ({ id, parentID, time: { created: 1, updated } });
+
+  it("after a restart, prompts the most recent top-level session with nothing typed", async () => {
+    const w = ws();
+    mb.sendMessage(w, "lead", "kilo", "waiting since before the restart");
+    const { prompts } = await start(w, async () => ({ data: [saved("old", 1), saved("latest", 5), saved("child", 9, "latest")] }));
+    await until(() => prompts.length === 1);
+    assert.strictEqual(prompts[0].path.id, "latest");
+  });
+
+  it("a session event that arrives before the list wins", async () => {
+    const w = ws();
+    let release: (v: any) => void = () => {};
+    const { hooks, prompts } = await start(w, () => new Promise((r) => { release = r; }));
+    await idle(hooks, "on-screen");
+    await sleep(1500);
+    release({ data: [saved("latest", 5)] });
+    mb.sendMessage(w, "lead", "kilo", "hello");
+    await until(() => prompts.length === 1);
+    assert.strictEqual(prompts[0].path.id, "on-screen");
   });
 });
