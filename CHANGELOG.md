@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **The approval watcher is on by default.** The window that attaches to a workspace starts `approval-watch`, one per workspace (`.agent-bridge/approval-watch.pid`), and stops it when it closes. Turn it off with `"enabled": false` in the workspace's `.agent-bridge/approval-daemon.json`. Safe prompts are approved as before; everything else still waits in the triage queue.
+- **The watcher recognises Python test runs.** `pytest` and `python -m pytest` are approved with options that only choose tests or shape the report; options that load code or write files (`-c`, `-p <plugin>`, `--junitxml`, `--basetemp`) wait for a person. Two new owner-set lists, both empty by default: `setupScripts` (exact paths a command may `source`) and `testEnv` (exact `NAME=value` pairs a test run may be given).
 - **The bridge guides the lead on workspace guardrails (#219).** With `workers.files = "workspace-only"`, a refused brief now names the rule, the path and the fix (build the worktree and briefs inside the workspace, or ask the owner to approve the folder). A delivered brief carries a `guardrailNote` naming the rule that was checked and passed.
 - **Approved external folders.** `workers.allowedRoots` in policy.json (absolute paths, set by the owner) lets a brief name a path inside an approved folder. Not yet done: reading the coding agent's own allow and deny command lists to check commands in a brief.
 

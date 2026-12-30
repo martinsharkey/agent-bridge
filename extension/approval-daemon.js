@@ -33,6 +33,9 @@ import * as path from "node:path";
  * workspace-local .agent-bridge/approval-daemon.json that overrides it. */
 export function loadDaemonConfig(root) {
   const defaults = {
+    enabled: true, // the window that attaches to the workspace starts the watcher; false turns that off
+    setupScripts: [], // exact absolute paths a command may load with `source` or `.`
+    testEnv: {}, // { NAME: [exact values] } a test run may be given with `env NAME=value`
     pollSeconds: 5,
     maxDecisionsPerMinute: 20,
     decideMaxTries: 2,
@@ -101,8 +104,35 @@ function parseSimple(cmd) {
   return parts.every((p) => p.length > 0) ? { parts, writes } : null;
 }
 
+/** Options of a pytest run that only choose tests or shape the report. An option
+ * that loads code or writes a file (-c, -p <plugin>, --junitxml, --basetemp) queues. */
+const PYTEST_FLAG = /^(-q|-qq|-v|-vv|-x|-s|-r[a-zA-Z]+|--tb=(short|long|line|native|no|auto)|--maxfail=\d+|--durations=\d+|--co|--collect-only|--lf|--ff)$/;
+function safePytest(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-k" || a === "-m") { if (args[++i] === undefined) return false; continue; }
+    if (a === "-p") { if (!/^no:[\w.-]+$/.test(args[++i] ?? "")) return false; continue; }
+    if (a.startsWith("-") && !PYTEST_FLAG.test(a)) return false;
+  }
+  return true;
+}
+/** `python -m pytest ...` or `pytest ...`, with nothing before it. */
+const isPytest = ([program, ...args]) =>
+  /^python3?(\.\d+)?$/.test(program ?? "") ? args[0] === "-m" && args[1] === "pytest" && safePytest(args.slice(2)) : program === "pytest" && safePytest(args);
+
 function safePart([program, ...args], cfg, words) {
   if ((cfg.approvedCommands ?? []).includes(words)) return true;
+  if (isPytest([program, ...args])) return true;
+  if (program === "source" || program === ".") return args.length === 1 && (cfg.setupScripts ?? []).includes(args[0]);
+  if (program === "env") {
+    // Only settings the owner listed, each with an exact value, and only for a test run.
+    let i = 0;
+    for (; i < args.length && /^[A-Za-z_]\w*=/.test(args[i]); i++) {
+      const at = args[i].indexOf("=");
+      if (!(cfg.testEnv?.[args[i].slice(0, at)] ?? []).includes(args[i].slice(at + 1))) return false;
+    }
+    return i > 0 && isPytest(args.slice(i));
+  }
   const bad = BAD_OPTIONS[program];
   if (bad && args.some((a) => bad.test(a))) return false;
   if (SAFE_PROGRAMS.has(program)) return program !== "uniq" || args.filter((a) => !a.startsWith("-")).length <= 1;
@@ -231,6 +261,9 @@ function judgeSingle(ctx, command) {
   // helper's strict stage approved `cat /etc/passwd` and
   // `cat ../../other/file`; both fail here because the RESOLVED path is
   // compared against the roots.
+  // A setup script the owner listed may sit outside the worktree. The whole part must be `source <that script>`.
+  const setup = /^(?:source|\.)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/.exec(cmd.trim());
+  if (setup && (cfg.setupScripts ?? []).includes(setup[1] ?? setup[2] ?? setup[3])) return { action: "approve", rule: "setup-script" };
   const paths = extractPaths(cmd, roots);
   for (const p of paths) {
     if (!insideRoots(p, roots, ctx.cwd ?? ctx.worktree)) {
