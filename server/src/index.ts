@@ -50,7 +50,7 @@ import {
   heartbeat,
   listAgents,
   sendMessage,
-  readInbox,
+  readAsAgent,
   waitForMessages,
   ask,
   replyTo,
@@ -432,14 +432,14 @@ server.registerTool(
   "read_inbox",
   {
     description:
-      "Return unread messages for this agent without waiting, with who you are. Call it at the start of a session and after each task: nothing reaches you unless you read, or your host wakes you. " +
+      "Return unread messages for this agent without waiting, with who you are. A message with a `queued` field is a task still waiting its turn: do not act on it; it stays unread until your doorbell starts it. Call it at the start of a session and after each task: nothing reaches you unless you read, or your host wakes you. " +
       "Each message says whether it was sent to you (forYou: true, act on it, then reply) or broadcast to all seats (information only). Set ack=true to mark them read.",
     inputSchema: { ack: z.boolean().optional().describe("Mark returned messages as read (default true)") },
   },
   async ({ ack }) => {
     try {
       const identity = requireSeat();
-      return ok(deliveryFor(workspace, identity, readInbox(workspace, identity, { ack: ack ?? true })));
+      return ok(deliveryFor(workspace, identity, readAsAgent(workspace, identity, { ack: ack ?? true })));
     } catch (e) {
       return fail(e);
     }

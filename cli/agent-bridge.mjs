@@ -1405,7 +1405,7 @@ else if (cmd === "mesh") {
   });
   process.exit(code);
 }
-else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readInbox(ws, requireMe(), { ack: true })));
+else if (cmd === "inbox") out(mb.deliveryFor(ws, requireMe(), mb.readAsAgent(ws, requireMe(), { ack: true })));
 else if (cmd === "agents") out(explicitPeer ? await meshCallOrExit(explicitPeer, "list_agents", {}) : mb.listAgents(ws));
 else if (cmd === "transcript") out(explicitPeer ? await meshCallOrExit(explicitPeer, "transcript", { limit: Math.min(Number(a1 || 20), 200) }) : mb.transcript(ws, Number(a1 || 20)));
 else if (cmd === "watch") {
