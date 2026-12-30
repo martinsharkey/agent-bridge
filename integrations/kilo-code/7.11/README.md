@@ -32,7 +32,8 @@ Tried with Kilo CLI 7.11.3 (`kilo serve`) on Linux with a stand-in model: a
 message and a queued work package each prompted the idle session. Not tried in
 the VS Code extension, on Windows or macOS, or with a real model.
 
-- Nothing is prompted until the session has gone idle once after Kilo starts.
+- After a restart, the folder's most recently used chat is prompted, even if a new
+  empty chat is on screen. A folder with no saved chat is not prompted until one exists.
 - One window per seat wakes; a second window on the same seat waits its turn.
 - Approvals and claim enforcement are not handled by this plugin.
 - `agent-bridge onboard` does not install it yet.

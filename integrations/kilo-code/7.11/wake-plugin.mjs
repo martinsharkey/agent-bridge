@@ -72,6 +72,24 @@ async function server({ client, directory }, options = {}) {
   const stop = () => { stopped = true; clearTimeout(retry); waiter?.kill(); };
   process.once("exit", stop);
 
+  // After a restart no session event arrives until someone types, so take the
+  // folder's most recent top-level session. Not awaited: Kilo may not answer
+  // until its plugins have loaded. A session event that gets there first wins.
+  async function adopt() {
+    try {
+      const res = await client.session.list?.();
+      const all = res?.data ?? [];
+      for (const s of all) if (s.parentID) children.add(s.id);
+      const latest = all.filter((s) => !s.parentID).sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0))[0];
+      if (!latest || session) return;
+      session = latest.id;
+      void step();
+    } catch (e) {
+      console.error(`agent-bridge: could not list Kilo sessions: ${e?.message ?? e}`);
+    }
+  }
+  void adopt();
+
   return {
     event: async ({ event }) => {
       const p = event?.properties ?? {};
