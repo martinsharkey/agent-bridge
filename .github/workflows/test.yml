@@ -18,4 +18,16 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@localhost
       - run: npm run setup
-      - run: npm run test:full
+      # The client-terms scan needs the terms, which are never committed. They
+      # come from the CLIENT_TERMS repository secret (one term per line). With
+      # no secret (not set, or a pull request from a fork) the scan fails NOT RUN.
+      - name: Full test suite
+        env:
+          CLIENT_TERMS: ${{ secrets.CLIENT_TERMS }}
+        run: |
+          if [ -n "$CLIENT_TERMS" ]; then
+            export AGENT_BRIDGE_CLIENT_TERMS="$RUNNER_TEMP/client-terms"
+            printf '%s\n' "$CLIENT_TERMS" > "$AGENT_BRIDGE_CLIENT_TERMS"
+          fi
+          unset CLIENT_TERMS
+          npm run test:full
