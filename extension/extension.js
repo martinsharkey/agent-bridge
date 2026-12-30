@@ -46,6 +46,7 @@ const { pathToFileURL } = require("node:url");
 let out;
 /** The doorbell module this shim last started (its stop()/start() are ours to call). */
 let doorbell = null;
+let approvalWatch = null; // { stop() } of the watcher this window started
 /** The release folder doorbell.js was last loaded from. */
 let releaseDir = null;
 /** The activation context of the live doorbell (ws + extension context). */
@@ -389,6 +390,13 @@ async function activate(context) {
   }
   if (!started) throw lastErr;
 
+  // The approval watcher: on by default, so a worker's safe prompts do not wait for a person.
+  try {
+    const { loadDaemonConfig } = await import(pathToFileURL(path.join(releaseDir, "approval-daemon.js")).href);
+    const { startApprovalWatch } = require(path.join(__dirname, "approval-autostart.js"));
+    approvalWatch = startApprovalWatch({ ws, releaseDir, config: loadDaemonConfig(ws), log: (t) => out.appendLine(t) });
+  } catch (e) { out.appendLine(`approval watcher not started: ${e && e.message ? e.message : e}`); }
+
   // The window dies with a reload: nothing else to do here. Task 14 wires the
   // updater's swap to the registered command; the reload then applies only to
   // a shim change.
@@ -447,6 +455,8 @@ async function _swapDoorbell(newReleaseDir) {
 
 function deactivate() {
   stopIdleWatch();
+  try { approvalWatch?.stop(); } catch {}
+  approvalWatch = null;
   try { doorbell?.stop(); } catch {}
   doorbell = null;
 }

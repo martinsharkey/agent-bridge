@@ -1,4 +1,7 @@
 {
+  "enabled": true,
+  "setupScripts": [],
+  "testEnv": {},
   "pollSeconds": 5,
   "maxDecisionsPerMinute": 20,
   "decideMaxTries": 2,
@@ -24,5 +27,5 @@
     "print-key"
   ],
   "forbiddenActions": ["rm", "push", "merge", "deploy", "install"],
-  "comment": "v0.7.15 E: the approval daemon's visible config. committed here, installed with the runtime; a workspace-local .agent-bridge/approval-daemon.json overrides it. pollSeconds: how often the persistent watcher polls every watched seat. allowedRoots: absolute paths readable in addition to the seat's own worktree (reads are confined like writes). approvedCommands: exact commands to approve on top of the built-in safe list (reading, looking at git, running tests); everything else is queued for triage. The daemon replaces zoo-work/_tools/approval_helper.py."
+  "comment": "v0.7.15 E: the approval daemon's visible config. committed here, installed with the runtime; a workspace-local .agent-bridge/approval-daemon.json overrides it. pollSeconds: how often the persistent watcher polls every watched seat. allowedRoots: absolute paths readable in addition to the seat's own worktree (reads are confined like writes). approvedCommands: exact commands to approve on top of the built-in safe list (reading, looking at git, running tests); everything else is queued for triage. enabled: true starts the watcher with the bridge, once per workspace; set it to false in the workspace-local file to turn it off. setupScripts: exact absolute paths a command may load with source. testEnv: names and the exact values a test run may be given with env NAME=value."
 }
