@@ -2,7 +2,8 @@
 
 `wake-plugin.mjs` prompts an idle Kilo session when a bridge message is waiting
 for its seat: a request from another agent, or "work is waiting" from the work
-queue. A busy session is never interrupted, and subagent sessions are never
+queue. A busy session is never interrupted by a message (only by the
+bridge's `interrupt`, from the lead or the human, which aborts it), and subagent sessions are never
 prompted.
 
 ## Set up

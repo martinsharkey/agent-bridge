@@ -23,10 +23,11 @@ function ws(initialised = true): string {
 }
 async function start(w: string, list?: () => Promise<any>) {
   const prompts: any[] = [];
-  const client = { session: { promptAsync: async (o: any) => { prompts.push(o); return {}; }, ...(list ? { list } : {}) } };
+  const aborts: string[] = [];
+  const client = { session: { promptAsync: async (o: any) => { prompts.push(o); return {}; }, abort: async (o: any) => { aborts.push(o.path.id); return {}; }, ...(list ? { list } : {}) } };
   const hooks = await plugin.server({ client, directory: w }, { seat: "kilo", node: process.execPath });
   open.push(hooks);
-  return { hooks, prompts };
+  return { hooks, prompts, aborts };
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 8000) {
@@ -102,5 +103,32 @@ describe("Kilo wake plugin", () => {
     mb.sendMessage(w, "lead", "kilo", "hello");
     await until(() => prompts.length === 1);
     assert.strictEqual(prompts[0].path.id, "on-screen");
+  });
+
+  const interrupted = (w: string) => path.join(w, ".agent-bridge", "interrupt-kilo.json");
+  const lead = (w: string) => fs.writeFileSync(path.join(w, ".agent-bridge", "policy.json"), JSON.stringify({ lead: "lead" }));
+
+  it("stops a busy session on interrupt, then delivers the instruction", async () => {
+    const w = ws();
+    lead(w);
+    const { hooks, prompts, aborts } = await start(w);
+    await busy(hooks, "s1");
+    mb.interruptSeat(w, "lead", "kilo", "wrong settings", "rerun with medium");
+    await until(() => aborts.length === 1);
+    assert.strictEqual(aborts[0], "s1");
+    assert.ok(!fs.existsSync(interrupted(w)), "the interrupt is consumed");
+    await idle(hooks, "s1");
+    await until(() => prompts.length === 1);
+  });
+
+  it("drops an interrupt left over from before it started", async () => {
+    const w = ws();
+    lead(w);
+    mb.interruptSeat(w, "lead", "kilo", "old news");
+    await sleep(20);
+    const { hooks, aborts } = await start(w);
+    await busy(hooks, "s1");
+    await until(() => !fs.existsSync(interrupted(w)));
+    assert.strictEqual(aborts.length, 0);
   });
 });
