@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **`interrupt` stops a Kilo seat (#264).** The wake plugin aborts the running chat, and the queued instruction follows once it is idle.
+- **Kilo can be woken straight after a restart (#262).** The wake plugin takes the folder's most recent chat at start-up instead of waiting for someone to type.
 - **The bridge guides the lead on workspace guardrails (#219).** With `workers.files = "workspace-only"`, a refused brief now names the rule, the path and the fix (build the worktree and briefs inside the workspace, or ask the owner to approve the folder). A delivered brief carries a `guardrailNote` naming the rule that was checked and passed.
 - **Approved external folders.** `workers.allowedRoots` in policy.json (absolute paths, set by the owner) lets a brief name a path inside an approved folder. Not yet done: reading the coding agent's own allow and deny command lists to check commands in a brief.
 
